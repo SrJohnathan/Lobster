@@ -25,6 +25,14 @@ Crates planejados para fases seguintes (`lobster-core-cpu`, `lobster-core-wgpu`,
 Fase 0 concluída: workspace, crates iniciais e CI. Nenhuma funcionalidade de
 inferência ou leitura GGUF foi implementada ainda.
 
+## Código de referência (estudo)
+
+`vendor/ggml` é um clone raso do [ggml](https://github.com/ggml-org/ggml)
+(commit `1b7fc2e`, versão 1.3.0) usado apenas para estudo de formatos,
+algoritmos e otimizações. Não é dependência do Lobster, não é compilado pelo
+workspace e está ignorado pelo Git. Qualquer trecho portado deve preservar os
+avisos da licença MIT do projeto original.
+
 ## Comandos
 
 ```sh

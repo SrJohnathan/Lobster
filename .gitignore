@@ -2,6 +2,9 @@
 /target
 **/*.rs.bk
 
+# Código de referência clonado para estudo (não faz parte do projeto)
+/vendor/
+
 # Arquivos de sistema e editores
 .DS_Store
 Thumbs.db
