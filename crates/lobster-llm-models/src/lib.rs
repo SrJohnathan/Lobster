@@ -3,12 +3,15 @@
 //! O crate carrega configuração e pesos do GGUF para tensores do Core e monta o
 //! forward chamando apenas o contrato [`Backend`](lobster_core_backend::Backend);
 //! não escolhe nem instancia backends concretos. Neste estágio, apenas a
-//! arquitetura Llama com pesos F32/F16 está implementada.
+//! arquitetura Llama está implementada, com pesos F32/F16 e quantizados
+//! (Q8_0, Q4_0, Q4_K e Q6_K), forward incremental e prefill em lote.
 
+mod batch_workspace;
 mod config;
 mod error;
 mod kv_cache;
 mod llama;
+mod prefill;
 mod weights;
 mod workspace;
 

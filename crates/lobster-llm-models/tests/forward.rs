@@ -95,6 +95,32 @@ fn forward_incremental_equivale_ao_prompt_completo() {
 }
 
 #[test]
+fn prefill_em_lotes_com_multiplos_chunks_equivale_ao_incremental() {
+    let (_tiny, model) = load(DType::F32, true);
+    let backend = CpuBackend::default();
+    let tokens: Vec<u32> = (0..70u32).map(|i| (i * 3 + 1) % N_VOCAB as u32).collect();
+    let mut prompt_cache = model.new_cache(80).expect("criar cache");
+    let mut prompt_logits = Tensor::zeros_f32(Shape::new(vec![N_VOCAB])).expect("logits");
+    model
+        .forward(&backend, &tokens, &mut prompt_cache, &mut prompt_logits)
+        .expect("prefill em lote");
+    assert_eq!(prompt_cache.len(), tokens.len());
+
+    let mut step_cache = model.new_cache(80).expect("criar cache");
+    let mut step_logits = Tensor::zeros_f32(Shape::new(vec![N_VOCAB])).expect("logits");
+    for &token in &tokens {
+        model
+            .forward(&backend, &[token], &mut step_cache, &mut step_logits)
+            .expect("passo incremental");
+    }
+    assert_close(
+        prompt_logits.as_f32().expect("logits F32"),
+        step_logits.as_f32().expect("logits F32"),
+        1e-4,
+    );
+}
+
+#[test]
 fn sem_output_weight_usa_token_embd() {
     let (tiny, model) = load(DType::F32, false);
     let backend = CpuBackend::default();

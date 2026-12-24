@@ -2,9 +2,10 @@
 //!
 //! Define as interfaces que os crates de backend (`lobster-core-cpu`,
 //! `lobster-core-wgpu`) implementam, sem conter kernels específicos de qualquer
-//! backend concreto. As operações deste estágio são as necessárias para um
-//! transformer Llama em modo escalar: produto matriz-vetor, RMSNorm, RoPE,
-//! atenção com KV cache, SwiGLU, soma residual e embedding.
+//! backend concreto. As operações deste estágio cobrem um transformer Llama em
+//! modo escalar e prefill em lote: produto matriz-vetor/matriz-matriz, RMSNorm,
+//! RoPE, atenção com KV cache, SwiGLU, soma residual e embedding (individual e
+//! em lote).
 
 mod error;
 
@@ -163,6 +164,92 @@ pub trait Backend {
         &self,
         table: &Tensor,
         token: usize,
+        output: &mut Tensor,
+    ) -> Result<(), BackendError>;
+
+    /// Produto matriz-matriz em lote `output[t] = weight * input[t]`.
+    ///
+    /// - `weight`: rank 2, forma `[linhas, colunas]`, denso ou quantizado
+    ///   (com `colunas` múltiplo dos valores por bloco);
+    /// - `input`: rank 2, forma `[lote, colunas]`, denso (F32/F16);
+    /// - `output`: rank 2, forma `[lote, linhas]`, denso (F32/F16).
+    ///
+    /// O resultado deve ser numericamente equivalente a chamar
+    /// [`mat_vec`](Self::mat_vec) para cada token do lote.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de rank, forma, parâmetro ou tipo conforme a validação.
+    fn mat_mul(
+        &self,
+        weight: &Tensor,
+        input: &Tensor,
+        output: &mut Tensor,
+    ) -> Result<(), BackendError>;
+
+    /// Copia as linhas `tokens` da tabela de embedding para `output`.
+    ///
+    /// - `table`: rank 2, forma `[vocab, embedding_dim]`, densa ou quantizada;
+    /// - `tokens`: pelo menos um índice, todos menores que `vocab`;
+    /// - `output`: rank 2, forma `[tokens.len(), embedding_dim]`, denso.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de rank, forma, parâmetro ou tipo conforme a validação.
+    fn embedding_batch(
+        &self,
+        table: &Tensor,
+        tokens: &[u32],
+        output: &mut Tensor,
+    ) -> Result<(), BackendError>;
+
+    /// RMSNorm linha a linha para um lote de tokens.
+    ///
+    /// - `input`, `output`: rank 2, forma `[lote, n]`, densos;
+    /// - `weight`: rank 1, forma `[n]`, denso;
+    /// - `epsilon`: valor finito maior que zero.
+    ///
+    /// Cada linha é normalizada de forma independente, como em
+    /// [`rms_norm`](Self::rms_norm).
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de rank, forma, parâmetro ou tipo conforme a validação.
+    fn rms_norm_batch(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        epsilon: f32,
+        output: &mut Tensor,
+    ) -> Result<(), BackendError>;
+
+    /// RoPE aplicado no lugar a um lote de tokens.
+    ///
+    /// `input` tem forma `[lote, n_heads, head_dim]`; o token `t` é rotacionado
+    /// como em [`rope`](Self::rope) na posição `params.position + t`.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de rank, forma, parâmetro ou tipo conforme a validação.
+    fn rope_batch(&self, input: &mut Tensor, params: RopeParams) -> Result<(), BackendError>;
+
+    /// Atenção causal em lote sobre um KV cache já preenchido.
+    ///
+    /// - `query` e `output`: forma `[lote, n_heads, head_dim]`;
+    /// - `keys` e `values`: forma `[n_kv, capacity, head_dim]`;
+    /// - o token `t` atende às posições `0..start_position + t + 1`, com as
+    ///   mesmas regras de GQA/MQA e softmax de [`attention`](Self::attention).
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de rank, forma, parâmetro ou tipo conforme a validação.
+    fn attention_batch(
+        &self,
+        query: &Tensor,
+        keys: &Tensor,
+        values: &Tensor,
+        start_position: usize,
+        scale: f32,
         output: &mut Tensor,
     ) -> Result<(), BackendError>;
 }

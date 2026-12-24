@@ -7,6 +7,7 @@ use lobster_llm_gguf::GgufFile;
 use crate::config::LlamaConfig;
 use crate::error::ModelError;
 use crate::kv_cache::KvCache;
+use crate::prefill::PREFILL_CHUNK;
 use crate::weights::LlamaWeights;
 use crate::workspace::Workspace;
 
@@ -16,8 +17,8 @@ use crate::workspace::Workspace;
 /// [`forward`](Self::forward) recebe um `&dyn Backend`. Aceita pesos F32, F16
 /// e quantizados (Q8_0, Q4_0, Q4_K e Q6_K).
 pub struct LlamaModel {
-    config: LlamaConfig,
-    weights: LlamaWeights,
+    pub(crate) config: LlamaConfig,
+    pub(crate) weights: LlamaWeights,
 }
 
 impl std::fmt::Debug for LlamaModel {
@@ -58,9 +59,10 @@ impl LlamaModel {
 
     /// Executa o forward dos tokens informados e escreve os logits do último token.
     ///
-    /// Os tokens são processados em sequência, cada um na posição seguinte do
-    /// cache (`cache.len()`); o cache é avançado ao final de cada token. A
-    /// saída `logits` deve ter forma `[n_vocab]`.
+    /// Um único token usa o caminho de decodificação; prompts com vários tokens
+    /// são processados em lotes de até [`PREFILL_CHUNK`] tokens (prefill em
+    /// lote, com atenção causal) a partir de `cache.len()`. O cache é avançado
+    /// ao final de cada lote. A saída `logits` deve ter forma `[n_vocab]`.
     ///
     /// # Errors
     ///
@@ -102,21 +104,25 @@ impl LlamaModel {
             });
         }
 
-        let mut workspace = Workspace::new(&self.config)?;
         let output_weight = self
             .weights
             .output
             .as_ref()
             .unwrap_or(&self.weights.token_embd);
-        for &token in tokens {
+        if tokens.len() == 1 {
+            let mut workspace = Workspace::new(&self.config)?;
             self.forward_token(
                 backend,
-                token as usize,
+                tokens[0] as usize,
                 cache,
                 &mut workspace,
                 output_weight,
                 logits,
             )?;
+            return Ok(());
+        }
+        for chunk in tokens.chunks(PREFILL_CHUNK) {
+            self.forward_batch(backend, chunk, cache, output_weight, logits)?;
         }
         Ok(())
     }

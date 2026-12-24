@@ -81,21 +81,24 @@ pub(crate) fn rms_norm(input: &Tensor, weight: &Tensor, epsilon: f32, output: &m
     }
 }
 
-/// RoPE no lugar, com pares consecutivos (`Normal`) ou separados (`Neox`).
-pub(crate) fn rope(input: &mut Tensor, params: RopeParams) {
-    let RopeParams {
-        position,
-        n_heads,
-        head_dim,
-        rope_dim,
-        freq_base,
-        rope_type,
-    } = params;
-    let mut data = SliceMut::new(input);
+/// Aplica RoPE em um token armazenado a partir de `offset` em `data`.
+///
+/// `data` contém `n_heads` cabeças de `head_dim` valores consecutivos por
+/// token; os `rope_dim` primeiros canais de cada cabeça são rotacionados.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rope_apply(
+    data: &mut SliceMut<'_>,
+    offset: usize,
+    position: usize,
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    freq_base: f32,
+    rope_type: RopeType,
+) {
     let half = rope_dim / 2;
-
     for head in 0..n_heads {
-        let base = head * head_dim;
+        let base = offset + head * head_dim;
         for pair in 0..half {
             let frequency = freq_base.powf(-2.0 * pair as f32 / rope_dim as f32);
             let angle = position as f32 * frequency;
@@ -110,6 +113,22 @@ pub(crate) fn rope(input: &mut Tensor, params: RopeParams) {
             data.set(second_index, first * sin + second * cos);
         }
     }
+}
+
+/// RoPE no lugar, com pares consecutivos (`Normal`) ou separados (`Neox`).
+pub(crate) fn rope(input: &mut Tensor, params: RopeParams) {
+    let RopeParams {
+        position,
+        n_heads,
+        head_dim,
+        rope_dim,
+        freq_base,
+        rope_type,
+    } = params;
+    let mut data = SliceMut::new(input);
+    rope_apply(
+        &mut data, 0, position, n_heads, head_dim, rope_dim, freq_base, rope_type,
+    );
 }
 
 /// Atenção de query única sobre um KV cache `[n_kv, capacity, head_dim]`.

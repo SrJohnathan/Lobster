@@ -15,27 +15,28 @@ use crate::slice::{Slice, SliceMut};
 
 /// Indica se o formato usa o caminho inteiro Q8_K com AVX2/FMA.
 #[cfg(target_arch = "x86_64")]
-fn use_q8k_kernel(dtype: DType) -> bool {
+pub(crate) fn use_q8k_kernel(dtype: DType) -> bool {
     matches!(dtype, DType::Q4_K | DType::Q6_K) && crate::simd_avx2::available()
 }
 
 /// Em arquiteturas sem AVX2, os formatos K-quant usam o caminho escalar F32.
 #[cfg(not(target_arch = "x86_64"))]
-fn use_q8k_kernel(_dtype: DType) -> bool {
+pub(crate) fn use_q8k_kernel(_dtype: DType) -> bool {
     false
 }
 
 /// Visão validada de uma matriz quantizada em linhas de blocos completos.
-struct QuantMatrix<'a> {
-    dtype: DType,
-    data: &'a [u8],
-    rows: usize,
-    row_bytes: usize,
+pub(crate) struct QuantMatrix<'a> {
+    pub(crate) dtype: DType,
+    pub(crate) data: &'a [u8],
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+    pub(crate) row_bytes: usize,
 }
 
 impl<'a> QuantMatrix<'a> {
     /// Valida a matriz quantizada e calcula o tamanho de cada linha em bytes.
-    fn new(weight: &'a Tensor) -> Result<Self, BackendError> {
+    pub(crate) fn new(weight: &'a Tensor) -> Result<Self, BackendError> {
         const OP: &str = "mat_vec";
         let dtype = weight.dtype();
         let data = weight
@@ -70,19 +71,20 @@ impl<'a> QuantMatrix<'a> {
             dtype,
             data,
             rows,
+            cols,
             row_bytes,
         })
     }
 
     /// Bytes da linha `row`, com todos os seus blocos completos.
-    fn row(&self, row: usize) -> &[u8] {
+    pub(crate) fn row(&self, row: usize) -> &[u8] {
         let start = row * self.row_bytes;
         &self.data[start..start + self.row_bytes]
     }
 }
 
 /// Extrai as ativações como `&[f32]`, convertendo F16 uma única vez por chamada.
-fn activations(input: &Tensor) -> (Vec<f32>, Option<&[f32]>) {
+pub(crate) fn activations(input: &Tensor) -> (Vec<f32>, Option<&[f32]>) {
     match Slice::new(input) {
         Slice::F32(values) => (Vec::new(), Some(values)),
         Slice::F16(values) => {
@@ -160,7 +162,12 @@ fn prepare_q8(x: &[f32], dtype: DType) -> Option<Vec<BlockQ8K>> {
 }
 
 /// Produto escalar de uma linha escolhendo o kernel AVX2 ou o escalar F32.
-fn dot_row_with(row_data: &[u8], x: &[f32], q8: Option<&[BlockQ8K]>, dtype: DType) -> f32 {
+pub(crate) fn dot_row_with(
+    row_data: &[u8],
+    x: &[f32],
+    q8: Option<&[BlockQ8K]>,
+    dtype: DType,
+) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if let Some(q8) = q8 {
         // SAFETY: `prepare_q8` só devolve blocos quando `use_q8k_kernel`

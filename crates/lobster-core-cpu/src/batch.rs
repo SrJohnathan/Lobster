@@ -1,0 +1,260 @@
+//! Validação e despacho das operações em lote (prefill) do backend CPU.
+
+use lobster_core_backend::{BackendError, RopeParams};
+use lobster_core_tensor::Tensor;
+
+use crate::cpu::{CpuBackend, PARALLEL_MIN_WORK};
+use crate::ops_batch;
+use crate::ops_quant_batch;
+use crate::ops_quant_embed;
+use crate::validate::{
+    expect_dense, expect_finite, expect_output_shape, expect_positive, expect_rank, expect_shape,
+};
+
+/// Produto matriz-matriz em lote, escolhendo kernel quantizado/denso e pool.
+pub(crate) fn mat_mul(
+    backend: &CpuBackend,
+    weight: &Tensor,
+    input: &Tensor,
+    output: &mut Tensor,
+) -> Result<(), BackendError> {
+    const OP: &str = "mat_mul";
+    expect_rank(weight, OP, 2, "2 ([linhas, colunas])")?;
+    expect_rank(input, OP, 2, "2 ([lote, colunas])")?;
+    expect_rank(output, OP, 2, "2 ([lote, linhas])")?;
+    let w_dims = weight.shape().dims();
+    let (rows, cols) = (w_dims[0], w_dims[1]);
+    let i_dims = input.shape().dims();
+    let (batch, input_cols) = (i_dims[0], i_dims[1]);
+    if input_cols != cols {
+        return Err(BackendError::ShapeMismatch {
+            op: OP,
+            detail: format!("colunas da entrada ({input_cols}) diferentes das do peso ({cols})"),
+        });
+    }
+    if batch == 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "lote",
+        });
+    }
+    expect_output_shape(output, OP, &[batch, rows])?;
+    expect_dense(input, OP)?;
+    expect_dense(output, OP)?;
+    let work = rows.saturating_mul(cols).saturating_mul(batch);
+    let parallel = backend.pool().is_some() && rows >= 2 && work >= PARALLEL_MIN_WORK;
+    if weight.dtype().is_quantized() {
+        if parallel {
+            if let Some(pool) = backend.pool() {
+                return ops_quant_batch::mat_mul_parallel(weight, input, output, pool);
+            }
+        }
+        return ops_quant_batch::mat_mul(weight, input, output);
+    }
+    expect_dense(weight, OP)?;
+    ops_batch::mat_mul(weight, input, output);
+    Ok(())
+}
+
+/// Embedding em lote: valida tabela, tokens e saída antes de escrever.
+pub(crate) fn embedding_batch(
+    table: &Tensor,
+    tokens: &[u32],
+    output: &mut Tensor,
+) -> Result<(), BackendError> {
+    const OP: &str = "embedding_batch";
+    expect_rank(table, OP, 2, "2 ([vocab, embedding_dim])")?;
+    expect_rank(output, OP, 2, "2 ([lote, embedding_dim])")?;
+    let table_dims = table.shape().dims();
+    let (vocab, dim) = (table_dims[0], table_dims[1]);
+    if dim == 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "embedding_dim",
+        });
+    }
+    if tokens.is_empty() {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "tokens",
+        });
+    }
+    expect_output_shape(output, OP, &[tokens.len(), dim])?;
+    expect_dense(output, OP)?;
+    for &token in tokens {
+        if token as usize >= vocab {
+            return Err(BackendError::InvalidParameter {
+                op: OP,
+                name: "token",
+            });
+        }
+    }
+    let dtype = table.dtype();
+    if dtype.is_quantized() {
+        if dim % dtype.block_values() != 0 {
+            return Err(BackendError::ShapeMismatch {
+                op: OP,
+                detail: format!(
+                    "embedding_dim ({dim}) não é múltiplo do bloco de {} valores de {}",
+                    dtype.block_values(),
+                    dtype.as_str()
+                ),
+            });
+        }
+    } else {
+        expect_dense(table, OP)?;
+    }
+    ops_quant_embed::embedding_batch(table, tokens, output)
+}
+
+/// RMSNorm em lote: valida `[lote, n]` e o vetor de pesos `[n]`.
+pub(crate) fn rms_norm_batch(
+    input: &Tensor,
+    weight: &Tensor,
+    epsilon: f32,
+    output: &mut Tensor,
+) -> Result<(), BackendError> {
+    const OP: &str = "rms_norm_batch";
+    expect_rank(input, OP, 2, "2 ([lote, n])")?;
+    expect_rank(weight, OP, 1, "1 ([n])")?;
+    expect_rank(output, OP, 2, "2 ([lote, n])")?;
+    let dims = input.shape().dims();
+    let (batch, n) = (dims[0], dims[1]);
+    if batch == 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "lote",
+        });
+    }
+    if n == 0 {
+        return Err(BackendError::InvalidParameter { op: OP, name: "n" });
+    }
+    expect_shape(weight, OP, &[n])?;
+    expect_output_shape(output, OP, dims)?;
+    expect_positive(OP, "epsilon", epsilon)?;
+    expect_dense(input, OP)?;
+    expect_dense(weight, OP)?;
+    expect_dense(output, OP)?;
+    ops_batch::rms_norm_batch(input, weight, epsilon, output);
+    Ok(())
+}
+
+/// RoPE em lote: valida `[lote, n_heads, head_dim]` e os parâmetros.
+pub(crate) fn rope_batch(input: &mut Tensor, params: RopeParams) -> Result<(), BackendError> {
+    const OP: &str = "rope_batch";
+    let RopeParams {
+        position,
+        n_heads,
+        head_dim,
+        rope_dim,
+        freq_base,
+        ..
+    } = params;
+    expect_rank(input, OP, 3, "3 ([lote, n_heads, head_dim])")?;
+    let dims = input.shape().dims();
+    let batch = dims[0];
+    if batch == 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "lote",
+        });
+    }
+    if n_heads == 0 || head_dim == 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "n_heads/head_dim",
+        });
+    }
+    expect_shape(input, OP, &[batch, n_heads, head_dim])?;
+    if rope_dim == 0 || rope_dim % 2 != 0 || rope_dim > head_dim {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "rope_dim",
+        });
+    }
+    expect_positive(OP, "freq_base", freq_base)?;
+    if position.checked_add(batch - 1).is_none() {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "position",
+        });
+    }
+    expect_dense(input, OP)?;
+    ops_batch::rope_batch(input, params);
+    Ok(())
+}
+
+/// Atenção causal em lote: valida query/keys/values/saída e a janela causal.
+pub(crate) fn attention_batch(
+    query: &Tensor,
+    keys: &Tensor,
+    values: &Tensor,
+    start_position: usize,
+    scale: f32,
+    output: &mut Tensor,
+) -> Result<(), BackendError> {
+    const OP: &str = "attention_batch";
+    expect_rank(query, OP, 3, "3 ([lote, n_heads, head_dim])")?;
+    expect_rank(keys, OP, 3, "3 ([n_kv, capacity, head_dim])")?;
+    expect_rank(values, OP, 3, "3 ([n_kv, capacity, head_dim])")?;
+    expect_rank(output, OP, 3, "3 ([lote, n_heads, head_dim])")?;
+    let q_dims = query.shape().dims();
+    let (batch, n_heads, head_dim) = (q_dims[0], q_dims[1], q_dims[2]);
+    if batch == 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "lote",
+        });
+    }
+    if n_heads == 0 || head_dim == 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "n_heads/head_dim",
+        });
+    }
+    let kv_dims = keys.shape().dims();
+    let (n_kv, capacity, kv_head_dim) = (kv_dims[0], kv_dims[1], kv_dims[2]);
+    if n_kv == 0 || capacity == 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "keys",
+        });
+    }
+    if kv_head_dim != head_dim {
+        return Err(BackendError::ShapeMismatch {
+            op: OP,
+            detail: format!(
+                "head_dim das chaves ({kv_head_dim}) diferente do da query ({head_dim})"
+            ),
+        });
+    }
+    expect_shape(values, OP, kv_dims)?;
+    if n_heads % n_kv != 0 {
+        return Err(BackendError::ShapeMismatch {
+            op: OP,
+            detail: format!("n_heads ({n_heads}) precisa ser múltiplo de n_kv ({n_kv})"),
+        });
+    }
+    expect_output_shape(output, OP, q_dims)?;
+    let Some(max_seq) = start_position.checked_add(batch) else {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "start_position",
+        });
+    };
+    if max_seq > capacity {
+        return Err(BackendError::ShapeMismatch {
+            op: OP,
+            detail: format!(
+                "start_position + lote ({max_seq}) excede a capacidade do cache ({capacity})"
+            ),
+        });
+    }
+    expect_finite(OP, "scale", scale)?;
+    expect_dense(query, OP)?;
+    expect_dense(keys, OP)?;
+    expect_dense(values, OP)?;
+    expect_dense(output, OP)?;
+    ops_batch::attention_batch(query, keys, values, start_position, scale, output);
+    Ok(())
+}

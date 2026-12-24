@@ -44,10 +44,12 @@ Crates planejados para fases seguintes (`lobster-core-wgpu`, `lobster-server`,
   `rel_l2 = 0,0167` e `cosine = 0,99986`, top-1 e sequência greedy de 8 tokens
   idênticos.
 - **Fase 4:** parcial — kernels AVX2/FMA para Q4_K/Q6_K × Q8_K com dispatch em
-  runtime, pool Rayon (`--threads`), comando `lobster bench` e benchmark
-  registrado no TinyLlama Q4_K_M (4 threads: decode ~20,2 tok/s contra ~35,4 do
-  llama.cpp; prefill ~19,4 contra ~137 tok/s). Pendentes: NEON (validar em ARM),
-  prefill em lote, layouts intercalados/repack e carga zero-copy.
+  runtime, pool Rayon (`--threads`), prefill em lote com atenção causal
+  (chunks de 64 tokens), comando `lobster bench` e benchmark registrado no
+  TinyLlama Q4_K_M (4 threads: decode ~18,5–20,2 tok/s contra ~35,4 do
+  llama.cpp; prefill ~29,7–31,8 contra ~137 tok/s). Pendentes: NEON (validar em
+  ARM), kernels matriz-matriz/repack e carga zero-copy. A Fase 5 (Android) foi
+  adiada por decisão do usuário.
 
 Detalhes em [FASES.md](FASES.md).
 

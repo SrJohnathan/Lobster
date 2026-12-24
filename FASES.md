@@ -15,8 +15,8 @@ pronto forem atendidos e validados.
 | 1 | `lobster-llm-gguf`, tokenizer e CLI de inspeção | Metadados/tensores validados; tokens iguais aos do llama.cpp em textos de teste | **Concluída** (escopo SPM + BPE GPT-2) |
 | 2 | Core mínimo e CPU escalar F32/F16 | Um Llama pequeno gera logits próximos aos do llama.cpp; comparação por operador/camada | **Concluída** (escopo F32/F16; paridade direta com llama.cpp validada com TinyLlama na Fase 3) |
 | 3 | Quantização Q8_0, Q4_0, Q4_K e Q6_K | Resultados numéricos dentro da tolerância definida; saída greedy comparável em prompts curtos | **Concluída** |
-| 4 | CPU SIMD e multithread | AVX2/NEON comparados ao escalar; benchmark registrado contra llama.cpp | **Parcial** (AVX2/FMA e threads concluídos; NEON e prefill em lote pendentes) |
-| 5 | Android ARM64 | CLI ou app mínimo gera texto em aparelho real, com RAM e temperatura medidas | Pendente |
+| 4 | CPU SIMD e multithread | AVX2/NEON comparados ao escalar; benchmark registrado contra llama.cpp | **Parcial** (AVX2/FMA, threads e prefill em lote concluídos; NEON, repack e carga zero-copy pendentes) |
+| 5 | Android ARM64 | CLI ou app mínimo gera texto em aparelho real, com RAM e temperatura medidas | Adiada por decisão do usuário (pendente) |
 | 6 | Runtime e servidor | Streaming, cancelamento, API OpenAI-compatible e suporte inicial a Qwen | Pendente |
 | 7 | `lobster-core-wgpu` | Backend executa operações corretas e supera CPU em pelo menos um cenário desktop e um dispositivo móvel testados | Pendente |
 
@@ -145,7 +145,7 @@ Pendências:
 
 ## Fase 4 — CPU SIMD e multithread
 
-**Status:** Parcial — AVX2/FMA e multithread concluídos e medidos; NEON, layouts intercalados e prefill em lote pendentes
+**Status:** Parcial — AVX2/FMA, multithread e prefill em lote concluídos e medidos; NEON, layouts intercalados e carga zero-copy pendentes
 
 Entregas concluídas:
 
@@ -153,6 +153,7 @@ Entregas concluídas:
 - [x] `CpuBackend` com `with_threads(n)` (pool Rayon persistente; `Default` = 1 thread), `BackendError::ThreadPoolFailed`, `Runtime::open_with_threads`/`from_gguf_with_threads` e `RuntimeError::Backend`.
 - [x] Paralelismo em `mat_vec` denso e quantizado (saída F32/F16): linhas distribuídas no pool quando `linhas * colunas >= 3_000_000`; limiar medido em `i5-13400F` (matriz 256×2048 perde ~70 µs com sincronização; 2048×2048 empata; 5632×2048 ganha ~2×).
 - [x] Kernels AVX2/FMA para Q4_K × Q8_K e Q6_K × Q8_K, portados de `ggml-cpu/arch/x86/quants.c` (MIT), com quantização das ativações em Q8_K (`q8k.rs`, portada de `ggml-quants.c`) e dispatch em runtime (`is_x86_feature_detected!("avx2")` + `"fma"`). CPUs sem AVX2/FMA e formatos Q8_0/Q4_0 usam o caminho escalar F32 existente.
+- [x] Prefill em lote: novos métodos no contrato `Backend` (`mat_mul`, `embedding_batch`, `rms_norm_batch`, `rope_batch`, `attention_batch`), kernels em lote no CPU (`ops_batch.rs`, `ops_quant_batch.rs`, `embedding_batch`), `KvCache::write_batch`/`advance_by`, `BatchWorkspace` e `LlamaModel::forward_batch` com atenção causal e chunks de `PREFILL_CHUNK = 64` tokens; `forward` com 1 token mantém o caminho incremental. `mat_mul` quantizado percorre as linhas do peso no laço externo e os tokens no interno (linha do peso em cache) e transpõe o resultado. Testes: 6 de operações em lote contra as versões por token, prefill multi-chunk (70 tokens) igual ao incremental e paridade/greedy do TinyLlama inalterados.
 - [x] Testes: 4 unitários em `lobster-core-cpu` (Q8_K e AVX2 contra referência inteira escalar `q8k_ref.rs`, tolerância 1e-4), testes de integração de `mat_vec`/embedding/erros/paralelo/RoPE, tolerâncias atualizadas para o caminho Q8_K (2% em `mat_vec`, 3% em logits sintéticos), paridade com llama.cpp mantida (top-1 e 8 tokens greedy idênticos; `rel_l2 = 0,0197`, `cosine = 0,9998`).
 - [x] Benchmark registrado (Windows, Intel Core i5-13400F 10C/16T, `rustc` release padrão, TinyLlama Q4_K_M, contexto 64):
 
@@ -160,27 +161,26 @@ Entregas concluídas:
   | --- | ---: | ---: |
   | Escalar, 1 thread (prompt 8/gen 4) | 0,44 | 0,44 |
   | Escalar, 8 threads (prompt 8/gen 4) | 2,53 | 2,28 |
-  | AVX2/FMA, 1 thread (mediana de 3) | 6,52 | 6,77 |
-  | AVX2/FMA, 2 threads (mediana de 3) | 14,61 | 14,55 |
-  | AVX2/FMA, 4 threads (mediana de 3) | 19,44 | 20,21 |
-  | AVX2/FMA, 8 threads (mediana de 3) | 18,04 | 18,56 |
+  | AVX2/FMA + prefill em lote, 1 thread (mediana de 3) | 6,81 | 5,44–5,85 |
+  | AVX2/FMA + prefill em lote, 4 threads (mediana de 3) | 29,69 (29,3–32,2) | 18,52 (18,0–21,0) |
+  | AVX2/FMA + prefill em lote, 8 threads (mediana de 3) | 31,80 (30,6–32,0) | 18,42–18,53 |
   | llama.cpp `b1-0fd7adf`, 4 threads (prompt 17/n 9) | ~137 | ~35,4 |
 
-  Os números escalares foram medidos antes do SIMD (prompt 8/gen 4); os de AVX2 com prompt 16/gen 8 (3 execuções; houve variação de ~15% entre execuções neste ambiente). O llama.cpp foi compilado localmente com MSVC 2022 + NMake (AVX2/OpenMP, `-ngl 0`, `-t 4`, `--temp 0`, `-no-cnv`). Em 4 threads o decode ficou em ~57–59% do llama.cpp e o prefill em ~14%, pois o Lobster ainda processa o prompt token a token (sem multiplicação matriz-matriz em lote). Microbenchmarks: `mat_vec` Q4_K ~19–21 GB/s e Q6_K ~14 GB/s em 4 threads; matriz pequena 256×2048 custa ~70 µs de sincronização do pool.
+  Os números escalares foram medidos antes do SIMD (prompt 8/gen 4); os de AVX2 com prompt 16/gen 8 (3 execuções; houve variação de ~10–15% entre execuções neste ambiente). O llama.cpp foi compilado localmente com MSVC 2022 + NMake (AVX2/OpenMP, `-ngl 0`, `-t 4`, `--temp 0`, `-no-cnv`). O prefill em lote elevou o prefill de ~19,4 para ~29,7–31,8 tok/s (≈1,6×) sem alterar os logits/greedy; o decode permaneceu em ~18,5–20,2 tok/s. Em 4 threads o decode ficou em ~52–57% do llama.cpp e o prefill em ~22–23%, pois o `mat_mul` em lote ainda executa o produto completo por token (sem kernels matriz-matriz com bloqueio de registradores/repack como Q4_K_8/Q6_K_8). Microbenchmarks: `mat_vec` Q4_K ~19–21 GB/s e Q6_K ~14 GB/s em 4 threads; matriz pequena 256×2048 custa ~70 µs de sincronização do pool.
 - [x] Validação: `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace` (156 aprovados + 6 opt-in ignorados) e `cargo check --workspace --target aarch64-linux-android` aprovados localmente.
 
 Pendências:
 
 - [ ] NEON (aarch64): não implementado nem executado neste ambiente (sem hardware ARM/qemu); o target Android compila com o fallback escalar. Validar em aparelho real na Fase 5.
-- [ ] Prefill em lote (matriz-matriz): processar vários tokens do prompt reutilizando os blocos de peso, para aproximar os ~137 tok/s do llama.cpp; hoje o prefill custa o mesmo que o decode por token.
-- [ ] Layouts intercalados/repack (como Q4_K_8/Q6_K_8 do llama.cpp) e pool de threads sem Rayon/spin para reduzir o custo de sincronização e fechar a lacuna de decode (~58% → meta de 80%).
+- [ ] Kernels matriz-matriz com bloqueio de registradores (processar 2–8 tokens por bloco de peso em registradores) e layouts intercalados/repack (Q4_K_8/Q6_K_8 do llama.cpp): o prefill em lote já reutiliza a linha do peso no cache, mas ainda executa o dot completo por token; o llama.cpp chega a ~137 tok/s em prefill e ~35 tok/s em decode.
+- [ ] Pool de threads sem Rayon/spin ou fusão de projeções (Q/K/V e gate/up numa única região paralela) para reduzir o custo de sincronização e fechar a lacuna de decode (~52–57% → meta de 80%).
 - [ ] Carregamento zero-copy do mmap (hoje os bytes são copiados para `Vec<u8>`: ~0,7–1,0 s contra ~86 ms do llama.cpp).
 - [ ] Kernels AVX2 dedicados para Q8_0/Q4_0 (hoje escalares; TinyLlama Q4_K_M não os usa).
 - [ ] Benchmarks adicionais em hardware mais limitado (ARM/Android e outro desktop) e mais repetições para reduzir a variância.
 
 ## Fase 5 — Android ARM64
 
-**Status:** Pendente
+**Status:** Adiada por decisão do usuário — permanece pendente; o foco segue para as pendências da Fase 4 e depois a Fase 6
 
 Escopo:
 
@@ -230,7 +230,8 @@ Escopo:
 - **2026-12-24 — Rayon em `lobster-core-cpu`:** dependência Rust pura para o pool persistente com `par_iter` seguro sobre fatias mutáveis; a biblioteca padrão não oferece pool persistente com empréstimo com escopo. O caminho padrão (`threads = 1`) continua sem pool e sem overhead.
 - **2026-12-24 — Q8_K nas ativações:** com AVX2+FMA, Q4_K/Q6_K quantizam o vetor de ativação em Q8_K (como o llama.cpp) e multiplicam em inteiro; CPUs sem AVX2 e os formatos Q8_0/Q4_0 mantêm o caminho escalar F32 de decodificação exata. As tolerâncias dos testes foram definidas por caminho (2% em `mat_vec`, 3% em logits sintéticos).
 - **2026-12-24 — Limiar paralelo:** `PARALLEL_MIN_WORK = 3_000_000` pesos medido em `i5-13400F`; o pool Rayon tem custo de sincronização de ~70 µs por chamada, então matrizes pequenas (ex.: 256×2048) ficam no caminho escalar.
-- **2026-12-24 — Benchmark da Fase 4:** TinyLlama Q4_K_M, i5-13400F, 4 threads: decode ~20,2 tok/s contra ~35,4 tok/s do llama.cpp (AVX2+OpenMP+repack); prefill ~19,4 tok/s contra ~137 tok/s (llama.cpp processa o prompt em lote). Scalar→AVX2+4 threads deu ~46× no decode. NEON, repack e prefill em lote ficam registrados como pendências.
+- **2026-12-24 — Prefill em lote:** `LlamaModel::forward` usa lotes de até 64 tokens com atenção causal (`attention_batch`) e cache escrito por lote; o token único continua no caminho incremental. `mat_mul` quantizado usa a linha do peso no laço externo e os tokens no interno, o que reutiliza a linha em cache; o resultado é idêntico ao `mat_vec` por token (testes e paridade do TinyLlama inalterados).
+- **2026-12-24 — Benchmark da Fase 4:** TinyLlama Q4_K_M, i5-13400F, 4 threads: decode ~18,5–20,2 tok/s contra ~35,4 tok/s do llama.cpp (AVX2+OpenMP+repack); prefill ~29,7–31,8 tok/s contra ~137 tok/s (llama.cpp com kernels matriz-matriz + repack). Scalar→AVX2+4 threads deu ~46× no decode e ~1,6× adicional no prefill com o lote. NEON, repack e carga zero-copy ficam registrados como pendências; a Fase 5 (Android) foi adiada por decisão do usuário.
 - **2026-12-24 — Runtime mínimo:** Fase 2 entrega apenas carregamento + forward + greedy; sampling, templates, streaming e cancelamento ficam para a Fase 6.
 - **2026-12-24 — F16 no core-quant:** `F16` foi movido para `lobster-core-quant` (que não depende de nenhum outro crate) e re-exportado por `lobster-core-tensor`; os blocos quantizados precisam converter escalas F16 sem criar dependência circular.
 - **2026-12-24 — Pesos quantizados no Tensor:** `Tensor` ganhou armazenamento `Quantized` com bytes de blocos; `to_f32`/`get_f32` dequantizam sob demanda para referência/testes, enquanto os kernels de inferência consomem `as_bytes` bloco a bloco em buffers fixos na pilha.
@@ -246,3 +247,4 @@ Escopo:
 - **2026-12-24:** Fase 2 concluída no escopo F32/F16: Core tensorial, contrato de backend, CPU escalar, modelos Llama (config, pesos, KV cache, forward) e runtime mínimo com geração greedy; 120 testes aprovados no workspace.
 - **2026-12-24:** Fase 3 concluída: blocos e dequantização em `lobster-core-quant`, tensores quantizados, kernels `mat_vec`/`embedding` na CPU, carregamento no modelo Llama e validação com TinyLlama real; paridade direta com llama.cpp compilado localmente (logits com `rel_l2 = 0,0167`, `cosine = 0,99986`, top-1 e 8 tokens greedy idênticos) e correção do RoPE do Llama para pares consecutivos (`Normal`). 146 testes aprovados + 6 opt-in.
 - **2026-12-24:** Fase 4 (parcial): CLI `bench`, kernels AVX2/FMA Q4_K/Q6_K × Q8_K com dispatch em runtime, pool Rayon e `with_threads` no backend/runtime, limiar paralelo medido; benchmark registrado (decode ~20,2 tok/s em 4 threads contra ~35,4 tok/s do llama.cpp; prefill ~19,4 contra ~137 tok/s); 156 testes aprovados + 6 opt-in. Pendentes: NEON, prefill em lote, layouts intercalados/repack e carga zero-copy.
+- **2026-12-24:** Prefill em lote implementado (operações `mat_mul`, `embedding_batch`, `rms_norm_batch`, `rope_batch`, `attention_batch`, `KvCache::write_batch`, `LlamaModel::forward_batch` com chunks de 64): prefill ~29,7–31,8 tok/s em 4/8 threads (~1,6× sobre o token a token), logits/greedy idênticos; 163 testes aprovados + 6 opt-in. Fase 5 (Android) adiada por decisão do usuário.

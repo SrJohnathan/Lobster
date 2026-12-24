@@ -145,6 +145,77 @@ impl KvCache {
         Ok(())
     }
 
+    /// Escreve `count` tokens de chaves/valores a partir de `start_position`.
+    ///
+    /// `k` e `v` têm `count * n_kv * head_dim` valores na ordem
+    /// `[token, cabeça KV, head_dim]` (qualquer forma com esse total).
+    pub(crate) fn write_batch(
+        &mut self,
+        layer: usize,
+        start_position: usize,
+        k: &Tensor,
+        v: &Tensor,
+        count: usize,
+    ) -> Result<(), ModelError> {
+        let Some(end) = start_position.checked_add(count) else {
+            return Err(ModelError::ContextLengthExceeded {
+                capacity: self.capacity,
+            });
+        };
+        if end > self.capacity {
+            return Err(ModelError::ContextLengthExceeded {
+                capacity: self.capacity,
+            });
+        }
+        let kv_len = self.n_kv * self.head_dim;
+        let expected = count
+            .checked_mul(kv_len)
+            .ok_or(ModelError::InvalidConfig("tamanho do lote excede usize"))?;
+        let k_values = k.to_f32();
+        let v_values = v.to_f32();
+        if k_values.len() != expected || v_values.len() != expected {
+            return Err(ModelError::InvalidConfig(
+                "tensor de K/V com tamanho incompatível com o lote",
+            ));
+        }
+        let layer_cache = &mut self.layers[layer];
+        let keys = layer_cache
+            .keys
+            .as_f32_mut()
+            .ok_or(ModelError::InvalidConfig("KV cache deve ser F32"))?;
+        let values = layer_cache
+            .values
+            .as_f32_mut()
+            .ok_or(ModelError::InvalidConfig("KV cache deve ser F32"))?;
+        for t in 0..count {
+            let token_base = t * kv_len;
+            for head in 0..self.n_kv {
+                let src = token_base + head * self.head_dim;
+                let dst = (head * self.capacity + start_position + t) * self.head_dim;
+                keys[dst..dst + self.head_dim].copy_from_slice(&k_values[src..src + self.head_dim]);
+                values[dst..dst + self.head_dim]
+                    .copy_from_slice(&v_values[src..src + self.head_dim]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Avança `count` posições após processar um lote de tokens.
+    pub(crate) fn advance_by(&mut self, count: usize) -> Result<(), ModelError> {
+        let Some(new_len) = self.len.checked_add(count) else {
+            return Err(ModelError::ContextLengthExceeded {
+                capacity: self.capacity,
+            });
+        };
+        if new_len > self.capacity {
+            return Err(ModelError::ContextLengthExceeded {
+                capacity: self.capacity,
+            });
+        }
+        self.len = new_len;
+        Ok(())
+    }
+
     /// Avança a quantidade de posições preenchidas após processar um token.
     pub(crate) fn advance(&mut self) -> Result<(), ModelError> {
         if self.len >= self.capacity {
@@ -158,79 +229,5 @@ impl KvCache {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::LlamaConfig;
-    use lobster_core_tensor::F16;
-
-    /// Configuração mínima para exercitar o cache.
-    fn config() -> LlamaConfig {
-        LlamaConfig {
-            n_vocab: 4,
-            n_embd: 8,
-            n_layers: 2,
-            n_heads: 2,
-            n_kv_heads: 1,
-            head_dim: 4,
-            n_ffn: 8,
-            context_length: 4,
-            rms_epsilon: 1e-5,
-            rope_theta: 10_000.0,
-            rope_dim: 4,
-        }
-    }
-
-    #[test]
-    fn escreve_e_le_posicoes_por_camada() {
-        let mut cache = KvCache::new(&config(), 3).expect("cache");
-        let k0 = Tensor::from_f32(Shape::new(vec![1, 4]), vec![1.0, 2.0, 3.0, 4.0]).expect("k0");
-        let v0 = Tensor::from_f32(Shape::new(vec![1, 4]), vec![5.0, 6.0, 7.0, 8.0]).expect("v0");
-        cache.write(0, 0, &k0, &v0).expect("escrever posição 0");
-
-        // Posição 2 da camada 1, com chave em F16 para validar a conversão.
-        let k2 = Tensor::from_f16(
-            Shape::new(vec![1, 4]),
-            vec![
-                F16::from_f32(1.5),
-                F16::from_f32(-2.0),
-                F16::from_f32(0.25),
-                F16::from_f32(4.0),
-            ],
-        )
-        .expect("k2");
-        let v2 = Tensor::from_f32(Shape::new(vec![1, 4]), vec![-1.0, 0.5, 2.0, 3.0]).expect("v2");
-        cache.write(1, 2, &k2, &v2).expect("escrever posição 2");
-
-        let keys0 = cache.keys(0).as_f32().expect("cache F32");
-        assert_eq!(&keys0[0..4], &[1.0, 2.0, 3.0, 4.0]);
-        assert_eq!(&keys0[4..12], &[0.0; 8]);
-        let values0 = cache.values(0).as_f32().expect("cache F32");
-        assert_eq!(&values0[0..4], &[5.0, 6.0, 7.0, 8.0]);
-
-        let keys1 = cache.keys(1).as_f32().expect("cache F32");
-        assert_eq!(&keys1[0..8], &[0.0; 8]);
-        assert_eq!(&keys1[8..12], &[1.5, -2.0, 0.25, 4.0]);
-        let values1 = cache.values(1).as_f32().expect("cache F32");
-        assert_eq!(&values1[8..12], &[-1.0, 0.5, 2.0, 3.0]);
-
-        assert!(matches!(
-            cache.write(0, 3, &k0, &v0),
-            Err(ModelError::ContextLengthExceeded { capacity: 3 })
-        ));
-    }
-
-    #[test]
-    fn advance_respeita_capacidade_e_reset_zera_len() {
-        let mut cache = KvCache::new(&config(), 2).expect("cache");
-        cache.advance().expect("primeiro token");
-        cache.advance().expect("segundo token");
-        assert!(matches!(
-            cache.advance(),
-            Err(ModelError::ContextLengthExceeded { capacity: 2 })
-        ));
-        assert_eq!(cache.len(), 2);
-        cache.reset();
-        assert!(cache.is_empty());
-        cache.advance().expect("após reset");
-    }
-}
+#[path = "kv_cache_tests.rs"]
+mod tests;

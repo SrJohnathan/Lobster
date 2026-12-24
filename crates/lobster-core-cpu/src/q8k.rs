@@ -26,6 +26,11 @@ pub(crate) struct BlockQ8K {
 /// Quantiza `x` (múltiplo de 256) em blocos Q8_K, substituindo `out`.
 pub(crate) fn quantize_row(x: &[f32], out: &mut Vec<BlockQ8K>) {
     out.clear();
+    quantize_row_into(x, out);
+}
+
+/// Acrescenta a `out` os blocos Q8_K de `x` (múltiplo de 256).
+pub(crate) fn quantize_row_into(x: &[f32], out: &mut Vec<BlockQ8K>) {
     out.reserve(x.len() / 256);
     for chunk in x.chunks_exact(256) {
         out.push(quantize_block(chunk));
