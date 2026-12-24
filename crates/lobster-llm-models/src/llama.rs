@@ -13,8 +13,8 @@ use crate::workspace::Workspace;
 /// Modelo Llama carregado do GGUF, pronto para executar com qualquer backend.
 ///
 /// O modelo não conhece nem instancia backends concretos: cada chamada a
-/// [`forward`](Self::forward) recebe um `&dyn Backend`. Neste estágio apenas
-/// tensores F32 e F16 são aceitos.
+/// [`forward`](Self::forward) recebe um `&dyn Backend`. Aceita pesos F32, F16
+/// e quantizados (Q8_0, Q4_0, Q4_K e Q6_K).
 pub struct LlamaModel {
     config: LlamaConfig,
     weights: LlamaWeights,

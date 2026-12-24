@@ -229,6 +229,7 @@ pub fn encode(data: &[f32], dtype: DType) -> Vec<u8> {
                 out.extend_from_slice(&F16::from_f32(*value).to_bits().to_le_bytes());
             }
         }
+        other => panic!("tipo não suportado no TinyModel: {}", other.as_str()),
     }
     out
 }
@@ -238,6 +239,7 @@ fn ggml_type_id(dtype: DType) -> i32 {
     match dtype {
         DType::F32 => 0,
         DType::F16 => 1,
+        other => panic!("tipo não suportado no TinyModel: {}", other.as_str()),
     }
 }
 
@@ -268,6 +270,7 @@ fn random_values(name: &str, count: usize, scale: f32, dtype: DType, near_one: b
             match dtype {
                 DType::F32 => raw,
                 DType::F16 => F16::from_f32(raw).to_f32(),
+                other => panic!("tipo não suportado no TinyModel: {}", other.as_str()),
             }
         })
         .collect()

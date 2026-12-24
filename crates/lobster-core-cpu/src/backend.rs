@@ -4,9 +4,10 @@ use lobster_core_backend::{Backend, BackendError};
 use lobster_core_tensor::Tensor;
 
 use crate::ops;
+use crate::ops_quant;
 use crate::validate::{
-    expect_finite, expect_output_shape, expect_positive, expect_rank, expect_same_shape,
-    expect_shape,
+    expect_dense, expect_finite, expect_output_shape, expect_positive, expect_rank,
+    expect_same_shape, expect_shape,
 };
 
 /// Backend CPU escalar, sem SIMD nem threads.
@@ -31,6 +32,12 @@ impl Backend for CpuBackend {
         let (rows, cols) = (dims[0], dims[1]);
         expect_shape(input, OP, &[cols])?;
         expect_output_shape(output, OP, &[rows])?;
+        expect_dense(input, OP)?;
+        expect_dense(output, OP)?;
+        if weight.dtype().is_quantized() {
+            return ops_quant::mat_vec(weight, input, output);
+        }
+        expect_dense(weight, OP)?;
         ops::mat_vec(weight, input, output);
         Ok(())
     }
@@ -53,6 +60,9 @@ impl Backend for CpuBackend {
         expect_shape(weight, OP, dims)?;
         expect_output_shape(output, OP, dims)?;
         expect_positive(OP, "epsilon", epsilon)?;
+        expect_dense(input, OP)?;
+        expect_dense(weight, OP)?;
+        expect_dense(output, OP)?;
         ops::rms_norm(input, weight, epsilon, output);
         Ok(())
     }
@@ -82,6 +92,7 @@ impl Backend for CpuBackend {
             });
         }
         expect_positive(OP, "freq_base", freq_base)?;
+        expect_dense(input, OP)?;
         ops::rope(input, position, n_heads, head_dim, rope_dim, freq_base);
         Ok(())
     }
@@ -132,6 +143,10 @@ impl Backend for CpuBackend {
             });
         }
         expect_finite(OP, "scale", scale)?;
+        expect_dense(query, OP)?;
+        expect_dense(keys, OP)?;
+        expect_dense(values, OP)?;
+        expect_dense(output, OP)?;
         ops::attention(query, keys, values, seq_len, scale, output);
         Ok(())
     }
@@ -140,6 +155,9 @@ impl Backend for CpuBackend {
         const OP: &str = "swiglu";
         expect_same_shape(gate, up, OP)?;
         expect_same_shape(gate, output, OP)?;
+        expect_dense(gate, OP)?;
+        expect_dense(up, OP)?;
+        expect_dense(output, OP)?;
         ops::swiglu(gate, up, output);
         Ok(())
     }
@@ -148,6 +166,9 @@ impl Backend for CpuBackend {
         const OP: &str = "add";
         expect_same_shape(a, b, OP)?;
         expect_same_shape(a, output, OP)?;
+        expect_dense(a, OP)?;
+        expect_dense(b, OP)?;
+        expect_dense(output, OP)?;
         ops::add(a, b, output);
         Ok(())
     }
@@ -176,6 +197,11 @@ impl Backend for CpuBackend {
                 name: "token",
             });
         }
+        expect_dense(output, OP)?;
+        if table.dtype().is_quantized() {
+            return ops_quant::embedding(table, token, output);
+        }
+        expect_dense(table, OP)?;
         ops::embedding(table, token, output);
         Ok(())
     }

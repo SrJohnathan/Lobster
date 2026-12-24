@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use lobster_core_tensor::DType;
+
 /// Erro de validação ou execução de uma operação de backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendError {
@@ -28,6 +30,13 @@ pub enum BackendError {
         /// Nome do parâmetro inválido.
         name: &'static str,
     },
+    /// O tipo de armazenamento do tensor não é aceito pela operação.
+    UnsupportedDType {
+        /// Nome da operação.
+        op: &'static str,
+        /// Tipo encontrado no tensor.
+        dtype: DType,
+    },
 }
 
 impl fmt::Display for BackendError {
@@ -44,6 +53,13 @@ impl fmt::Display for BackendError {
             Self::ShapeMismatch { op, detail } => write!(f, "{op}: {detail}"),
             Self::InvalidParameter { op, name } => {
                 write!(f, "{op}: parâmetro inválido '{name}'")
+            }
+            Self::UnsupportedDType { op, dtype } => {
+                write!(
+                    f,
+                    "{op}: tipo {} não suportado pela operação",
+                    dtype.as_str()
+                )
             }
         }
     }

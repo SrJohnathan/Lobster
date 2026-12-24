@@ -1,6 +1,6 @@
 //! Testes da conversão F32 <-> F16.
 
-use lobster_core_tensor::F16;
+use lobster_core_quant::F16;
 
 #[test]
 fn valores_exatos_e_basicos() {

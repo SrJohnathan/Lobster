@@ -19,18 +19,24 @@ pub use error::BackendError;
 /// formas, ranks e parâmetros antes de escrever em `output`, retornando
 /// [`BackendError`] sem panic para entradas inválidas.
 ///
-/// Todos os tipos F32 e F16 são aceitos em qualquer operando; o acumulador é
-/// sempre `f32` e o resultado é convertido para o tipo de `output`.
+/// Todos os tipos F32 e F16 são aceitos em qualquer operando denso; o
+/// acumulador é sempre `f32` e o resultado é convertido para o tipo de `output`.
+/// Operações de peso ([`mat_vec`](Self::mat_vec) e
+/// [`embedding`](Self::embedding)) aceitam também pesos quantizados (`Q8_0`,
+/// `Q4_0`, `Q4_K` e `Q6_K`), consumidos diretamente em blocos; as demais
+/// operações exigem tensores densos e retornam [`BackendError::UnsupportedDType`]
+/// para tensores quantizados.
 pub trait Backend {
     /// Produto matriz-vetor `output = weight * input`.
     ///
-    /// - `weight`: rank 2, forma `[linhas, colunas]`, row-major;
-    /// - `input`: rank 1, forma `[colunas]`;
-    /// - `output`: rank 1, forma `[linhas]`.
+    /// - `weight`: rank 2, forma `[linhas, colunas]`, row-major; aceita F32,
+    ///   F16 ou formato quantizado com `colunas` múltiplo dos valores por bloco;
+    /// - `input`: rank 1, forma `[colunas]`, denso (F32/F16);
+    /// - `output`: rank 1, forma `[linhas]`, denso (F32/F16).
     ///
     /// # Errors
     ///
-    /// Retorna erro de rank, forma ou parâmetro conforme a validação.
+    /// Retorna erro de rank, forma, parâmetro ou tipo conforme a validação.
     fn mat_vec(
         &self,
         weight: &Tensor,
@@ -120,13 +126,14 @@ pub trait Backend {
 
     /// Copia a linha `token` da tabela de embedding para `output`.
     ///
-    /// - `table`: rank 2, forma `[vocab, embedding_dim]`;
-    /// - `output`: rank 1, forma `[embedding_dim]`;
+    /// - `table`: rank 2, forma `[vocab, embedding_dim]`, densa ou quantizada
+    ///   (com `embedding_dim` múltiplo dos valores por bloco);
+    /// - `output`: rank 1, forma `[embedding_dim]`, denso (F32/F16);
     /// - `token`: índice menor que `vocab`.
     ///
     /// # Errors
     ///
-    /// Retorna erro de rank, forma ou parâmetro conforme a validação.
+    /// Retorna erro de rank, forma, parâmetro ou tipo conforme a validação.
     fn embedding(
         &self,
         table: &Tensor,

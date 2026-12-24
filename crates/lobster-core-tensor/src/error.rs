@@ -29,6 +29,29 @@ pub enum TensorError {
         /// Tipo esperado pela operação.
         expected: crate::DType,
     },
+    /// Tensor quantizado com quantidade de elementos não múltipla do bloco.
+    QuantizedElementCount {
+        /// Tipo quantizado.
+        dtype: crate::DType,
+        /// Elementos totais da forma.
+        elements: usize,
+        /// Valores por bloco do tipo.
+        block_values: usize,
+    },
+    /// Bytes fornecidos para tensor quantizado diferem do esperado.
+    QuantizedByteLength {
+        /// Tipo quantizado.
+        dtype: crate::DType,
+        /// Bytes esperados.
+        expected: usize,
+        /// Bytes fornecidos.
+        actual: usize,
+    },
+    /// Tipo não quantizado usado na criação de tensor quantizado.
+    NotQuantized {
+        /// Tipo recebido.
+        dtype: crate::DType,
+    },
 }
 
 impl fmt::Display for TensorError {
@@ -49,6 +72,29 @@ impl fmt::Display for TensorError {
                 "tipo do tensor é {} mas a operação esperava {}",
                 actual.as_str(),
                 expected.as_str()
+            ),
+            Self::QuantizedElementCount {
+                dtype,
+                elements,
+                block_values,
+            } => write!(
+                f,
+                "{}: {elements} elementos não são múltiplos do bloco de {block_values} valores",
+                dtype.as_str()
+            ),
+            Self::QuantizedByteLength {
+                dtype,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "{}: {actual} bytes fornecidos, esperados {expected}",
+                dtype.as_str()
+            ),
+            Self::NotQuantized { dtype } => write!(
+                f,
+                "tipo {} não é quantizado; use from_f32/from_f16",
+                dtype.as_str()
             ),
         }
     }

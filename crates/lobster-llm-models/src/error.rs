@@ -3,7 +3,7 @@
 use std::fmt;
 
 use lobster_core_backend::BackendError;
-use lobster_core_tensor::TensorError;
+use lobster_core_tensor::{DType, TensorError};
 use lobster_llm_gguf::{GgmlType, GgufError};
 
 /// Erros retornados pela camada de modelos.
@@ -45,6 +45,13 @@ pub enum ModelError {
         expected: Vec<usize>,
         /// Forma encontrada (row-major).
         actual: Vec<usize>,
+    },
+    /// Tensor quantizado precisa ser uma matriz com colunas múltiplas do bloco.
+    QuantizedTensorLayout {
+        /// Nome do tensor.
+        name: String,
+        /// Tipo quantizado encontrado.
+        dtype: DType,
     },
     /// Bytes do tensor não correspondem à quantidade de elementos esperada.
     TensorDataLength {
@@ -90,7 +97,7 @@ impl fmt::Display for ModelError {
             Self::MissingTensor(name) => write!(f, "tensor obrigatório ausente: {name}"),
             Self::UnsupportedTensorType { name, ggml_type } => write!(
                 f,
-                "tensor '{name}' usa tipo {} ainda não suportado (apenas F32 e F16)",
+                "tensor '{name}' usa tipo {} ainda não suportado (suportados: F32, F16, Q8_0, Q4_0, Q4_K, Q6_K)",
                 ggml_type.as_str()
             ),
             Self::TensorShapeMismatch {
@@ -100,6 +107,11 @@ impl fmt::Display for ModelError {
             } => write!(
                 f,
                 "tensor '{name}' com forma {actual:?}, esperada {expected:?}"
+            ),
+            Self::QuantizedTensorLayout { name, dtype } => write!(
+                f,
+                "tensor quantizado '{name}' ({}) precisa ser matriz com colunas múltiplas do bloco",
+                dtype.as_str()
             ),
             Self::TensorDataLength {
                 name,

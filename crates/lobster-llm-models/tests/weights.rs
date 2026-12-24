@@ -94,8 +94,8 @@ fn forma_incompativel() {
 }
 
 #[test]
-fn tipo_quantizado_nao_suportado() {
-    // Modelo com embedding 32 para que a dimensão ne[0] seja múltipla do bloco Q8_0.
+fn tipo_nao_suportado() {
+    // Modelo com embedding 32 para que a dimensão ne[0] seja múltipla do bloco Q4_1.
     let embd = 32usize;
     let zeros = vec![0.0f32; embd];
     let builder = ModelBuilder::new()
@@ -115,21 +115,21 @@ fn tipo_quantizado_nao_suportado() {
     );
     let builder = add_vector(builder, "output_norm.weight", &zeros, DType::F32);
     let builder = add_vector(builder, "blk.0.attn_norm.weight", &zeros, DType::F32);
-    // attn_q esperada: [embd, embd] = 1024 elementos → 32 blocos Q8_0 = 1088 bytes.
-    let q8_payload = vec![0u8; 32 * 34];
+    // attn_q esperada: [embd, embd] = 1024 elementos → 32 blocos Q4_1 (20 bytes) = 640 bytes.
+    let q4_1_payload = vec![0u8; 32 * 20];
     let builder = builder.tensor(
         "blk.0.attn_q.weight",
         &[embd as u64, embd as u64],
-        8,
-        &q8_payload,
+        3,
+        &q4_1_payload,
     );
     let (_file, gguf) = open(builder);
-    let err = LlamaModel::from_gguf(&gguf).expect_err("Q8_0 não suportado");
+    let err = LlamaModel::from_gguf(&gguf).expect_err("Q4_1 não suportado");
     assert!(matches!(
         err,
         ModelError::UnsupportedTensorType {
             name,
-            ggml_type: GgmlType::Q8_0
+            ggml_type: GgmlType::Q4_1
         } if name == "blk.0.attn_q.weight"
     ));
 }
@@ -186,6 +186,37 @@ fn dimensoes_de_blocos_sao_validadas() {
     assert!(matches!(
         err,
         ModelError::TensorShapeMismatch { name, .. } if name == "blk.0.attn_k.weight"
+    ));
+}
+
+#[test]
+fn norm_quantizada_e_rejeitada() {
+    let embd = 32usize;
+    let builder = ModelBuilder::new()
+        .meta_str("general.architecture", "llama")
+        .meta_u32("llama.embedding_length", embd as u32)
+        .meta_u32("llama.block_count", 1)
+        .meta_u32("llama.attention.head_count", 2)
+        .meta_u32("llama.attention.head_count_kv", 1)
+        .meta_u32("llama.feed_forward_length", 8);
+    let builder = add_matrix(
+        builder,
+        "token_embd.weight",
+        8,
+        embd,
+        &vec![0.0f32; 8 * embd],
+        DType::F32,
+    );
+    // output_norm é vetor [32]; 32 elementos = 1 bloco Q8_0 (34 bytes).
+    let builder = builder.tensor("output_norm.weight", &[embd as u64], 8, &[0u8; 34]);
+    let (_file, gguf) = open(builder);
+    let err = LlamaModel::from_gguf(&gguf).expect_err("norma quantizada");
+    assert!(matches!(
+        err,
+        ModelError::QuantizedTensorLayout {
+            name,
+            dtype: DType::Q8_0
+        } if name == "output_norm.weight"
     ));
 }
 

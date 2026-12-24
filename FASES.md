@@ -14,7 +14,7 @@ pronto forem atendidos e validados.
 | 0 | Workspace, crates iniciais e CI | Todos os crates iniciais compilam nos targets definidos | **Concluída** (Linux/WSL pendente) |
 | 1 | `lobster-llm-gguf`, tokenizer e CLI de inspeção | Metadados/tensores validados; tokens iguais aos do llama.cpp em textos de teste | **Concluída** (escopo SPM + BPE GPT-2) |
 | 2 | Core mínimo e CPU escalar F32/F16 | Um Llama pequeno gera logits próximos aos do llama.cpp; comparação por operador/camada | **Concluída** (escopo F32/F16; comparação direta com llama.cpp pendente) |
-| 3 | Quantização Q8_0, Q4_0, Q4_K e Q6_K | Resultados numéricos dentro da tolerância definida; saída greedy comparável em prompts curtos | Pendente |
+| 3 | Quantização Q8_0, Q4_0, Q4_K e Q6_K | Resultados numéricos dentro da tolerância definida; saída greedy comparável em prompts curtos | **Concluída** (escopo Q8_0/Q4_0/Q4_K/Q6_K; comparação direta com llama.cpp pendente) |
 | 4 | CPU SIMD e multithread | AVX2/NEON comparados ao escalar; benchmark registrado contra llama.cpp | Pendente |
 | 5 | Android ARM64 | CLI ou app mínimo gera texto em aparelho real, com RAM e temperatura medidas | Pendente |
 | 6 | Runtime e servidor | Streaming, cancelamento, API OpenAI-compatible e suporte inicial a Qwen | Pendente |
@@ -104,18 +104,41 @@ Entregas concluídas:
 Pendências:
 
 - [ ] Comparar logits com o llama.cpp compilado (a compilação local falhou no ambiente por falta de toolchain MSVC/`mt`); por enquanto a validação é contra a referência independente e os testes por operador.
-- [ ] Rodar o Llama sintético ou um modelo real em F32/F16 de ponta a ponta; o TinyLlama disponível é Q4_K_M e retorna `UnsupportedTensorType` até a Fase 3.
+- [x] Rodar o Llama sintético ou um modelo real em F32/F16 de ponta a ponta; o TinyLlama disponível é Q4_K_M e foi carregado/executado na Fase 3 (pesos quantizados).
 - [ ] Otimizar o `KvCache`/workspace (evitar cópias e alocações por passo) quando a Fase 4 introduzir SIMD/threads.
 
 ## Fase 3 — Quantização Q8_0, Q4_0, Q4_K e Q6_K
 
-**Status:** Pendente
+**Status:** Concluída no escopo Q8_0/Q4_0/Q4_K/Q6_K (comparação direta com llama.cpp pendente)
 
-Escopo:
+Entregas concluídas:
 
-- Implementar Q8_0 primeiro, depois Q4_0, Q4_K e Q6_K.
-- Dequantização de referência e kernels consumindo blocos quantizados diretamente.
-- Vetores de teste e comparação com o ggml; evitar expandir pesos inteiros para F32 no caminho de inferência.
+- [x] `lobster-core-quant`:
+  - `F16` movido de `lobster-core-tensor` para o core-quant (sem dependências) e re-exportado por `lobster-core-tensor`; os 5 testes de F16 foram movidos junto.
+  - Layouts e constantes dos quatro formatos conforme o plano: Q8_0 (32 valores/34 bytes), Q4_0 (32/18), Q4_K (256/144) e Q6_K (256/210), portados de `ggml-common.h`/`ggml-quants.c` (llama.cpp, MIT).
+  - `dequantize_block` (buffer fixo, sem alocação) e `dequantize_row` para cada formato; `quantize_row` de referência para gerar dados de teste (Q8_0/Q4_0 seguem o ggml; Q4_K/Q6_K são quantizadores escalares simplificados e documentados como não bit a bit idênticos ao llama.cpp).
+  - `QuantError` para tamanhos inválidos de bytes/valores e saídas incompatíveis.
+  - Testes: 5 de F16, 5 de vetores de referência (blocos sintéticos e valores esperados gerados por implementação independente em Python a partir do layout do ggml, conferidos exatamente) e 6 de ida/volta com tolerâncias por formato (Q8_0 1%, Q4_0 14%, Q4_K 15%, Q6_K 5% de erro máximo relativo), zeros, não finitos, constantes e erros.
+- [x] `lobster-core-tensor`:
+  - `DType` ganhou `Q8_0`, `Q4_0`, `Q4_K` e `Q6_K` com `is_quantized`, `block_values` e `block_bytes`.
+  - `Tensor::from_quantized` valida tipo quantizado, elementos múltiplos do bloco e tamanho em bytes; `as_bytes`, `to_f32` (dequantiza) e `get_f32` (decodifica só o bloco do índice) para tensores quantizados; `TensorError` ganhou erros específicos.
+  - 4 testes novos de criação, acesso, reshape e erros.
+- [x] `lobster-core-backend` / `lobster-core-cpu`:
+  - Contrato atualizado: `mat_vec` e `embedding` aceitam pesos quantizados; as demais operações exigem tensores densos e retornam `BackendError::UnsupportedDType` para quantizados.
+  - Kernels `ops_quant.rs`: produto matriz-vetor e embedding decodificam cada bloco para um buffer fixo na pilha e acumulam em `f32`, sem expandir a matriz inteira para F32; saída F32 ou F16.
+  - 5 testes novos comparando kernels quantizados ao caminho denso equivalente (F32 e F16) e validando erros de forma/tipo e preservação da saída.
+- [x] `lobster-llm-models`:
+  - `load_tensor` aceita F32, F16, Q8_0, Q4_0, Q4_K e Q6_K; tensores quantizados precisam ser matrizes com colunas múltiplas do bloco (novo erro `QuantizedTensorLayout`) e são armazenados em bytes, sem dequantização no carregamento; tipos não suportados (ex.: Q4_1/Q5_0) retornam `UnsupportedTensorType`.
+  - Testes sintéticos com modelo Llama de 256 dimensões (1 camada, GQA 4/2) em cada formato quantizado e em formatos mistos (Q4_K + Q6_K), comparados a uma referência independente com os pesos decodificados (tolerância 1e-4), incluindo forward incremental e reset de cache.
+  - Testes opt-in com o TinyLlama real: carregamento completo dos 201 tensores (135 Q4_K, 21 Q6_K e 45 F32) e verificação por hash FNV dos bits `f32` dos dois primeiros blocos de tensores Q4_K e Q6_K contra implementação independente em Python sobre os bytes do arquivo.
+- [x] `lobster-llm-runtime`: teste opt-in em release com TinyLlama real (prompt "The capital of France is"): logits finitos, `greedy_next` igual ao argmax e `generate_greedy` determinístico; a saída greedy de 8 tokens decodifica para `"the city of Paris, which is the"` (tempo de execução escalar em release: ~68 s para ~32 tokens processados neste ambiente, sem SIMD/threads — otimização fica para a Fase 4).
+- [x] Validação: `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace` (145 aprovados + 5 opt-in ignorados) e `cargo check --workspace --target aarch64-linux-android` aprovados localmente; testes opt-in do TinyLlama executados manualmente (2 em `lobster-llm-models`, 1 em `lobster-llm-runtime` em release).
+
+Pendências:
+
+- [ ] Comparação direta de logits/saída greedy com o llama.cpp compilado (build local continua indisponível por falta de toolchain C); a validação numérica usa referência independente e vetores gerados a partir do layout do ggml.
+- [ ] Quantizadores Q4_K/Q6_K bit a bit compatíveis com o llama.cpp (hoje só a decodificação/inferência é compatível; os quantizadores de teste são simplificados).
+- [ ] Otimização dos kernels quantizados (SIMD/threads) e uso de buffers alinhados/sem cópia do mmap — Fase 4.
 
 ## Fase 4 — CPU SIMD e multithread
 
@@ -175,6 +198,11 @@ Escopo:
 - **2026-12-24 — KV cache:** armazenado em F32 com forma `[n_kv, capacity, head_dim]` por camada; valores F16 são convertidos na escrita, a capacidade é fixa e `reset` apenas zera `len`.
 - **2026-12-24 — Forward Llama:** um token por passo com cache; tokens e capacidade são validados antes de qualquer alteração; `output.weight` é opcional e cai para `token_embd.weight`; o modelo não instancia backend (recebe `&dyn Backend`), e o runtime é quem escolhe o backend concreto.
 - **2026-12-24 — Runtime mínimo:** Fase 2 entrega apenas carregamento + forward + greedy; sampling, templates, streaming e cancelamento ficam para a Fase 6.
+- **2026-12-24 — F16 no core-quant:** `F16` foi movido para `lobster-core-quant` (que não depende de nenhum outro crate) e re-exportado por `lobster-core-tensor`; os blocos quantizados precisam converter escalas F16 sem criar dependência circular.
+- **2026-12-24 — Pesos quantizados no Tensor:** `Tensor` ganhou armazenamento `Quantized` com bytes de blocos; `to_f32`/`get_f32` dequantizam sob demanda para referência/testes, enquanto os kernels de inferência consomem `as_bytes` bloco a bloco em buffers fixos na pilha.
+- **2026-12-24 — Quantizadores de referência:** Q8_0 e Q4_0 seguem o ggml; Q4_K e Q6_K usam um esquema escalar determinístico documentado (válido para o layout, mas não bit a bit igual ao llama.cpp). Só a decodificação é usada na inferência.
+- **2026-12-24 — Validação de dequantização:** vetores sintéticos e hashes de blocos reais do TinyLlama foram gerados por implementação independente em Python a partir do layout do ggml (llama.cpp, MIT); os testes conferem igualdade exata dos bits `f32`.
+- **2026-12-24 — TinyLlama real:** carrega 135 tensores Q4_K, 21 Q6_K e 45 F32; forward escalar em release gera `"the city of Paris, which is the"` para o prompt "The capital of France is". Sem SIMD/threads o desempenho ainda é baixo e fica para a Fase 4.
 
 ## Histórico
 
@@ -182,3 +210,4 @@ Escopo:
 - **2026-12-24:** Tokenizer SentencePiece adicionado com paridade validada contra vetores do llama.cpp; testes opt-in com TinyLlama real.
 - **2026-12-24:** Tokenizer BPE GPT-2 adicionado (pré-tokenizadores gpt-2, llama3 e qwen2) com paridade validada em 4 fixtures do llama.cpp; Fase 1 concluída no escopo SPM + BPE.
 - **2026-12-24:** Fase 2 concluída no escopo F32/F16: Core tensorial, contrato de backend, CPU escalar, modelos Llama (config, pesos, KV cache, forward) e runtime mínimo com geração greedy; 120 testes aprovados no workspace.
+- **2026-12-24:** Fase 3 concluída no escopo Q8_0/Q4_0/Q4_K/Q6_K: blocos e dequantização em `lobster-core-quant`, tensores quantizados, kernels `mat_vec`/`embedding` na CPU, carregamento no modelo Llama e validação com TinyLlama real (greedy coerente e dequantização conferida contra referência independente); 145 testes aprovados + 5 opt-in.

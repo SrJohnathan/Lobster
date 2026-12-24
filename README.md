@@ -11,10 +11,10 @@ com suporte planejado para Windows, Linux e Android.
 
 | Crate | Responsabilidade |
 | --- | --- |
-| `crates/lobster-core-quant` | Blocos quantizados, layouts e dequantização de referência |
-| `crates/lobster-core-tensor` | Tensor contíguo F32/F16, `Shape`, `F16` e erros |
+| `crates/lobster-core-quant` | Blocos quantizados Q8_0/Q4_0/Q4_K/Q6_K, dequantização e quantizadores de referência |
+| `crates/lobster-core-tensor` | Tensor contíguo F32/F16 e quantizado, `Shape`, `F16` e erros |
 | `crates/lobster-core-backend` | Contrato neutro de backend e execução de operações |
-| `crates/lobster-core-cpu` | Backend CPU escalar de referência (F32/F16) |
+| `crates/lobster-core-cpu` | Backend CPU escalar de referência (F32/F16 e pesos quantizados) |
 | `crates/lobster-llm-gguf` | Leitura GGUF: cabeçalho, metadados, índices e mmap |
 | `crates/lobster-llm-tokenizer` | Tokenizers SentencePiece e BPE GPT-2 a partir dos metadados GGUF |
 | `crates/lobster-llm-models` | Configuração, pesos, KV cache e forward Llama (F32/F16) |
@@ -35,8 +35,14 @@ Crates planejados para fases seguintes (`lobster-core-wgpu`, `lobster-server`,
   contrato de backend, CPU escalar (mat_vec, RMSNorm, RoPE, atenção GQA,
   SwiGLU, soma e embedding), modelos Llama com KV cache e runtime mínimo com
   geração greedy. O forward é validado contra uma referência independente em
-  modelo sintético; comparação direta com o llama.cpp e pesos quantizados
-  ficam para a Fase 3.
+  modelo sintético.
+- **Fase 3:** concluída no escopo Q8_0/Q4_0/Q4_K/Q6_K — blocos quantizados com
+  dequantização de referência, tensores quantizados, kernels de `mat_vec` e
+  `embedding` consumindo blocos diretamente na CPU, carregamento de pesos
+  quantizados no Llama e execução com o TinyLlama real (`Q4_K_M`), com
+  dequantização conferida contra referência independente e geração greedy
+  coerente. Comparação direta com o llama.cpp e kernels SIMD/multithread ficam
+  para as próximas fases.
 
 Detalhes em [FASES.md](FASES.md).
 
@@ -66,4 +72,6 @@ cargo test --workspace
 cargo check --workspace --target aarch64-linux-android
 # testes opt-in com o TinyLlama em vendor/ (requer o arquivo presente)
 cargo test --workspace -- --ignored
+# inferência com o TinyLlama real (mais rápida em release)
+cargo test --release -p lobster-llm-runtime --test tinyllama -- --ignored --nocapture
 ```

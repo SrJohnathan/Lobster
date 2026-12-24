@@ -102,6 +102,7 @@ version = "0.1.0"
 dependencies = [
  "lobster-core-backend",
  "lobster-core-cpu",
+ "lobster-core-quant",
  "lobster-core-tensor",
  "lobster-llm-gguf",
  "tempfile",
@@ -116,6 +117,7 @@ dependencies = [
  "lobster-core-tensor",
  "lobster-llm-gguf",
  "lobster-llm-models",
+ "lobster-llm-tokenizer",
  "tempfile",
 ]
 

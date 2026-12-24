@@ -3,6 +3,15 @@
 use lobster_core_backend::BackendError;
 use lobster_core_tensor::Tensor;
 
+/// Exige que o tensor use armazenamento denso (F32 ou F16).
+pub(crate) fn expect_dense(tensor: &Tensor, op: &'static str) -> Result<(), BackendError> {
+    let dtype = tensor.dtype();
+    if dtype.is_quantized() {
+        return Err(BackendError::UnsupportedDType { op, dtype });
+    }
+    Ok(())
+}
+
 /// Exige que o tensor tenha o rank esperado.
 pub(crate) fn expect_rank(
     tensor: &Tensor,

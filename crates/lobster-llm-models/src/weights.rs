@@ -1,6 +1,6 @@
-//! Carregamento dos pesos Llama do GGUF para tensores do Core (F32/F16).
+//! Carregamento dos pesos Llama do GGUF para tensores do Core (densos ou quantizados).
 
-use lobster_core_tensor::{F16, Shape, Tensor};
+use lobster_core_tensor::{DType, F16, Shape, Tensor};
 use lobster_llm_gguf::{GgmlType, GgufFile};
 
 use crate::config::LlamaConfig;
@@ -31,8 +31,8 @@ pub(crate) struct LlamaWeights {
 impl LlamaWeights {
     /// Carrega e valida todos os tensores obrigatórios do modelo.
     ///
-    /// Somente tensores F32 e F16 são aceitos neste estágio; tipos quantizados
-    /// retornam [`ModelError::UnsupportedTensorType`].
+    /// Aceita tensores F32, F16 e os formatos quantizados Q8_0, Q4_0, Q4_K e
+    /// Q6_K; outros tipos retornam [`ModelError::UnsupportedTensorType`].
     pub(crate) fn load(gguf: &GgufFile, config: &LlamaConfig) -> Result<Self, ModelError> {
         let q_dim = config.n_heads * config.head_dim;
         let kv_dim = config.n_kv_heads * config.head_dim;
@@ -85,10 +85,12 @@ impl LlamaWeights {
     }
 }
 
-/// Carrega um tensor GGUF F32/F16 para a forma row-major esperada.
+/// Carrega um tensor GGUF suportado para a forma row-major esperada.
 ///
 /// As dimensões do GGUF estão em ordem `ne[0]` (mais contígua) primeiro; a
-/// forma do Core é invertida para `[linhas, colunas]` em row-major.
+/// forma do Core é invertida para `[linhas, colunas]` em row-major. Tensores
+/// quantizados são validados como matrizes com colunas múltiplas do bloco e
+/// copiados em bytes, sem dequantização antecipada.
 fn load_tensor(gguf: &GgufFile, name: &str, expected_dims: &[usize]) -> Result<Tensor, ModelError> {
     let info = gguf
         .tensor(name)
@@ -110,10 +112,13 @@ fn load_tensor(gguf: &GgufFile, name: &str, expected_dims: &[usize]) -> Result<T
     let shape = Shape::new(expected_dims.to_vec());
     let elements = shape.element_count()?;
     let bytes = gguf.tensor_data(info)?;
-    let ggml_type = info.ggml_type();
-    let element_size = match ggml_type {
-        GgmlType::F32 => 4usize,
-        GgmlType::F16 => 2usize,
+    let dtype = match info.ggml_type() {
+        GgmlType::F32 => DType::F32,
+        GgmlType::F16 => DType::F16,
+        GgmlType::Q8_0 => DType::Q8_0,
+        GgmlType::Q4_0 => DType::Q4_0,
+        GgmlType::Q4_K => DType::Q4_K,
+        GgmlType::Q6_K => DType::Q6_K,
         other => {
             return Err(ModelError::UnsupportedTensorType {
                 name: name.to_owned(),
@@ -121,8 +126,12 @@ fn load_tensor(gguf: &GgufFile, name: &str, expected_dims: &[usize]) -> Result<T
             });
         }
     };
+    if dtype.is_quantized() {
+        return load_quantized(name, dtype, shape, elements, bytes);
+    }
+
     let expected_bytes = elements
-        .checked_mul(element_size)
+        .checked_mul(dtype.block_bytes())
         .ok_or(ModelError::InvalidConfig("tamanho do tensor excede usize"))?;
     if bytes.len() != expected_bytes {
         return Err(ModelError::TensorDataLength {
@@ -132,21 +141,49 @@ fn load_tensor(gguf: &GgufFile, name: &str, expected_dims: &[usize]) -> Result<T
         });
     }
 
-    match ggml_type {
-        GgmlType::F32 => {
+    match dtype {
+        DType::F32 => {
             let data: Vec<f32> = bytes
                 .chunks_exact(4)
                 .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
                 .collect();
             Ok(Tensor::from_f32(shape, data)?)
         }
-        GgmlType::F16 => {
+        DType::F16 => {
             let data: Vec<F16> = bytes
                 .chunks_exact(2)
                 .map(|chunk| F16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])))
                 .collect();
             Ok(Tensor::from_f16(shape, data)?)
         }
-        _ => unreachable!("tipo de tensor validado acima"),
+        _ => unreachable!("tipo quantizado tratado acima"),
     }
+}
+
+/// Carrega um tensor quantizado validando layout e tamanho dos bytes.
+fn load_quantized(
+    name: &str,
+    dtype: DType,
+    shape: Shape,
+    elements: usize,
+    bytes: &[u8],
+) -> Result<Tensor, ModelError> {
+    let dims = shape.dims();
+    if dims.len() != 2 || dims[1] % dtype.block_values() != 0 {
+        return Err(ModelError::QuantizedTensorLayout {
+            name: name.to_owned(),
+            dtype,
+        });
+    }
+    let expected_bytes = (elements / dtype.block_values())
+        .checked_mul(dtype.block_bytes())
+        .ok_or(ModelError::InvalidConfig("tamanho do tensor excede usize"))?;
+    if bytes.len() != expected_bytes {
+        return Err(ModelError::TensorDataLength {
+            name: name.to_owned(),
+            expected: expected_bytes,
+            actual: bytes.len(),
+        });
+    }
+    Ok(Tensor::from_quantized(dtype, shape, bytes.to_vec())?)
 }

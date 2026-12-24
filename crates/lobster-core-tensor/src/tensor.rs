@@ -1,8 +1,8 @@
 //! Tensor contíguo em layout row-major com armazenamento F32 ou F16.
 
 use crate::DType;
+use crate::F16;
 use crate::error::TensorError;
-use crate::f16::F16;
 use crate::shape::Shape;
 
 /// Dados armazenados em um tensor.
@@ -10,6 +10,11 @@ use crate::shape::Shape;
 enum Storage {
     F32(Vec<f32>),
     F16(Vec<F16>),
+    /// Bytes de blocos quantizados; a variante só é criada com tipo quantizado.
+    Quantized {
+        dtype: DType,
+        data: Vec<u8>,
+    },
 }
 
 /// Tensor denso e contíguo, em layout row-major (última dimensão mais interna).
@@ -86,6 +91,47 @@ impl Tensor {
         })
     }
 
+    /// Cria um tensor quantizado a partir dos bytes de blocos.
+    ///
+    /// `dtype` precisa ser um formato quantizado (`Q8_0`, `Q4_0`, `Q4_K` ou
+    /// `Q6_K`); a quantidade de elementos da forma precisa ser múltipla dos
+    /// valores por bloco e `data` precisa ter exatamente os bytes desses blocos.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro se `dtype` não for quantizado, se a forma não for
+    /// compatível com o bloco ou se a quantidade de bytes não corresponder.
+    pub fn from_quantized(dtype: DType, shape: Shape, data: Vec<u8>) -> Result<Self, TensorError> {
+        if !dtype.is_quantized() {
+            return Err(TensorError::NotQuantized { dtype });
+        }
+        let elements = shape.element_count()?;
+        let block_values = dtype.block_values();
+        if elements % block_values != 0 {
+            return Err(TensorError::QuantizedElementCount {
+                dtype,
+                elements,
+                block_values,
+            });
+        }
+        let expected = (elements / block_values)
+            .checked_mul(dtype.block_bytes())
+            .ok_or_else(|| TensorError::ElementCountOverflow {
+                dims: shape.dims().to_vec(),
+            })?;
+        if data.len() != expected {
+            return Err(TensorError::QuantizedByteLength {
+                dtype,
+                expected,
+                actual: data.len(),
+            });
+        }
+        Ok(Self {
+            shape,
+            storage: Storage::Quantized { dtype, data },
+        })
+    }
+
     /// Forma do tensor.
     #[must_use]
     pub fn shape(&self) -> &Shape {
@@ -95,18 +141,22 @@ impl Tensor {
     /// Tipo de armazenamento do tensor.
     #[must_use]
     pub fn dtype(&self) -> DType {
-        match self.storage {
+        match &self.storage {
             Storage::F32(_) => DType::F32,
             Storage::F16(_) => DType::F16,
+            Storage::Quantized { dtype, .. } => *dtype,
         }
     }
 
-    /// Quantidade de elementos do tensor.
+    /// Quantidade de elementos lógicos do tensor.
     #[must_use]
     pub fn len(&self) -> usize {
         match &self.storage {
             Storage::F32(data) => data.len(),
             Storage::F16(data) => data.len(),
+            Storage::Quantized { dtype, data } => {
+                data.len() / dtype.block_bytes() * dtype.block_values()
+            }
         }
     }
 
@@ -121,7 +171,7 @@ impl Tensor {
     pub fn as_f32(&self) -> Option<&[f32]> {
         match &self.storage {
             Storage::F32(data) => Some(data),
-            Storage::F16(_) => None,
+            Storage::F16(_) | Storage::Quantized { .. } => None,
         }
     }
 
@@ -130,7 +180,7 @@ impl Tensor {
     pub fn as_f32_mut(&mut self) -> Option<&mut [f32]> {
         match &mut self.storage {
             Storage::F32(data) => Some(data),
-            Storage::F16(_) => None,
+            Storage::F16(_) | Storage::Quantized { .. } => None,
         }
     }
 
@@ -139,7 +189,7 @@ impl Tensor {
     pub fn as_f16(&self) -> Option<&[F16]> {
         match &self.storage {
             Storage::F16(data) => Some(data),
-            Storage::F32(_) => None,
+            Storage::F32(_) | Storage::Quantized { .. } => None,
         }
     }
 
@@ -148,19 +198,34 @@ impl Tensor {
     pub fn as_f16_mut(&mut self) -> Option<&mut [F16]> {
         match &mut self.storage {
             Storage::F16(data) => Some(data),
-            Storage::F32(_) => None,
+            Storage::F32(_) | Storage::Quantized { .. } => None,
+        }
+    }
+
+    /// Acesso aos bytes de blocos, quando o tensor é quantizado.
+    #[must_use]
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match &self.storage {
+            Storage::Quantized { data, .. } => Some(data),
+            Storage::F32(_) | Storage::F16(_) => None,
         }
     }
 
     /// Copia os elementos convertidos para `f32`.
     ///
     /// Usado por caminhos de referência e testes; tensores F32 são copiados
-    /// diretamente e tensores F16 são convertidos elemento a elemento.
+    /// diretamente, F16 são convertidos elemento a elemento e tensores
+    /// quantizados são dequantizados bloco a bloco.
     #[must_use]
     pub fn to_f32(&self) -> Vec<f32> {
         match &self.storage {
             Storage::F32(data) => data.clone(),
             Storage::F16(data) => data.iter().map(|value| value.to_f32()).collect(),
+            Storage::Quantized { dtype, data } => {
+                let mut output = vec![0.0f32; self.len()];
+                crate::quant::dequantize_to(*dtype, data, &mut output);
+                output
+            }
         }
     }
 
@@ -183,12 +248,18 @@ impl Tensor {
         Ok(())
     }
 
-    /// Retorna um elemento como `f32`, convertendo F16 quando necessário.
+    /// Retorna um elemento como `f32`, convertendo F16 ou dequantizando o bloco.
     #[must_use]
     pub fn get_f32(&self, index: usize) -> Option<f32> {
         match &self.storage {
             Storage::F32(data) => data.get(index).copied(),
             Storage::F16(data) => data.get(index).map(|value| value.to_f32()),
+            Storage::Quantized { dtype, data } => {
+                if index >= self.len() {
+                    return None;
+                }
+                crate::quant::get_f32(*dtype, data, index)
+            }
         }
     }
 }

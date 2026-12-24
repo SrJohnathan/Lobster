@@ -16,4 +16,5 @@ lobster-llm-gguf.workspace = true
 lobster-llm-models.workspace = true
 
 [dev-dependencies]
+lobster-llm-tokenizer.workspace = true
 tempfile = "3"
