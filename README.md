@@ -15,7 +15,7 @@ com suporte planejado para Windows, Linux e Android.
 | `crates/lobster-core-tensor` | Tipos, shapes, strides, views, operações e grafo |
 | `crates/lobster-core-backend` | Contratos neutros de backend, buffers e execução |
 | `crates/lobster-llm-gguf` | Leitura GGUF: cabeçalho, metadados, índices e mmap |
-| `crates/lobster-llm-tokenizer` | Tokenizer SentencePiece (`model = "llama"`) a partir dos metadados GGUF |
+| `crates/lobster-llm-tokenizer` | Tokenizers SentencePiece e BPE GPT-2 a partir dos metadados GGUF |
 | `crates/lobster-cli` | CLI `lobster` (`--help`, `--version`, `inspect <arquivo.gguf>`) |
 
 Crates planejados para fases seguintes (`lobster-core-cpu`, `lobster-core-wgpu`,
@@ -25,9 +25,10 @@ serão criados quando houver necessidade concreta.
 ## Status
 
 - **Fase 0:** concluída — workspace, crates iniciais e CI.
-- **Fase 1:** em andamento — leitor GGUF com mmap/validação, CLI `inspect` e
-  tokenizer SentencePiece (paridade com vetores do llama.cpp) prontos; BPE
-  GPT-2 e validação em mais modelos reais pendentes.
+- **Fase 1:** concluída no escopo SPM + BPE GPT-2 — leitor GGUF com
+  mmap/validação, CLI `inspect`, tokenizer SentencePiece e BPE (pré-tokenizadores
+  `gpt-2`, `llama3`, `qwen2` e aliases), com paridade validada contra vetores do
+  llama.cpp. Pré-tokenizadores BPE adicionais ficam como expansão futura.
 
 Detalhes em [FASES.md](FASES.md).
 

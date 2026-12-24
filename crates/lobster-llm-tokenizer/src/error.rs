@@ -16,6 +16,8 @@ pub enum TokenizerError {
     },
     /// Modelo de tokenizer presente no GGUF ainda não suportado.
     UnsupportedModel(String),
+    /// Pré-tokenizador BPE (`tokenizer.ggml.pre`) ainda não suportado.
+    UnsupportedPreTokenizer(String),
     /// Lista de tokens vazia.
     EmptyVocab,
     /// Vocabulário grande demais para ser indexado em `u32`.
@@ -68,6 +70,9 @@ impl fmt::Display for TokenizerError {
             }
             Self::UnsupportedModel(model) => {
                 write!(f, "modelo de tokenizer não suportado: {model}")
+            }
+            Self::UnsupportedPreTokenizer(name) => {
+                write!(f, "pré-tokenizador BPE não suportado: {name}")
             }
             Self::EmptyVocab => write!(f, "vocabulário de tokens vazio"),
             Self::VocabTooLarge(len) => {

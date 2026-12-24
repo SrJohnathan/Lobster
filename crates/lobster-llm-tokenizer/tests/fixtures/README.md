@@ -7,6 +7,10 @@ Arquivos de teste copiados do [llama.cpp](https://github.com/ggml-org/llama.cpp)
 - `llama-spm/ggml-vocab-llama-spm.gguf`: vocabulário SentencePiece pequeno para testes.
 - `llama-spm/ggml-vocab-llama-spm.gguf.inp`: textos de entrada (separados por `\n__ggml_vocab_test__\n`).
 - `llama-spm/ggml-vocab-llama-spm.gguf.out`: tokens esperados, uma linha por texto, gerados pelo llama.cpp.
+- `gpt-2/`, `llama-bpe/`, `qwen2/`, `mpt/`: mesmos três arquivos (`.gguf`, `.inp`, `.out`)
+  para os vocabulários BPE com pré-tokenizadores `gpt-2`, `llama3` e `qwen2`.
 
-Esses vetores permitem verificar a paridade do `lobster-llm-tokenizer` com o
-llama.cpp sem depender de modelos grandes no repositório.
+Os arquivos `.inp`/`.out` foram normalizados para LF (o checkout no Windows os
+converteu para CRLF). Esses vetores permitem verificar a paridade do
+`lobster-llm-tokenizer` com o llama.cpp sem depender de modelos grandes no
+repositório.

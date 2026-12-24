@@ -1,11 +1,16 @@
 //! Tokenizer para modelos GGUF a partir dos metadados do arquivo.
 //!
-//! Implementa inicialmente o tokenizer SentencePiece (`tokenizer.ggml.model = "llama"`),
-//! reproduzindo o algoritmo do llama.cpp: normalização de espaços com `▁`
-//! (U+2581), prefixo de espaço, mesclagem gulosa por score e byte fallback.
+//! Implementa dois modelos de tokenizer, reproduzindo o comportamento do
+//! llama.cpp:
+//! - SentencePiece (`tokenizer.ggml.model = "llama"`): normalização de espaços
+//!   com `▁` (U+2581), prefixo de espaço, mesclagem gulosa por score e byte
+//!   fallback;
+//! - BPE estilo GPT-2 (`tokenizer.ggml.model = "gpt2"`): merges por rank,
+//!   pré-tokenizadores `gpt-2`, `llama3` e `qwen2` e codificação de bytes.
 //!
-//! O tokenizer BPE estilo GPT-2 ainda não está implementado e é rejeitado com
-//! [`TokenizerError::UnsupportedModel`].
+//! Modelos e pré-tokenizadores BPE ainda não implementados são rejeitados com
+//! [`TokenizerError::UnsupportedModel`] e
+//! [`TokenizerError::UnsupportedPreTokenizer`].
 //!
 //! # Exemplo
 //!
@@ -23,8 +28,13 @@
 //! # }
 //! ```
 
+mod bpe;
+mod bytes;
 mod config;
+mod decode;
+mod encode;
 mod error;
+mod pretok;
 mod special;
 mod spm;
 mod token_type;

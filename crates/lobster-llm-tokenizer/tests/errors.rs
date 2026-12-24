@@ -35,12 +35,12 @@ fn base_vocab() -> VocabBuilder {
 #[test]
 fn modelo_nao_suportado() {
     let bytes = VocabBuilder::new()
-        .meta_str("tokenizer.ggml.model", "gpt2")
+        .meta_str("tokenizer.ggml.model", "bert")
         .meta_string_array("tokenizer.ggml.tokens", &["a"])
         .build();
     assert!(matches!(
         load_err(&bytes),
-        TokenizerError::UnsupportedModel(model) if model == "gpt2"
+        TokenizerError::UnsupportedModel(model) if model == "bert"
     ));
 }
 

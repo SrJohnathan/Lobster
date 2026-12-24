@@ -6,6 +6,39 @@
 use lobster_llm_gguf::{Metadata, MetadataValue};
 
 use crate::error::TokenizerError;
+use crate::pretok::PreTokenizer;
+
+/// Configuração derivada de `tokenizer.ggml.pre` para tokenizers BPE.
+pub(crate) struct BpePreConfig {
+    pub(crate) pre: PreTokenizer,
+    pub(crate) ignore_merges: bool,
+    pub(crate) add_bos_default: bool,
+}
+
+/// Resolve o nome de `tokenizer.ggml.pre` para o pré-tokenizador e os padrões associados.
+///
+/// Os nomes e padrões acompanham `llama_vocab::load` e `llama_vocab_get_bpe_pre`
+/// do llama.cpp. Nomes não implementados retornam
+/// [`TokenizerError::UnsupportedPreTokenizer`].
+pub(crate) fn parse_pre(name: &str) -> Result<BpePreConfig, TokenizerError> {
+    let (pre, ignore_merges, add_bos_default) = match name {
+        "gpt-2" | "phi-2" | "jina-es" | "jina-de" | "gigachat" | "jina-v2-es" | "jina-v2-de"
+        | "a.x-4.0" | "mellum" | "modern-bert" | "mpt" | "olmo" | "jais" | "trillion"
+        | "granite-docling" | "exaone4" => (PreTokenizer::Gpt2, false, false),
+        "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "midm-2.0"
+        | "jina-v5-nano" | "lfm2" => (PreTokenizer::Llama3, true, true),
+        "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "domyn-edge" | "stablelm2"
+        | "hunyuan" | "solar-open" | "grok-2" => (PreTokenizer::Qwen2, false, false),
+        other => {
+            return Err(TokenizerError::UnsupportedPreTokenizer(other.to_owned()));
+        }
+    };
+    Ok(BpePreConfig {
+        pre,
+        ignore_merges,
+        add_bos_default,
+    })
+}
 
 /// Esquema de prefixo de espaço declarado em `tokenizer.ggml.metaspace.prepend_scheme`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

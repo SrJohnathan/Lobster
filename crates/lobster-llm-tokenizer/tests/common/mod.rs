@@ -2,9 +2,53 @@
 
 #![allow(dead_code)]
 
+use std::fs;
 use std::io::Write;
+use std::path::Path;
 
 use tempfile::NamedTempFile;
+
+/// Separador usado pelo llama.cpp entre os textos de entrada.
+const SEPARATOR: &str = "\n__ggml_vocab_test__\n";
+
+/// Lê os pares (texto, tokens esperados) de uma fixture `.inp`/`.out`.
+///
+/// `stem` é o nome base dos arquivos, por exemplo `ggml-vocab-gpt-2.gguf`.
+pub fn load_vocab_cases(dir: &Path, stem: &str) -> Vec<(String, Vec<u32>)> {
+    let raw_inputs = fs::read_to_string(dir.join(format!("{stem}.inp"))).expect("ler .inp");
+    let raw_outputs = fs::read_to_string(dir.join(format!("{stem}.out"))).expect("ler .out");
+
+    let mut inputs = Vec::new();
+    let mut position = 0;
+    while position < raw_inputs.len() {
+        match raw_inputs[position..].find(SEPARATOR) {
+            Some(relative) => {
+                inputs.push(raw_inputs[position..position + relative].to_owned());
+                position += relative + SEPARATOR.len();
+            }
+            None => {
+                inputs.push(raw_inputs[position..].to_owned());
+                break;
+            }
+        }
+    }
+
+    let outputs: Vec<Vec<u32>> = raw_outputs
+        .lines()
+        .map(|line| {
+            line.split_whitespace()
+                .map(|value| value.parse::<u32>().expect("id de token válido"))
+                .collect()
+        })
+        .collect();
+
+    assert_eq!(
+        inputs.len(),
+        outputs.len(),
+        "quantidade de entradas e saídas de referência difere"
+    );
+    inputs.into_iter().zip(outputs).collect()
+}
 
 /// Escreve uma string GGUF (comprimento `u64` + bytes UTF-8).
 pub fn push_string(out: &mut Vec<u8>, value: &str) {
