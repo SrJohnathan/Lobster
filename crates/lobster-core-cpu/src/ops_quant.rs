@@ -5,13 +5,12 @@
 //! sem expandir a matriz inteira para F32. O backend escolhe entre o caminho
 //! escalar e os kernels SIMD em tempo de execução.
 
+use crate::pool::{SharedPtr, SpinPool};
+use crate::q8k::{self, BlockQ8K};
+use crate::slice::{Slice, SliceMut};
 use lobster_core_backend::BackendError;
 use lobster_core_quant::{q4_0, q4_k, q6_k, q8_0};
 use lobster_core_tensor::{DType, F16, Tensor};
-use rayon::prelude::*;
-
-use crate::q8k::{self, BlockQ8K};
-use crate::slice::{Slice, SliceMut};
 
 /// Indica se o formato usa o caminho inteiro Q8_K com AVX2/FMA.
 #[cfg(target_arch = "x86_64")]
@@ -124,7 +123,7 @@ pub(crate) fn mat_vec_parallel(
     weight: &Tensor,
     input: &Tensor,
     output: &mut Tensor,
-    pool: &rayon::ThreadPool,
+    pool: &SpinPool,
 ) -> Result<(), BackendError> {
     let matrix = QuantMatrix::new(weight)?;
     let (owned, borrowed) = activations(input);
@@ -132,18 +131,28 @@ pub(crate) fn mat_vec_parallel(
     let q8_blocks = prepare_q8(x, matrix.dtype);
     let q8_slice = q8_blocks.as_deref();
     let dtype = matrix.dtype;
+    let rows = matrix.rows;
+    let threads = pool.threads();
+    let mut temp = vec![0.0f32; rows];
+    let base = SharedPtr::new(temp.as_mut_ptr());
+    pool.execute(move |worker| {
+        let chunk = rows.div_ceil(threads);
+        let start = (worker * chunk).min(rows);
+        let end = ((worker + 1) * chunk).min(rows);
+        for row in start..end {
+            let value = dot_row_with(matrix.row(row), x, q8_slice, dtype);
+            // SAFETY: cada worker escreve apenas em [start, end), faixas disjuntas.
+            unsafe {
+                base.write(row, value);
+            }
+        }
+    });
     if let Some(out) = output.as_f32_mut() {
-        pool.install(|| {
-            out.par_iter_mut().enumerate().for_each(|(row, slot)| {
-                *slot = dot_row_with(matrix.row(row), x, q8_slice, dtype);
-            });
-        });
+        out.copy_from_slice(&temp);
     } else if let Some(out) = output.as_f16_mut() {
-        pool.install(|| {
-            out.par_iter_mut().enumerate().for_each(|(row, slot)| {
-                *slot = F16::from_f32(dot_row_with(matrix.row(row), x, q8_slice, dtype));
-            });
-        });
+        for (slot, &value) in out.iter_mut().zip(temp.iter()) {
+            *slot = F16::from_f32(value);
+        }
     } else {
         unreachable!("saída densa validada pelo backend");
     }

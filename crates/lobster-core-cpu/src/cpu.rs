@@ -4,7 +4,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use lobster_core_backend::BackendError;
-use rayon::ThreadPool;
+
+use crate::pool::SpinPool;
 
 /// Trabalho mínimo (`linhas * colunas * lote`) para acionar o caminho paralelo.
 ///
@@ -17,12 +18,12 @@ pub(crate) const PARALLEL_MIN_WORK: usize = 3_000_000;
 ///
 /// O caminho padrão (`threads = 1`) é o escalar de referência, sem SIMD nem
 /// threads. Com `with_threads(n)`, as operações de matriz distribuem linhas em
-/// um pool persistente do Rayon; os kernels SIMD são selecionados em tempo de
-/// execução quando disponíveis.
+/// um pool persistente com espera ativa curta; os kernels SIMD são selecionados
+/// em tempo de execução quando disponíveis.
 #[derive(Clone)]
 pub struct CpuBackend {
     threads: usize,
-    pool: Option<Arc<ThreadPool>>,
+    pool: Option<Arc<SpinPool>>,
 }
 
 impl CpuBackend {
@@ -39,11 +40,7 @@ impl CpuBackend {
                 pool: None,
             });
         }
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|index| format!("lobster-worker-{index}"))
-            .build()
-            .map_err(|_| BackendError::ThreadPoolFailed { threads })?;
+        let pool = SpinPool::new(threads)?;
         Ok(Self {
             threads,
             pool: Some(Arc::new(pool)),
@@ -57,7 +54,7 @@ impl CpuBackend {
     }
 
     /// Pool de threads, quando configurado com mais de uma thread.
-    pub(crate) fn pool(&self) -> Option<&ThreadPool> {
+    pub(crate) fn pool(&self) -> Option<&SpinPool> {
         self.pool.as_deref()
     }
 }

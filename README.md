@@ -14,7 +14,7 @@ com suporte planejado para Windows, Linux e Android.
 | `crates/lobster-core-quant` | Blocos quantizados Q8_0/Q4_0/Q4_K/Q6_K, dequantização e quantizadores de referência |
 | `crates/lobster-core-tensor` | Tensor contíguo F32/F16 e quantizado, `Shape`, `F16` e erros |
 | `crates/lobster-core-backend` | Contrato neutro de backend e execução de operações |
-| `crates/lobster-core-cpu` | Backend CPU escalar, kernels AVX2/FMA (Q4_K/Q6_K × Q8_K) e pool Rayon |
+| `crates/lobster-core-cpu` | Backend CPU escalar, kernels AVX2/FMA (Q4_K/Q6_K × Q8_K) e pool próprio `SpinPool` |
 | `crates/lobster-llm-gguf` | Leitura GGUF: cabeçalho, metadados, índices e mmap |
 | `crates/lobster-llm-tokenizer` | Tokenizers SentencePiece e BPE GPT-2 a partir dos metadados GGUF |
 | `crates/lobster-llm-models` | Configuração, pesos, KV cache e forward Llama (F32/F16) |
@@ -44,13 +44,13 @@ Crates planejados para fases seguintes (`lobster-core-wgpu`, `lobster-server`,
   `rel_l2 = 0,0167` e `cosine = 0,99986`, top-1 e sequência greedy de 8 tokens
   idênticos.
 - **Fase 4:** parcial — kernels AVX2/FMA para Q4_K/Q6_K × Q8_K com dispatch em
-  runtime, kernels bloqueados de 4 tokens no prefill, pool Rayon (`--threads`),
-  prefill em lote com atenção causal (chunks de 64 tokens), comando
-  `lobster bench` e benchmark registrado no TinyLlama Q4_K_M (8 threads: decode
-  ~26,2 tok/s contra ~32,4 do llama.cpp; prefill ~119 contra ~169 tok/s; em 4
-  threads: ~25,8 contra ~31,6 e ~91,5 contra ~119,4). Pendentes: NEON (validar
-  em ARM), layouts intercalados/repack, pool sem Rayon e carga zero-copy. A
-  Fase 5 (Android) foi adiada por decisão do usuário.
+  runtime, kernels bloqueados de 4 tokens no prefill, pool próprio `SpinPool`
+  (`--threads`), prefill em lote com atenção causal (chunks de 64 tokens),
+  comando `lobster bench` e benchmark registrado no TinyLlama Q4_K_M (4–6
+  threads: decode ~29,1–29,7 tok/s contra ~31,6–33,8 do llama.cpp; prefill
+  ~98,9–110,0 contra ~119–130 tok/s). Pendentes: NEON (validar em ARM), layouts
+  intercalados/repack e carga zero-copy. A Fase 5 (Android) foi adiada por
+  decisão do usuário.
 
 Detalhes em [FASES.md](FASES.md).
 

@@ -1,11 +1,10 @@
 //! Produto matriz-matriz em lote para pesos quantizados.
 
+use crate::ops_quant::{QuantMatrix, activations, dot_row_with, use_q8k_kernel};
+use crate::pool::{SharedPtr, SpinPool};
+use crate::q8k::{self, BlockQ8K};
 use lobster_core_backend::BackendError;
 use lobster_core_tensor::{DType, F16, Tensor};
-use rayon::prelude::*;
-
-use crate::ops_quant::{QuantMatrix, activations, dot_row_with, use_q8k_kernel};
-use crate::q8k::{self, BlockQ8K};
 
 /// Produto matriz-matriz `Y[t] = W * X[t]` com peso quantizado (escalar).
 ///
@@ -53,7 +52,7 @@ pub(crate) fn mat_mul_parallel(
     weight: &Tensor,
     input: &Tensor,
     output: &mut Tensor,
-    pool: &rayon::ThreadPool,
+    pool: &SpinPool,
 ) -> Result<(), BackendError> {
     let matrix = QuantMatrix::new(weight)?;
     let dims = input.shape().dims();
@@ -72,23 +71,22 @@ pub(crate) fn mat_mul_parallel(
     let q8 = prepare_q8_batch(x, batch, cols, matrix.dtype);
     let per_token = blocks_per_token(cols, matrix.dtype);
     let dtype = matrix.dtype;
-    let mut temp = vec![0.0f32; matrix.rows * batch];
-    pool.install(|| {
-        temp.par_chunks_mut(batch)
-            .enumerate()
-            .for_each(|(row, slots)| {
-                fill_row(
-                    matrix.row(row),
-                    x,
-                    q8.as_deref(),
-                    per_token,
-                    cols,
-                    dtype,
-                    slots,
-                );
-            });
+    let rows = matrix.rows;
+    let threads = pool.threads();
+    let q8_slice = q8.as_deref();
+    let mut temp = vec![0.0f32; rows * batch];
+    let base = SharedPtr::new(temp.as_mut_ptr());
+    pool.execute(move |worker| {
+        let chunk = rows.div_ceil(threads);
+        let start = (worker * chunk).min(rows);
+        let end = ((worker + 1) * chunk).min(rows);
+        for row in start..end {
+            // SAFETY: cada worker escreve apenas nas suas linhas [start, end).
+            let slots = unsafe { base.slice_mut(row * batch, batch) };
+            fill_row(matrix.row(row), x, q8_slice, per_token, cols, dtype, slots);
+        }
     });
-    write_transposed(&temp, output, matrix.rows, batch);
+    write_transposed(&temp, output, rows, batch);
     Ok(())
 }
 

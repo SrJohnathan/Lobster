@@ -14,6 +14,7 @@ mod ops_batch;
 mod ops_quant;
 mod ops_quant_batch;
 mod ops_quant_embed;
+mod pool;
 mod q8k;
 #[cfg(test)]
 mod q8k_ref;

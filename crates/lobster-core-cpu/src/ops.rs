@@ -4,11 +4,10 @@
 //! pelo backend; os laços são escritos em `f32` e convertem na leitura/escrita
 //! dos tensores.
 
+use crate::pool::{SharedPtr, SpinPool};
+use crate::slice::{Slice, SliceMut};
 use lobster_core_backend::{RopeParams, RopeType};
 use lobster_core_tensor::{F16, Tensor};
-use rayon::prelude::*;
-
-use crate::slice::{Slice, SliceMut};
 
 /// Produto escalar de uma linha densa `weight[row, :]` com `input`.
 pub(crate) fn dot_row(weight: &Slice<'_>, row: usize, cols: usize, input: &Slice<'_>) -> f32 {
@@ -40,24 +39,33 @@ pub(crate) fn mat_vec_parallel(
     weight: &Tensor,
     input: &Tensor,
     output: &mut Tensor,
-    pool: &rayon::ThreadPool,
+    pool: &SpinPool,
 ) {
     let dims = weight.shape().dims();
-    let cols = dims[1];
+    let (rows, cols) = (dims[0], dims[1]);
     let w = Slice::new(weight);
     let x = Slice::new(input);
+    let threads = pool.threads();
+    let mut temp = vec![0.0f32; rows];
+    let base = SharedPtr::new(temp.as_mut_ptr());
+    pool.execute(move |worker| {
+        let chunk = rows.div_ceil(threads);
+        let start = (worker * chunk).min(rows);
+        let end = ((worker + 1) * chunk).min(rows);
+        for row in start..end {
+            let value = dot_row(&w, row, cols, &x);
+            // SAFETY: cada worker escreve apenas em [start, end), faixas disjuntas.
+            unsafe {
+                base.write(row, value);
+            }
+        }
+    });
     if let Some(out) = output.as_f32_mut() {
-        pool.install(|| {
-            out.par_iter_mut().enumerate().for_each(|(row, slot)| {
-                *slot = dot_row(&w, row, cols, &x);
-            });
-        });
+        out.copy_from_slice(&temp);
     } else if let Some(out) = output.as_f16_mut() {
-        pool.install(|| {
-            out.par_iter_mut().enumerate().for_each(|(row, slot)| {
-                *slot = F16::from_f32(dot_row(&w, row, cols, &x));
-            });
-        });
+        for (slot, &value) in out.iter_mut().zip(temp.iter()) {
+            *slot = F16::from_f32(value);
+        }
     } else {
         unreachable!("saída densa validada pelo backend");
     }
