@@ -4,7 +4,7 @@ mod common;
 
 use common::{Builder, N_EMBD, N_HEADS, N_KV_HEADS, N_LAYERS, N_VOCAB, tiny_gguf, write_temp};
 use lobster_llm_models::ModelError;
-use lobster_llm_runtime::{Runtime, RuntimeError};
+use lobster_llm_runtime::{GenerationConfig, Runtime, RuntimeError, SamplingParams};
 
 #[test]
 fn carrega_forward_e_logits() {
@@ -161,4 +161,117 @@ fn erros_de_carregamento_e_execucao() {
         .generate_greedy(&mut session, &[], 1)
         .expect_err("prompt vazio");
     assert!(matches!(err, RuntimeError::Model(ModelError::EmptyPrompt)));
+}
+
+#[test]
+fn generate_greedy_equivale_ao_caminho_greedy() {
+    let bytes = tiny_gguf();
+    let file = write_temp(&bytes);
+    let runtime = Runtime::open(file.path()).expect("abrir runtime");
+    let mut greedy_session = runtime.new_session(8).expect("sessão greedy");
+    let mut session = runtime.new_session(8).expect("sessão");
+
+    let expected = runtime
+        .generate_greedy(&mut greedy_session, &[1, 2], 4)
+        .expect("generate_greedy");
+    let config = GenerationConfig::greedy(4, None);
+    let mut streamed = Vec::new();
+    let generated = runtime
+        .generate(&mut session, &[1, 2], &config, |token| {
+            streamed.push(token);
+            true
+        })
+        .expect("generate");
+    assert_eq!(generated, expected);
+    assert_eq!(streamed, expected);
+    assert_eq!(greedy_session.len(), session.len());
+}
+
+#[test]
+fn generate_cancela_por_callback_e_para_no_eos() {
+    let bytes = tiny_gguf();
+    let file = write_temp(&bytes);
+    let runtime = Runtime::open(file.path()).expect("abrir runtime");
+    let mut session = runtime.new_session(8).expect("sessão");
+    let config = GenerationConfig::greedy(4, None);
+    let mut streamed = Vec::new();
+    let generated = runtime
+        .generate(&mut session, &[1, 2], &config, |token| {
+            streamed.push(token);
+            false
+        })
+        .expect("generate cancelado");
+    assert_eq!(generated.len(), 1);
+    assert_eq!(streamed.len(), 1);
+    assert_eq!(session.len(), 2);
+
+    let mut probe = runtime.new_session(8).expect("sessão sonda");
+    let first = runtime
+        .generate_greedy(&mut probe, &[1, 2], 1)
+        .expect("primeiro token")[0];
+    let mut eos_session = runtime.new_session(8).expect("sessão eos");
+    let eos_config = GenerationConfig::greedy(4, Some(first));
+    let mut eos_streamed = Vec::new();
+    let eos_generated = runtime
+        .generate(&mut eos_session, &[1, 2], &eos_config, |token| {
+            eos_streamed.push(token);
+            true
+        })
+        .expect("generate com eos");
+    assert!(eos_generated.is_empty());
+    assert!(eos_streamed.is_empty());
+    assert_eq!(eos_session.len(), 2);
+}
+
+#[test]
+fn generate_com_amostragem_e_deterministico_e_valida_parametros() {
+    let bytes = tiny_gguf();
+    let file = write_temp(&bytes);
+    let runtime = Runtime::open(file.path()).expect("abrir runtime");
+    let params = SamplingParams {
+        temperature: 0.8,
+        top_k: 4,
+        top_p: 0.95,
+        min_p: 0.0,
+        repetition_penalty: 1.0,
+        repeat_last_n: 8,
+        seed: 123,
+    };
+    let config = GenerationConfig {
+        max_new_tokens: 5,
+        sampling: params.clone(),
+        eos_token: None,
+    };
+    let mut first_session = runtime.new_session(16).expect("sessão");
+    let first = runtime
+        .generate(&mut first_session, &[1, 2], &config, |_| true)
+        .expect("primeira geração");
+    assert_eq!(first.len(), 5);
+    assert!(first.iter().all(|&token| (token as usize) < N_VOCAB));
+
+    let mut second_session = runtime.new_session(16).expect("sessão");
+    let second = runtime
+        .generate(&mut second_session, &[1, 2], &config, |_| true)
+        .expect("segunda geração");
+    assert_eq!(first, second);
+
+    let invalid = GenerationConfig {
+        max_new_tokens: 2,
+        sampling: SamplingParams {
+            temperature: -1.0,
+            ..SamplingParams::default()
+        },
+        eos_token: None,
+    };
+    let mut invalid_session = runtime.new_session(8).expect("sessão");
+    assert!(matches!(
+        runtime.generate(&mut invalid_session, &[1], &invalid, |_| true),
+        Err(RuntimeError::InvalidSampling(_))
+    ));
+
+    let mut empty_session = runtime.new_session(8).expect("sessão");
+    assert!(matches!(
+        runtime.generate(&mut empty_session, &[], &config, |_| true),
+        Err(RuntimeError::Model(ModelError::EmptyPrompt))
+    ));
 }

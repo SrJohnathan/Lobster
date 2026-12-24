@@ -1,4 +1,4 @@
-//! Carregamento do modelo, sessões de inferência e geração greedy.
+//! Carregamento do modelo, sessões de inferência e geração de tokens.
 
 use std::path::Path;
 
@@ -9,6 +9,7 @@ use lobster_llm_gguf::GgufFile;
 use lobster_llm_models::{KvCache, LlamaConfig, LlamaModel, ModelError};
 
 use crate::error::RuntimeError;
+use crate::sampling::{GenerationConfig, Sampler};
 
 /// Motor de inferência para um modelo carregado e o backend escolhido.
 ///
@@ -152,6 +153,51 @@ impl Runtime {
             if step + 1 < max_new_tokens {
                 self.forward(session, &[next])?;
             }
+        }
+        Ok(generated)
+    }
+
+    /// Gera tokens a partir de `prompt` com a configuração de amostragem dada.
+    ///
+    /// O callback `on_token` recebe cada token emitido (exceto EOS) e retorna
+    /// `true` para continuar ou `false` para cancelar a geração. O cache é
+    /// avançado pelo prompt e por todos os tokens gerados, exceto o último
+    /// quando a geração para por limite, cancelamento ou EOS (o próximo
+    /// `forward` deve receber esse token se a sequência continuar).
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro para prompt vazio, parâmetros de amostragem inválidos,
+    /// token fora do vocabulário, cache cheio ou erro do backend.
+    pub fn generate<F>(
+        &self,
+        session: &mut Session,
+        prompt: &[u32],
+        config: &GenerationConfig,
+        mut on_token: F,
+    ) -> Result<Vec<u32>, RuntimeError>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        if prompt.is_empty() {
+            return Err(ModelError::EmptyPrompt.into());
+        }
+        let mut sampler = Sampler::new(config.sampling.clone())?;
+        self.forward(session, prompt)?;
+        let mut context = prompt.to_vec();
+        let mut generated = Vec::with_capacity(config.max_new_tokens);
+        for _ in 0..config.max_new_tokens {
+            let next = sampler.sample(session.logits_values(), &context)?;
+            if Some(next) == config.eos_token {
+                break;
+            }
+            generated.push(next);
+            context.push(next);
+            let keep_going = on_token(next);
+            if !keep_going || generated.len() >= config.max_new_tokens {
+                break;
+            }
+            self.forward(session, &[next])?;
         }
         Ok(generated)
     }

@@ -1,9 +1,11 @@
 //! Interface de linha de comando do Lobster.
 //!
-//! Implementa `--help`, `--version`, o subcomando `inspect` (metadados e
-//! tensores de um arquivo GGUF) e `bench` (tempo de carga, prefill e decode).
+//! Implementa `--help`, `--version`, `inspect` (metadados e tensores de um
+//! arquivo GGUF), `bench` (tempo de carga, prefill e decode) e `generate`
+//! (geração de texto com amostragem).
 
 mod bench;
+mod generate;
 mod inspect;
 
 use std::path::PathBuf;
@@ -17,6 +19,9 @@ Uso:
   lobster [OPÇÕES]
   lobster inspect <arquivo.gguf>
   lobster bench <arquivo.gguf> [--prompt N] [--gen N] [--context N] [--threads N]
+  lobster generate <arquivo.gguf> --prompt TEXTO [--max N] [--context N] [--threads N]
+                   [--temp F] [--top-k N] [--top-p F] [--min-p F]
+                   [--repeat-penalty F] [--repeat-last-n N] [--seed N]
 
 Opções:
   -h, --help       Exibe esta ajuda
@@ -24,7 +29,8 @@ Opções:
 
 Comandos:
   inspect          Exibe versão, alinhamento, metadados e tensores de um arquivo GGUF
-  bench            Mede carga, prefill e decode (padrões: prompt 32, gen 16, contexto 256)";
+  bench            Mede carga, prefill e decode (padrões: prompt 32, gen 16, contexto 256)
+  generate         Gera texto a partir de um prompt (completion cru, streaming)";
 
 /// Resultado do processamento dos argumentos da linha de comando.
 enum Command {
@@ -32,6 +38,7 @@ enum Command {
     Version,
     Inspect(PathBuf),
     Bench(bench::BenchOptions),
+    Generate(generate::GenerateOptions),
     Invalid(String),
 }
 
@@ -53,6 +60,10 @@ fn parse_args(args: &[String]) -> Command {
         },
         "bench" => match bench::parse(&args[1..]) {
             Ok(options) => Command::Bench(options),
+            Err(message) => Command::Invalid(message),
+        },
+        "generate" => match generate::parse(&args[1..]) {
+            Ok(options) => Command::Generate(options),
             Err(message) => Command::Invalid(message),
         },
         other => Command::Invalid(format!("argumento desconhecido: {other}")),
@@ -78,6 +89,13 @@ fn run(args: &[String]) -> ExitCode {
             }
         },
         Command::Bench(options) => match bench::run(&options) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("erro: {message}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Generate(options) => match generate::run(&options) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
                 eprintln!("erro: {message}");

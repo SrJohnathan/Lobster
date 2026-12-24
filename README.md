@@ -52,6 +52,10 @@ Crates planejados para fases seguintes (`lobster-core-wgpu`, `lobster-server`,
   via mmap (carga ~0,015–0,04 s, ~630 MB menos de RAM; o primeiro prefill
   absorve os page faults). Pendentes: NEON (validar em ARM) e layouts
   intercalados/repack. A Fase 5 (Android) foi adiada por decisão do usuário.
+- **Fase 6:** em andamento — runtime com amostragem (temperatura, top-k, top-p,
+  min-p, penalidade de repetição, seed determinística), streaming/cancelamento
+  por callback, EOS e CLI `lobster generate` com impressão em streaming.
+  Pendentes: templates de conversa, `lobster-server` OpenAI-compatible e Qwen.
 
 Detalhes em [FASES.md](FASES.md).
 
@@ -60,6 +64,8 @@ Detalhes em [FASES.md](FASES.md).
 ```sh
 cargo run -p lobster-cli -- inspect caminho/para/modelo.gguf
 cargo run --release -p lobster-cli -- bench caminho/para/modelo.gguf --prompt 16 --gen 8 --context 64 --threads 4
+cargo run --release -p lobster-cli -- generate caminho/para/modelo.gguf --prompt "The capital of France is" --max 16 --threads 4 --temp 0
+cargo run --release -p lobster-cli -- generate caminho/para/modelo.gguf --prompt "The capital of France is" --max 32 --threads 4 --temp 0.8 --top-k 40 --top-p 0.95 --seed 42
 ```
 
 ## Código de referência (estudo)

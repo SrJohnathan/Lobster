@@ -16,6 +16,7 @@ workspace = true
 # Leitura GGUF para o subcomando `inspect` e runtime para o `bench`.
 lobster-llm-gguf.workspace = true
 lobster-llm-runtime.workspace = true
+lobster-llm-tokenizer.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

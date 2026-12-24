@@ -18,6 +18,8 @@ pub enum RuntimeError {
     Backend(BackendError),
     /// Erro de tensor ao alocar buffers do runtime.
     Tensor(TensorError),
+    /// Parâmetro de amostragem inválido ou logits sem valores utilizáveis.
+    InvalidSampling(&'static str),
 }
 
 impl fmt::Display for RuntimeError {
@@ -27,6 +29,7 @@ impl fmt::Display for RuntimeError {
             Self::Model(err) => write!(f, "{err}"),
             Self::Backend(err) => write!(f, "erro de backend: {err}"),
             Self::Tensor(err) => write!(f, "erro de tensor: {err}"),
+            Self::InvalidSampling(message) => write!(f, "amostragem inválida: {message}"),
         }
     }
 }

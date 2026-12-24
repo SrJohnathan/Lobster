@@ -130,3 +130,20 @@ fn bench_com_opcao_invalida_retorna_codigo_2() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--threads precisa ser maior que zero"));
 }
+
+#[test]
+fn generate_sem_prompt_retorna_codigo_2() {
+    let output = lobster(&["generate", "modelo.gguf"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--prompt"));
+}
+
+#[test]
+fn generate_arquivo_inexistente_retorna_codigo_1() {
+    let output = lobster(&["generate", "nao_existe_este_arquivo.gguf", "--prompt", "oi"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).starts_with("erro:"));
+}

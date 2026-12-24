@@ -17,7 +17,7 @@ pronto forem atendidos e validados.
 | 3 | Quantização Q8_0, Q4_0, Q4_K e Q6_K | Resultados numéricos dentro da tolerância definida; saída greedy comparável em prompts curtos | **Concluída** |
 | 4 | CPU SIMD e multithread | AVX2/NEON comparados ao escalar; benchmark registrado contra llama.cpp | **Parcial** (AVX2/FMA, threads, prefill em lote, kernels bloqueados de 4 tokens e carga zero-copy concluídos; NEON e repack pendentes) |
 | 5 | Android ARM64 | CLI ou app mínimo gera texto em aparelho real, com RAM e temperatura medidas | Adiada por decisão do usuário (pendente) |
-| 6 | Runtime e servidor | Streaming, cancelamento, API OpenAI-compatible e suporte inicial a Qwen | Pendente |
+| 6 | Runtime e servidor | Streaming, cancelamento, API OpenAI-compatible e suporte inicial a Qwen | **Em andamento** (sampling, streaming/cancelamento e CLI `generate` concluídos; templates, servidor e Qwen pendentes) |
 | 7 | `lobster-core-wgpu` | Backend executa operações corretas e supera CPU em pelo menos um cenário desktop e um dispositivo móvel testados | Pendente |
 
 ## Fase 0 — Workspace, crates iniciais e CI
@@ -192,13 +192,22 @@ Escopo:
 
 ## Fase 6 — Runtime e servidor
 
-**Status:** Pendente
+**Status:** Em andamento — sampling, streaming/cancelamento e CLI `generate` concluídos; templates de conversa, servidor e Qwen pendentes
 
-Escopo:
+Entregas concluídas:
 
-- Consolidar `lobster-llm-runtime`: carregamento, seleção de backend, KV cache, sampling, templates de conversa, streaming e cancelamento.
-- Adicionar `lobster-server` com API compatível com OpenAI.
-- Implementar Qwen depois que Llama estiver estável.
+- [x] `lobster-llm-runtime::sampling`: `SamplingParams` (temperatura, top-k, top-p, min-p, penalidade de repetição, `repeat_last_n`, seed), `GenerationConfig` (limite de tokens + EOS opcional), `Sampler` com RNG determinístico xorshift64* e `RuntimeError::InvalidSampling`. Greedy é o caso de temperatura 0 ou top-k 1; penalidade divide logits positivos e multiplica negativos dos últimos `repeat_last_n` tokens; logits não finitos são ignorados.
+- [x] `Runtime::generate(session, prompt, config, on_token)`: streaming por callback (`FnMut(u32) -> bool`), cancelamento quando o callback devolve `false`, parada em EOS (sem emitir o EOS) e cache avançado pelo prompt + tokens gerados, exceto o último quando a geração para. `generate_greedy` permanece compatível.
+- [x] CLI `lobster generate <arquivo.gguf> --prompt TEXTO [--max N] [--context N] [--threads N] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed N]`: completion cru com tokenizer SPM/BPE do GGUF, impressão em streaming (delta de `decode`), EOS do tokenizer e validação de contexto; testado no TinyLlama Q4_K_M com greedy (`"Paris.\n\n2. B."`) e amostragem (`--temp 0.8 --seed 42`).
+- [x] Testes: 6 unitários de amostragem (`sampling_tests.rs`), 3 de integração do runtime (greedy equivalente, cancelamento/EOS, amostragem determinística e parâmetros inválidos), 2 unitários e 2 de integração do CLI `generate`. Total do workspace: 183 aprovados + 6 opt-in ignorados.
+
+Pendências:
+
+- [ ] Templates de conversa: ler `tokenizer.chat_template` do GGUF e renderizar mensagens (Jinja mínimo ou dependência pequena), com papéis system/user/assistant.
+- [ ] `lobster-server` com API compatível com OpenAI (`/v1/chat/completions`, `/v1/completions`, streaming SSE, cancelamento por desconexão).
+- [ ] Sampling adicional: penalidades de frequência/presença, stop strings, `logprobs`/`top_logprobs`, beam search opcional.
+- [ ] Suporte inicial a Qwen (depois de Llama estável).
+- [ ] CLI `chat` com template de conversa e histórico multturno.
 
 ## Fase 7 — Backend WGPU
 
@@ -234,6 +243,7 @@ Escopo:
 - **2026-12-24 — Q8_K nas ativações:** com AVX2+FMA, Q4_K/Q6_K quantizam o vetor de ativação em Q8_K (como o llama.cpp) e multiplicam em inteiro; CPUs sem AVX2 e os formatos Q8_0/Q4_0 mantêm o caminho escalar F32 de decodificação exata. As tolerâncias dos testes foram definidas por caminho (2% em `mat_vec`, 3% em logits sintéticos).
 - **2026-12-24 — Limiar paralelo:** `PARALLEL_MIN_WORK = 3_000_000` pesos medido em `i5-13400F`; com o `SpinPool` o custo de sincronização caiu para ~1–5 µs, mas o limiar foi mantido para evitar paralelizar operações minúsculas.
 - **2026-12-24 — Prefill em lote:** `LlamaModel::forward` usa lotes de até 64 tokens com atenção causal (`attention_batch`) e cache escrito por lote; o token único continua no caminho incremental. `mat_mul` quantizado usa a linha do peso no laço externo e os tokens no interno, o que reutiliza a linha em cache; o resultado é idêntico ao `mat_vec` por token (testes e paridade do TinyLlama inalterados).
+- **2026-12-24 — Amostragem e streaming:** `Runtime::generate` usa callback `FnMut(u32) -> bool` (retornar `false` cancela) em vez de threads/canais, mantendo o runtime síncrono e testável; EOS não é emitido nem entra na lista gerada. O RNG é xorshift64* com semente explícita (determinístico entre execuções). O cache fica com prompt + tokens gerados, exceto o último quando a geração para (mesma semântica de `generate_greedy`).
 - **2026-12-24 — Carga zero-copy (mmap):** tensores quantizados podem compartilhar uma faixa do mmap via `SharedBytes` (`Arc<dyn AsRef<[u8]> + Send + Sync>`), sem dependência de `memmap2` no core; o `GgufFile` mantém `Arc<Mmap>` e o `Arc` vive dentro do tensor mesmo após descartar o arquivo. A troca é intencional: carga quase instantânea e ~630 MB menos de RAM, ao custo de page faults no primeiro prefill (o llama.cpp também paga esse custo). Tensores densos F32/F16 (normas) continuam copiados.
 - **2026-12-24 — Kernels bloqueados de 4 tokens + SpinPool:** `q4_k_group4.rs` e `q6_k_group4.rs` reutilizam o bloco de peso decodificado entre 4 tokens Q8_K; com o `SpinPool`, a medição lado a lado (TinyLlama Q4_K_M, i5-13400F, prompt 16/gen 8 vs llama.cpp prompt 17/n 9) ficou em 4 threads: decode ~29,7 contra ~31,6–33,8 tok/s (~88–94%) e prefill ~98,9 contra ~119–130 tok/s (~77–83%); em 6 threads prefill ~110,0 e decode ~29,3 tok/s; 8 threads não melhorou (núcleos P/E). A Fase 5 (Android) foi adiada por decisão do usuário; NEON, repack/layouts intercalados e carga zero-copy ficam registrados como pendências.
 - **2026-12-24 — Runtime mínimo:** Fase 2 entrega apenas carregamento + forward + greedy; sampling, templates, streaming e cancelamento ficam para a Fase 6.
@@ -255,3 +265,4 @@ Escopo:
 - **2026-12-24:** Kernels AVX2/FMA bloqueados de 4 tokens (Q4_K/Q6_K × 4×Q8_K) adicionados ao `mat_mul`: prefill ~91–119 tok/s e decode ~25,8–26,2 tok/s; ~70–82% do llama.cpp em 4–8 threads, logits/greedy idênticos; 165 testes aprovados + 6 opt-in.
 - **2026-12-24:** Rayon substituído por `SpinPool` próprio (espera ativa de 100 µs, sem dependência externa): decode ~29,1–29,7 tok/s e prefill ~98,9–110,0 tok/s em 4–6 threads (~77–94% do llama.cpp em 4 threads), logits/greedy idênticos; 169 testes aprovados + 6 opt-in.
 - **2026-12-24:** Carga zero-copy do mmap para tensores quantizados (`SharedBytes`, `from_quantized_shared`, `GgufFile::tensor_shared`): carga caiu para ~0,015–0,04 s e ~630 MB deixam de ser copiados; primeiro prefill absorve page faults (~26–27 tok/s, ~0,6 s para 16 tokens) mas o tempo até o primeiro token cai; logits/greedy idênticos; 170 testes aprovados + 6 opt-in.
+- **2026-12-24:** Fase 6 iniciada: módulo de amostragem (temperatura, top-k, top-p, min-p, penalidade de repetição, RNG determinístico), `Runtime::generate` com streaming/cancelamento/EOS e CLI `lobster generate`; testado no TinyLlama com greedy e amostragem; 183 testes aprovados + 6 opt-in.
