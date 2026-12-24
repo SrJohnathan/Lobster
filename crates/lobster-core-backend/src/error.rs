@@ -37,6 +37,11 @@ pub enum BackendError {
         /// Tipo encontrado no tensor.
         dtype: DType,
     },
+    /// Não foi possível criar o pool de threads do backend.
+    ThreadPoolFailed {
+        /// Quantidade de threads solicitada.
+        threads: usize,
+    },
 }
 
 impl fmt::Display for BackendError {
@@ -60,6 +65,9 @@ impl fmt::Display for BackendError {
                     "{op}: tipo {} não suportado pela operação",
                     dtype.as_str()
                 )
+            }
+            Self::ThreadPoolFailed { threads } => {
+                write!(f, "não foi possível criar pool com {threads} threads")
             }
         }
     }

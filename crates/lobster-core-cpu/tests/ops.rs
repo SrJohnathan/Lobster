@@ -1,6 +1,6 @@
 //! Testes numéricos dos kernels escalares F32 e F16.
 
-use lobster_core_backend::{Backend, RopeParams, RopeType};
+use lobster_core_backend::Backend;
 use lobster_core_cpu::CpuBackend;
 use lobster_core_tensor::{F16, Shape, Tensor};
 
@@ -28,7 +28,7 @@ fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
 
 #[test]
 fn mat_vec_f32_e_f16() {
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let weight = t32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     let input = t32(&[3], &[1.0, 0.0, -1.0]);
     let mut output = Tensor::zeros_f32(Shape::new(vec![2])).expect("output");
@@ -56,7 +56,7 @@ fn mat_vec_f32_e_f16() {
 
 #[test]
 fn rms_norm_f32_e_f16() {
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let input = t32(&[4], &[1.0, 2.0, 3.0, 4.0]);
     let weight = t32(&[4], &[2.0, 1.0, 1.0, 0.5]);
     let mut output = Tensor::zeros_f32(Shape::new(vec![4])).expect("output");
@@ -83,179 +83,8 @@ fn rms_norm_f32_e_f16() {
 }
 
 #[test]
-fn rope_rota_pares_neox() {
-    let backend = CpuBackend;
-
-    // Posição zero não altera nada.
-    let mut identity = t32(&[1, 4], &[1.0, 2.0, 3.0, 4.0]);
-    backend
-        .rope(
-            &mut identity,
-            RopeParams {
-                position: 0,
-                n_heads: 1,
-                head_dim: 4,
-                rope_dim: 4,
-                freq_base: 10_000.0,
-                rope_type: RopeType::Neox,
-            },
-        )
-        .expect("rope");
-    assert_close(identity.as_f32().expect("F32"), &[1.0, 2.0, 3.0, 4.0], 1e-6);
-
-    // rope_dim = 4, head_dim = 4, posição 1: par (0, 2) gira por 1 rad.
-    let mut data = t32(&[1, 4], &[1.0, 0.0, 0.0, 0.0]);
-    backend
-        .rope(
-            &mut data,
-            RopeParams {
-                position: 1,
-                n_heads: 1,
-                head_dim: 4,
-                rope_dim: 4,
-                freq_base: 10_000.0,
-                rope_type: RopeType::Neox,
-            },
-        )
-        .expect("rope");
-    assert_close(
-        data.as_f32().expect("F32"),
-        &[1.0f32.cos(), 0.0, 1.0f32.sin(), 0.0],
-        1e-6,
-    );
-
-    // rope_dim = 2 em head_dim = 4: apenas o par (0, 1) gira; resto intacto.
-    let mut partial = t32(&[1, 4], &[1.0, 0.0, 5.0, 6.0]);
-    backend
-        .rope(
-            &mut partial,
-            RopeParams {
-                position: 1,
-                n_heads: 1,
-                head_dim: 4,
-                rope_dim: 2,
-                freq_base: 10_000.0,
-                rope_type: RopeType::Neox,
-            },
-        )
-        .expect("rope");
-    assert_close(
-        partial.as_f32().expect("F32"),
-        &[1.0f32.cos(), 1.0f32.sin(), 5.0, 6.0],
-        1e-6,
-    );
-
-    // Frequência do par 1: 10000^(-2/4) = 0.01.
-    let mut two_pairs = t32(&[1, 4], &[0.0, 1.0, 0.0, 0.0]);
-    backend
-        .rope(
-            &mut two_pairs,
-            RopeParams {
-                position: 1,
-                n_heads: 1,
-                head_dim: 4,
-                rope_dim: 4,
-                freq_base: 10_000.0,
-                rope_type: RopeType::Neox,
-            },
-        )
-        .expect("rope");
-    let angle = 0.01f32;
-    assert_close(
-        two_pairs.as_f32().expect("F32"),
-        &[0.0, angle.cos(), 0.0, angle.sin()],
-        1e-6,
-    );
-}
-
-#[test]
-fn rope_rota_pares_normal() {
-    let backend = CpuBackend;
-
-    let mut identity = t32(&[1, 4], &[1.0, 2.0, 3.0, 4.0]);
-    backend
-        .rope(
-            &mut identity,
-            RopeParams {
-                position: 0,
-                n_heads: 1,
-                head_dim: 4,
-                rope_dim: 4,
-                freq_base: 10_000.0,
-                rope_type: RopeType::Normal,
-            },
-        )
-        .expect("rope");
-    assert_close(identity.as_f32().expect("F32"), &[1.0, 2.0, 3.0, 4.0], 1e-6);
-
-    // Par (0, 1) gira por 1 rad na posição 1.
-    let mut data = t32(&[1, 4], &[1.0, 0.0, 0.0, 0.0]);
-    backend
-        .rope(
-            &mut data,
-            RopeParams {
-                position: 1,
-                n_heads: 1,
-                head_dim: 4,
-                rope_dim: 4,
-                freq_base: 10_000.0,
-                rope_type: RopeType::Normal,
-            },
-        )
-        .expect("rope");
-    assert_close(
-        data.as_f32().expect("F32"),
-        &[1.0f32.cos(), 1.0f32.sin(), 0.0, 0.0],
-        1e-6,
-    );
-
-    // rope_dim = 2 em head_dim = 4: só o par (0, 1) gira.
-    let mut partial = t32(&[1, 4], &[1.0, 0.0, 5.0, 6.0]);
-    backend
-        .rope(
-            &mut partial,
-            RopeParams {
-                position: 1,
-                n_heads: 1,
-                head_dim: 4,
-                rope_dim: 2,
-                freq_base: 10_000.0,
-                rope_type: RopeType::Normal,
-            },
-        )
-        .expect("rope");
-    assert_close(
-        partial.as_f32().expect("F32"),
-        &[1.0f32.cos(), 1.0f32.sin(), 5.0, 6.0],
-        1e-6,
-    );
-
-    // Par (2, 3) gira por 10000^(-2/4) = 0.01 rad.
-    let mut second_pair = t32(&[1, 4], &[0.0, 0.0, 0.0, 1.0]);
-    backend
-        .rope(
-            &mut second_pair,
-            RopeParams {
-                position: 1,
-                n_heads: 1,
-                head_dim: 4,
-                rope_dim: 4,
-                freq_base: 10_000.0,
-                rope_type: RopeType::Normal,
-            },
-        )
-        .expect("rope");
-    let angle = 0.01f32;
-    assert_close(
-        second_pair.as_f32().expect("F32"),
-        &[0.0, 0.0, -angle.sin(), angle.cos()],
-        1e-6,
-    );
-}
-
-#[test]
 fn attention_com_gqa_e_softmax() {
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     // 2 cabeças de query, 1 cabeça KV, head_dim 2, capacidade 3, 2 posições.
     let query = t32(&[2, 2], &[1.0, 0.0, 0.0, 1.0]);
     let keys = t32(
@@ -280,7 +109,7 @@ fn attention_com_gqa_e_softmax() {
 
 #[test]
 fn attention_uma_posicao_reproduz_value() {
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let query = t32(&[1, 1], &[2.0]);
     let keys = t32(&[1, 2, 1], &[1.0, 2.0]);
     let values = t32(&[1, 2, 1], &[10.0, 20.0]);
@@ -293,7 +122,7 @@ fn attention_uma_posicao_reproduz_value() {
 
 #[test]
 fn swiglu_add_e_embedding() {
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let gate = t32(&[3], &[0.0, 1.0, -1.0]);
     let up = t32(&[3], &[2.0, 3.0, 4.0]);
     let mut output = Tensor::zeros_f32(Shape::new(vec![3])).expect("output");

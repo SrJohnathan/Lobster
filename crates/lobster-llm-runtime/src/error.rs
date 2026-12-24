@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use lobster_core_backend::BackendError;
 use lobster_core_tensor::TensorError;
 use lobster_llm_gguf::GgufError;
 use lobster_llm_models::ModelError;
@@ -13,6 +14,8 @@ pub enum RuntimeError {
     Gguf(GgufError),
     /// Erro de modelo (configuração, pesos, KV cache ou execução).
     Model(ModelError),
+    /// Erro de backend ao configurar ou executar o backend.
+    Backend(BackendError),
     /// Erro de tensor ao alocar buffers do runtime.
     Tensor(TensorError),
 }
@@ -22,6 +25,7 @@ impl fmt::Display for RuntimeError {
         match self {
             Self::Gguf(err) => write!(f, "erro GGUF: {err}"),
             Self::Model(err) => write!(f, "{err}"),
+            Self::Backend(err) => write!(f, "erro de backend: {err}"),
             Self::Tensor(err) => write!(f, "erro de tensor: {err}"),
         }
     }
@@ -38,6 +42,12 @@ impl From<GgufError> for RuntimeError {
 impl From<ModelError> for RuntimeError {
     fn from(err: ModelError) -> Self {
         Self::Model(err)
+    }
+}
+
+impl From<BackendError> for RuntimeError {
+    fn from(err: BackendError) -> Self {
+        Self::Backend(err)
     }
 }
 

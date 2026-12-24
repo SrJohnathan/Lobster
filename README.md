@@ -14,7 +14,7 @@ com suporte planejado para Windows, Linux e Android.
 | `crates/lobster-core-quant` | Blocos quantizados Q8_0/Q4_0/Q4_K/Q6_K, dequantização e quantizadores de referência |
 | `crates/lobster-core-tensor` | Tensor contíguo F32/F16 e quantizado, `Shape`, `F16` e erros |
 | `crates/lobster-core-backend` | Contrato neutro de backend e execução de operações |
-| `crates/lobster-core-cpu` | Backend CPU escalar de referência (F32/F16 e pesos quantizados) |
+| `crates/lobster-core-cpu` | Backend CPU escalar, kernels AVX2/FMA (Q4_K/Q6_K × Q8_K) e pool Rayon |
 | `crates/lobster-llm-gguf` | Leitura GGUF: cabeçalho, metadados, índices e mmap |
 | `crates/lobster-llm-tokenizer` | Tokenizers SentencePiece e BPE GPT-2 a partir dos metadados GGUF |
 | `crates/lobster-llm-models` | Configuração, pesos, KV cache e forward Llama (F32/F16) |
@@ -42,7 +42,12 @@ Crates planejados para fases seguintes (`lobster-core-wgpu`, `lobster-server`,
   o TinyLlama real (`Q4_K_M`). A paridade foi validada contra o llama.cpp
   compilado localmente (`llama-debug`/`llama-completion`): logits com
   `rel_l2 = 0,0167` e `cosine = 0,99986`, top-1 e sequência greedy de 8 tokens
-  idênticos. Kernels SIMD/multithread ficam para a Fase 4.
+  idênticos.
+- **Fase 4:** parcial — kernels AVX2/FMA para Q4_K/Q6_K × Q8_K com dispatch em
+  runtime, pool Rayon (`--threads`), comando `lobster bench` e benchmark
+  registrado no TinyLlama Q4_K_M (4 threads: decode ~20,2 tok/s contra ~35,4 do
+  llama.cpp; prefill ~19,4 contra ~137 tok/s). Pendentes: NEON (validar em ARM),
+  prefill em lote, layouts intercalados/repack e carga zero-copy.
 
 Detalhes em [FASES.md](FASES.md).
 
@@ -50,6 +55,7 @@ Detalhes em [FASES.md](FASES.md).
 
 ```sh
 cargo run -p lobster-cli -- inspect caminho/para/modelo.gguf
+cargo run --release -p lobster-cli -- bench caminho/para/modelo.gguf --prompt 16 --gen 8 --context 64 --threads 4
 ```
 
 ## Código de referência (estudo)

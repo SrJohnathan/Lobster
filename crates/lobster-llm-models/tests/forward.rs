@@ -36,7 +36,7 @@ fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
 #[test]
 fn logits_f32_batem_com_referencia() {
     let (tiny, model) = load(DType::F32, true);
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let mut cache = model.new_cache(8).expect("criar cache");
     let mut logits = Tensor::zeros_f32(Shape::new(vec![N_VOCAB])).expect("alocar logits");
     let tokens = [1u32, 5, 3, 0, 6];
@@ -53,7 +53,7 @@ fn logits_f32_batem_com_referencia() {
 #[test]
 fn logits_f16_batem_com_referencia() {
     let (tiny, model) = load(DType::F16, true);
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let mut cache = model.new_cache(8).expect("criar cache");
     let mut logits = Tensor::zeros_f32(Shape::new(vec![N_VOCAB])).expect("alocar logits");
     let tokens = [4u32, 2, 2, 1];
@@ -69,7 +69,7 @@ fn logits_f16_batem_com_referencia() {
 #[test]
 fn forward_incremental_equivale_ao_prompt_completo() {
     let (tiny, model) = load(DType::F32, true);
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let tokens = [3u32, 0, 5, 2];
     let mut full_cache = model.new_cache(8).expect("criar cache");
     let mut full_logits = Tensor::zeros_f32(Shape::new(vec![N_VOCAB])).expect("alocar logits");
@@ -97,7 +97,7 @@ fn forward_incremental_equivale_ao_prompt_completo() {
 #[test]
 fn sem_output_weight_usa_token_embd() {
     let (tiny, model) = load(DType::F32, false);
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let mut cache = model.new_cache(8).expect("criar cache");
     let mut logits = Tensor::zeros_f32(Shape::new(vec![N_VOCAB])).expect("alocar logits");
     let tokens = [2u32, 6];
@@ -120,7 +120,7 @@ fn sem_output_weight_usa_token_embd() {
 #[test]
 fn validacoes_de_forward_preservam_estado() {
     let (_, model) = load(DType::F32, true);
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let mut cache = model.new_cache(2).expect("criar cache");
     let mut logits = Tensor::zeros_f32(Shape::new(vec![N_VOCAB])).expect("alocar logits");
 
@@ -180,7 +180,7 @@ fn validacoes_de_forward_preservam_estado() {
 #[test]
 fn reset_do_cache_reproduz_os_mesmos_logits() {
     let (_, model) = load(DType::F32, true);
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let mut cache = model.new_cache(8).expect("criar cache");
     let mut logits = Tensor::zeros_f32(Shape::new(vec![N_VOCAB])).expect("alocar logits");
     let tokens = [5u32, 1, 4];

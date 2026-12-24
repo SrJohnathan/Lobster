@@ -19,6 +19,19 @@ fn load(model: &QuantModel) -> (NamedTempFile, LlamaModel) {
     (file, llama)
 }
 
+/// Tolerância relativa dos logits contra a referência F32.
+///
+/// Em `x86_64` com AVX2, Q4_K/Q6_K usam ativações Q8_K (como o llama.cpp) e o
+/// erro de quantização se acumula pelas camadas; os demais formatos e CPUs
+/// sem AVX2 usam a decodificação F32 exata.
+fn tolerance(dtype: DType) -> f32 {
+    if matches!(dtype, DType::Q4_K | DType::Q6_K) {
+        0.03
+    } else {
+        1e-4
+    }
+}
+
 fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32, label: &str) {
     assert_eq!(actual.len(), expected.len());
     for (index, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
@@ -35,7 +48,7 @@ fn forward_quantizado_bate_com_referencia() {
     for dtype in [DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q6_K] {
         let quant_model = QuantModel::new(dtype);
         let (_file, model) = load(&quant_model);
-        let backend = CpuBackend;
+        let backend = CpuBackend::default();
         let mut cache = model.new_cache(8).expect("criar cache");
         let mut logits = Tensor::zeros_f32(Shape::new(vec![N_VOCAB])).expect("alocar logits");
         let tokens = [1u32, 3, 0, 2];
@@ -49,7 +62,7 @@ fn forward_quantizado_bate_com_referencia() {
         assert_close(
             logits.as_f32().expect("logits F32"),
             &expected,
-            1e-4,
+            tolerance(dtype),
             dtype.as_str(),
         );
     }
@@ -59,7 +72,7 @@ fn forward_quantizado_bate_com_referencia() {
 fn forward_com_formatos_mistos_bate_com_referencia() {
     let quant_model = QuantModel::mixed();
     let (_file, model) = load(&quant_model);
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let mut cache = model.new_cache(8).expect("criar cache");
     let mut logits = Tensor::zeros_f32(Shape::new(vec![N_VOCAB])).expect("alocar logits");
     let tokens = [0u32, 2, 1, 3, 3];
@@ -72,7 +85,7 @@ fn forward_com_formatos_mistos_bate_com_referencia() {
     assert_close(
         logits.as_f32().expect("logits F32"),
         &expected,
-        1e-4,
+        0.03,
         "misto",
     );
 }
@@ -81,7 +94,7 @@ fn forward_com_formatos_mistos_bate_com_referencia() {
 fn forward_incremental_quantizado_equivale_ao_prompt() {
     let quant_model = QuantModel::new(DType::Q4_K);
     let (_file, model) = load(&quant_model);
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let tokens = [2u32, 0, 3, 1];
     let mut cache = model.new_cache(8).expect("criar cache");
     let mut logits = Tensor::zeros_f32(Shape::new(vec![N_VOCAB])).expect("alocar logits");
@@ -95,7 +108,7 @@ fn forward_incremental_quantizado_equivale_ao_prompt() {
         assert_close(
             logits.as_f32().expect("logits F32"),
             &expected,
-            1e-4,
+            0.03,
             "incremental",
         );
     }
@@ -105,7 +118,7 @@ fn forward_incremental_quantizado_equivale_ao_prompt() {
 fn reset_do_cache_com_pesos_quantizados_reproduz_logits() {
     let quant_model = QuantModel::new(DType::Q6_K);
     let (_file, model) = load(&quant_model);
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let tokens = [3u32, 1, 2];
     let mut cache = model.new_cache(8).expect("criar cache");
     let mut logits = Tensor::zeros_f32(Shape::new(vec![N_VOCAB])).expect("alocar logits");

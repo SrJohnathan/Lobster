@@ -81,6 +81,27 @@ fn greedy_e_deterministico() {
 }
 
 #[test]
+fn runtime_com_threads_configuradas() {
+    let bytes = tiny_gguf();
+    let file = write_temp(&bytes);
+    let single = Runtime::open(file.path()).expect("runtime single");
+    let parallel = Runtime::open_with_threads(file.path(), 2).expect("runtime 2 threads");
+    let mut single_session = single.new_session(4).expect("sessão");
+    let mut parallel_session = parallel.new_session(4).expect("sessão");
+    let tokens = [0u32, 1, 2];
+    single
+        .forward(&mut single_session, &tokens)
+        .expect("forward single");
+    parallel
+        .forward(&mut parallel_session, &tokens)
+        .expect("forward paralelo");
+    assert_eq!(
+        single_session.logits_values(),
+        parallel_session.logits_values()
+    );
+}
+
+#[test]
 fn erros_de_carregamento_e_execucao() {
     let missing = std::env::temp_dir().join("lobster-modelo-inexistente.gguf");
     let err = Runtime::open(&missing).expect_err("arquivo ausente");

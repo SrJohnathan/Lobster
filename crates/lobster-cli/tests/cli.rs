@@ -112,3 +112,21 @@ fn inspect_arquivo_invalido_retorna_codigo_1() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("assinatura inválida"));
 }
+
+#[test]
+fn bench_sem_arquivo_retorna_codigo_2() {
+    let output = lobster(&["bench"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("uso: lobster bench"));
+}
+
+#[test]
+fn bench_com_opcao_invalida_retorna_codigo_2() {
+    let output = lobster(&["bench", "modelo.gguf", "--threads", "0"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--threads precisa ser maior que zero"));
+}

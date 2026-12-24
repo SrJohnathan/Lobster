@@ -14,7 +14,7 @@ fn zeros(dims: &[usize]) -> Tensor {
 
 #[test]
 fn mat_vec_rejeita_rank_e_formas() {
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let weight = t(&[2, 3], &[0.0; 6]);
     let input = t(&[3], &[0.0; 3]);
     let mut out = zeros(&[2]);
@@ -45,7 +45,7 @@ fn mat_vec_rejeita_rank_e_formas() {
 
 #[test]
 fn rms_norm_rejeita_forma_e_epsilon() {
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let input = t(&[2], &[1.0, 2.0]);
     let weight = t(&[2], &[1.0, 1.0]);
     let mut out = zeros(&[2]);
@@ -74,7 +74,7 @@ fn rms_norm_rejeita_forma_e_epsilon() {
 
 #[test]
 fn rope_rejeita_parametros_e_forma() {
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let mut data = t(&[1, 4], &[1.0, 2.0, 3.0, 4.0]);
 
     for rope_dim in [0usize, 3, 6] {
@@ -135,7 +135,7 @@ fn rope_rejeita_parametros_e_forma() {
 
 #[test]
 fn attention_rejeita_formas_e_seq_len() {
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let query = t(&[2, 2], &[0.0; 4]);
     let keys = t(&[1, 3, 2], &[0.0; 6]);
     let values = t(&[1, 3, 2], &[0.0; 6]);
@@ -177,7 +177,7 @@ fn attention_rejeita_formas_e_seq_len() {
 
 #[test]
 fn swiglu_add_embedding_rejeitam_formas() {
-    let backend = CpuBackend;
+    let backend = CpuBackend::default();
     let a = t(&[2], &[1.0, 2.0]);
     let b = t(&[3], &[1.0, 2.0, 3.0]);
     let mut out = zeros(&[2]);

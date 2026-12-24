@@ -29,28 +29,49 @@ impl std::fmt::Debug for Runtime {
 }
 
 impl Runtime {
-    /// Abre um arquivo GGUF no disco, carrega o modelo e seleciona o backend CPU.
+    /// Abre um arquivo GGUF no disco, carrega o modelo e usa o backend CPU em 1 thread.
     ///
     /// # Errors
     ///
     /// Retorna erro de leitura GGUF, arquitetura não suportada, metadados ou
     /// tensores inválidos.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RuntimeError> {
-        let gguf = GgufFile::open(path)?;
-        Self::from_gguf(&gguf)
+        Self::open_with_threads(path, 1)
     }
 
-    /// Carrega o modelo a partir de um GGUF já aberto e seleciona o backend CPU.
+    /// Abre um arquivo GGUF e configura o backend CPU com o número de threads.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de leitura GGUF, modelo inválido ou falha ao criar o pool
+    /// de threads.
+    pub fn open_with_threads(path: impl AsRef<Path>, threads: usize) -> Result<Self, RuntimeError> {
+        let gguf = GgufFile::open(path)?;
+        Self::from_gguf_with_threads(&gguf, threads)
+    }
+
+    /// Carrega o modelo a partir de um GGUF já aberto com backend CPU em 1 thread.
     ///
     /// # Errors
     ///
     /// Retorna erro para arquitetura não suportada, metadados ou tensores
-    /// inválidos, ou tipos quantizados ainda não implementados.
+    /// inválidos, ou tipos não suportados.
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self, RuntimeError> {
+        Self::from_gguf_with_threads(gguf, 1)
+    }
+
+    /// Carrega o modelo a partir de um GGUF já aberto com o número de threads.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro para arquitetura não suportada, metadados ou tensores
+    /// inválidos, tipos não suportados ou falha ao criar o pool de threads.
+    pub fn from_gguf_with_threads(gguf: &GgufFile, threads: usize) -> Result<Self, RuntimeError> {
         let model = LlamaModel::from_gguf(gguf)?;
+        let backend = CpuBackend::with_threads(threads)?;
         Ok(Self {
             model,
-            backend: Box::new(CpuBackend),
+            backend: Box::new(backend),
         })
     }
 

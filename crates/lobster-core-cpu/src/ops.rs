@@ -5,9 +5,20 @@
 //! dos tensores.
 
 use lobster_core_backend::{RopeParams, RopeType};
-use lobster_core_tensor::Tensor;
+use lobster_core_tensor::{F16, Tensor};
+use rayon::prelude::*;
 
 use crate::slice::{Slice, SliceMut};
+
+/// Produto escalar de uma linha densa `weight[row, :]` com `input`.
+pub(crate) fn dot_row(weight: &Slice<'_>, row: usize, cols: usize, input: &Slice<'_>) -> f32 {
+    let base = row * cols;
+    let mut sum = 0.0f32;
+    for col in 0..cols {
+        sum += weight.get(base + col) * input.get(col);
+    }
+    sum
+}
 
 /// Produto matriz-vetor row-major: `y[r] = sum_c w[r, c] * x[c]`.
 pub(crate) fn mat_vec(weight: &Tensor, input: &Tensor, output: &mut Tensor) {
@@ -18,12 +29,37 @@ pub(crate) fn mat_vec(weight: &Tensor, input: &Tensor, output: &mut Tensor) {
     let mut y = SliceMut::new(output);
 
     for row in 0..rows {
-        let base = row * cols;
-        let mut sum = 0.0f32;
-        for col in 0..cols {
-            sum += w.get(base + col) * x.get(col);
-        }
-        y.set(row, sum);
+        y.set(row, dot_row(&w, row, cols, &x));
+    }
+}
+
+/// Versão paralela de `mat_vec`: distribui as linhas de saída no pool.
+///
+/// O chamador já validou formas, ranks e tipos; a saída é densa.
+pub(crate) fn mat_vec_parallel(
+    weight: &Tensor,
+    input: &Tensor,
+    output: &mut Tensor,
+    pool: &rayon::ThreadPool,
+) {
+    let dims = weight.shape().dims();
+    let cols = dims[1];
+    let w = Slice::new(weight);
+    let x = Slice::new(input);
+    if let Some(out) = output.as_f32_mut() {
+        pool.install(|| {
+            out.par_iter_mut().enumerate().for_each(|(row, slot)| {
+                *slot = dot_row(&w, row, cols, &x);
+            });
+        });
+    } else if let Some(out) = output.as_f16_mut() {
+        pool.install(|| {
+            out.par_iter_mut().enumerate().for_each(|(row, slot)| {
+                *slot = F16::from_f32(dot_row(&w, row, cols, &x));
+            });
+        });
+    } else {
+        unreachable!("saída densa validada pelo backend");
     }
 }
 

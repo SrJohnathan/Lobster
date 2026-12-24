@@ -1,9 +1,9 @@
 //! Interface de linha de comando do Lobster.
 //!
-//! Implementa `--help`, `--version` e o subcomando `inspect`, que lista
-//! metadados e tensores de um arquivo GGUF. A geração de texto será adicionada
-//! quando o runtime existir.
+//! Implementa `--help`, `--version`, o subcomando `inspect` (metadados e
+//! tensores de um arquivo GGUF) e `bench` (tempo de carga, prefill e decode).
 
+mod bench;
 mod inspect;
 
 use std::path::PathBuf;
@@ -16,19 +16,22 @@ lobster — motor de inferência GGUF em Rust puro
 Uso:
   lobster [OPÇÕES]
   lobster inspect <arquivo.gguf>
+  lobster bench <arquivo.gguf> [--prompt N] [--gen N] [--context N] [--threads N]
 
 Opções:
   -h, --help       Exibe esta ajuda
   -V, --version    Exibe a versão
 
 Comandos:
-  inspect          Exibe versão, alinhamento, metadados e tensores de um arquivo GGUF";
+  inspect          Exibe versão, alinhamento, metadados e tensores de um arquivo GGUF
+  bench            Mede carga, prefill e decode (padrões: prompt 32, gen 16, contexto 256)";
 
 /// Resultado do processamento dos argumentos da linha de comando.
 enum Command {
     Help,
     Version,
     Inspect(PathBuf),
+    Bench(bench::BenchOptions),
     Invalid(String),
 }
 
@@ -47,6 +50,10 @@ fn parse_args(args: &[String]) -> Command {
             None => {
                 Command::Invalid("informe o arquivo: lobster inspect <arquivo.gguf>".to_owned())
             }
+        },
+        "bench" => match bench::parse(&args[1..]) {
+            Ok(options) => Command::Bench(options),
+            Err(message) => Command::Invalid(message),
         },
         other => Command::Invalid(format!("argumento desconhecido: {other}")),
     }
@@ -67,6 +74,13 @@ fn run(args: &[String]) -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("erro: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Bench(options) => match bench::run(&options) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("erro: {message}");
                 ExitCode::FAILURE
             }
         },

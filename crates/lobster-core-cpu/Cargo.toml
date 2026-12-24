@@ -12,3 +12,4 @@ workspace = true
 lobster-core-backend.workspace = true
 lobster-core-quant.workspace = true
 lobster-core-tensor.workspace = true
+rayon = "1"

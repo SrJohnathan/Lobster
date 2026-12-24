@@ -1,21 +1,92 @@
 //! Implementação escalar de referência do contrato [`Backend`].
 
+use std::fmt;
+use std::sync::Arc;
+
 use lobster_core_backend::{Backend, BackendError, RopeParams};
 use lobster_core_tensor::Tensor;
+use rayon::ThreadPool;
 
 use crate::ops;
 use crate::ops_quant;
+use crate::ops_quant_embed;
 use crate::validate::{
     expect_dense, expect_finite, expect_output_shape, expect_positive, expect_rank,
     expect_same_shape, expect_shape,
 };
 
-/// Backend CPU escalar, sem SIMD nem threads.
+/// Trabalho mínimo (`linhas * colunas`) para acionar o caminho paralelo.
 ///
-/// Serve como referência funcional e numérica para os kernels otimizados das
-/// próximas fases. Não mantém estado interno e pode ser compartilhado.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct CpuBackend;
+/// Medido em `i5-13400F`: matrizes pequenas (ex.: 256×2048 ≈ 0,5M de pesos)
+/// gastam mais com a sincronização do pool (~70 µs) do que ganham; a partir de
+/// ~4M de pesos o ganho já compensa e em 5632×2048 o paralelo é ~2× mais rápido.
+const PARALLEL_MIN_WORK: usize = 3_000_000;
+
+/// Backend CPU escalar com pool de threads opcional.
+///
+/// O caminho padrão (`threads = 1`) é o escalar de referência, sem SIMD nem
+/// threads. Com `with_threads(n)`, as operações de matriz distribuem linhas em
+/// um pool persistente do Rayon; os kernels SIMD são selecionados em tempo de
+/// execução quando disponíveis.
+#[derive(Clone)]
+pub struct CpuBackend {
+    threads: usize,
+    pool: Option<Arc<ThreadPool>>,
+}
+
+impl CpuBackend {
+    /// Cria um backend com o número de threads informado (mínimo 1).
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`BackendError::ThreadPoolFailed`] se o pool não puder ser criado.
+    pub fn with_threads(threads: usize) -> Result<Self, BackendError> {
+        let threads = threads.max(1);
+        if threads == 1 {
+            return Ok(Self {
+                threads: 1,
+                pool: None,
+            });
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("lobster-worker-{index}"))
+            .build()
+            .map_err(|_| BackendError::ThreadPoolFailed { threads })?;
+        Ok(Self {
+            threads,
+            pool: Some(Arc::new(pool)),
+        })
+    }
+
+    /// Número de threads configurado.
+    #[must_use]
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+}
+
+impl Default for CpuBackend {
+    fn default() -> Self {
+        Self {
+            threads: 1,
+            pool: None,
+        }
+    }
+}
+
+impl fmt::Debug for CpuBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CpuBackend")
+            .field("threads", &self.threads)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Indica se o tamanho da matriz justifica o caminho paralelo.
+fn parallel_worth(rows: usize, cols: usize) -> bool {
+    rows >= 2 && rows.saturating_mul(cols) >= PARALLEL_MIN_WORK
+}
 
 impl Backend for CpuBackend {
     fn mat_vec(
@@ -35,9 +106,20 @@ impl Backend for CpuBackend {
         expect_dense(input, OP)?;
         expect_dense(output, OP)?;
         if weight.dtype().is_quantized() {
+            if let Some(pool) = &self.pool {
+                if parallel_worth(rows, cols) {
+                    return ops_quant::mat_vec_parallel(weight, input, output, pool);
+                }
+            }
             return ops_quant::mat_vec(weight, input, output);
         }
         expect_dense(weight, OP)?;
+        if let Some(pool) = &self.pool {
+            if parallel_worth(rows, cols) {
+                ops::mat_vec_parallel(weight, input, output, pool);
+                return Ok(());
+            }
+        }
         ops::mat_vec(weight, input, output);
         Ok(())
     }
@@ -198,7 +280,7 @@ impl Backend for CpuBackend {
         }
         expect_dense(output, OP)?;
         if table.dtype().is_quantized() {
-            return ops_quant::embedding(table, token, output);
+            return ops_quant_embed::embedding(table, token, output);
         }
         expect_dense(table, OP)?;
         ops::embedding(table, token, output);

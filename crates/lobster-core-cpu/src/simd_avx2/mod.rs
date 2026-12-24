@@ -1,0 +1,118 @@
+//! Kernels AVX2/FMA para produtos escalares K-quant (Q4_K/Q6_K × Q8_K).
+//!
+//! Implementação portada de `ggml-cpu/arch/x86/quants.c` do llama.cpp
+//! (licença MIT), adaptada aos tipos do Lobster. Só é compilada em `x86_64`;
+//! o chamador garante AVX2 e FMA via detecção em runtime.
+
+mod q4_k;
+mod q6_k;
+
+use std::arch::x86_64::*;
+
+pub(crate) use q4_k::q4_k_q8_k_avx2;
+pub(crate) use q6_k::q6_k_q8_k_avx2;
+
+/// Indica se a CPU suporta AVX2 e FMA (detecção em runtime).
+pub(crate) fn available() -> bool {
+    is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+}
+
+/// Soma horizontal dos 8 floats de um vetor AVX.
+///
+/// # Safety
+/// Requer AVX2/FMA, garantidos pelo chamador.
+#[target_feature(enable = "avx2,fma")]
+pub(super) unsafe fn hsum_float_8(x: __m256) -> f32 {
+    let mut res = _mm256_extractf128_ps::<1>(x);
+    res = _mm_add_ps(res, _mm256_castps256_ps128(x));
+    res = _mm_add_ps(res, _mm_movehl_ps(res, res));
+    res = _mm_add_ss(res, _mm_movehdup_ps(res));
+    _mm_cvtss_f32(res)
+}
+
+/// Tabela de shuffles de escalas/mínimos do Q4_K (8 linhas de 32 bytes).
+pub(super) const K4_SHUFFLE: [u8; 256] = [
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+    4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5,
+    6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7,
+    8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9,
+    10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11,
+    10, 11, 10, 11, 10, 11, 10, 11, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13,
+    12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 14, 15, 14, 15, 14, 15, 14, 15,
+    14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
+];
+
+/// Tabela de shuffles de escalas do Q6_K (8 linhas de 16 bytes).
+pub(super) const K6_SHUFFLE: [u8; 128] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+    4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
+    8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11,
+    11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14,
+    14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::q8k::quantize_row;
+    use crate::q8k_ref;
+    use lobster_core_quant::{q4_k, q6_k};
+
+    fn values(seed: u64, count: usize) -> Vec<f32> {
+        let mut state = seed;
+        (0..count)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let unit = ((state >> 40) as u32) as f32 / (1u32 << 24) as f32;
+                (unit * 2.0 - 1.0) * 0.5
+            })
+            .collect()
+    }
+
+    fn assert_close(actual: f32, expected: f32, tolerance: f32, label: &str) {
+        let limit = tolerance * (1.0 + expected.abs());
+        assert!(
+            (actual - expected).abs() <= limit,
+            "{label}: AVX2 {actual} vs escalar {expected} (limite {limit})"
+        );
+    }
+
+    #[test]
+    fn q4_k_avx2_bate_com_escalar() {
+        if !available() {
+            return;
+        }
+        let count = 1024;
+        let weights = values(0x1111, count);
+        let activations = values(0x2222, count);
+        let mut row = vec![0u8; count / q4_k::BLOCK_VALUES * q4_k::BLOCK_BYTES];
+        q4_k::quantize_row(&weights, &mut row).expect("quantizar Q4_K");
+        let mut q8 = Vec::new();
+        quantize_row(&activations, &mut q8);
+        // SAFETY: `available()` confirmou AVX2/FMA e os tamanhos são blocos completos.
+        let avx2 = unsafe { q4_k_q8_k_avx2(&row, &q8) };
+        let scalar = q8k_ref::dot_q4_k_q8_k(&row, &q8);
+        assert_close(avx2, scalar, 1e-4, "Q4_K");
+    }
+
+    #[test]
+    fn q6_k_avx2_bate_com_escalar() {
+        if !available() {
+            return;
+        }
+        let count = 1024;
+        let weights = values(0x3333, count);
+        let activations = values(0x4444, count);
+        let mut row = vec![0u8; count / q6_k::BLOCK_VALUES * q6_k::BLOCK_BYTES];
+        q6_k::quantize_row(&weights, &mut row).expect("quantizar Q6_K");
+        let mut q8 = Vec::new();
+        quantize_row(&activations, &mut q8);
+        // SAFETY: `available()` confirmou AVX2/FMA e os tamanhos são blocos completos.
+        let avx2 = unsafe { q6_k_q8_k_avx2(&row, &q8) };
+        let scalar = q8k_ref::dot_q6_k_q8_k(&row, &q8);
+        assert_close(avx2, scalar, 1e-4, "Q6_K");
+    }
+}
