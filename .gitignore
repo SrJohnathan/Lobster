@@ -1,0 +1,9 @@
+# Artefatos de build
+/target
+**/*.rs.bk
+
+# Arquivos de sistema e editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
