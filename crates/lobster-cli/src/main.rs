@@ -1,9 +1,12 @@
 //! Interface de linha de comando do Lobster.
 //!
-//! Nesta fase o binário apenas responde a `--help` e `--version`. A inspeção
-//! de modelos GGUF será adicionada na Fase 1 do plano, consumindo o runtime
-//! quando ele existir.
+//! Implementa `--help`, `--version` e o subcomando `inspect`, que lista
+//! metadados e tensores de um arquivo GGUF. A geração de texto será adicionada
+//! quando o runtime existir.
 
+mod inspect;
+
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// Texto de ajuda exibido para `--help` e em invocações sem argumentos.
@@ -12,18 +15,21 @@ lobster — motor de inferência GGUF em Rust puro
 
 Uso:
   lobster [OPÇÕES]
+  lobster inspect <arquivo.gguf>
 
 Opções:
   -h, --help       Exibe esta ajuda
   -V, --version    Exibe a versão
 
-Comandos de inspeção de modelos e geração de texto ainda não foram implementados.";
+Comandos:
+  inspect          Exibe versão, alinhamento, metadados e tensores de um arquivo GGUF";
 
 /// Resultado do processamento dos argumentos da linha de comando.
 enum Command {
     Help,
     Version,
-    Unknown(String),
+    Inspect(PathBuf),
+    Invalid(String),
 }
 
 /// Interpreta os argumentos recebidos (sem o nome do executável).
@@ -35,7 +41,14 @@ fn parse_args(args: &[String]) -> Command {
     match first.as_str() {
         "-h" | "--help" => Command::Help,
         "-V" | "--version" => Command::Version,
-        other => Command::Unknown(other.to_owned()),
+        "inspect" => match args.get(1) {
+            Some(path) if args.len() == 2 => Command::Inspect(PathBuf::from(path)),
+            Some(_) => Command::Invalid("uso: lobster inspect <arquivo.gguf>".to_owned()),
+            None => {
+                Command::Invalid("informe o arquivo: lobster inspect <arquivo.gguf>".to_owned())
+            }
+        },
+        other => Command::Invalid(format!("argumento desconhecido: {other}")),
     }
 }
 
@@ -50,8 +63,15 @@ fn run(args: &[String]) -> ExitCode {
             println!("lobster {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Command::Unknown(arg) => {
-            eprintln!("argumento desconhecido: {arg}");
+        Command::Inspect(path) => match inspect::print(&path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("erro: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Invalid(message) => {
+            eprintln!("{message}");
             eprintln!("use `lobster --help` para ver as opções disponíveis");
             ExitCode::from(2)
         }

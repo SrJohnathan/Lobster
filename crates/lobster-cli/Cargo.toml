@@ -13,3 +13,9 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+# Leitura GGUF para o subcomando `inspect`; o CLI passará a consumir o
+# runtime quando ele existir.
+lobster-llm-gguf.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

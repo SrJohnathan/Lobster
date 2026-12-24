@@ -10,3 +10,6 @@
 Thumbs.db
 .vscode/
 .idea/
+
+# Dados locais do agente (memória do workspace)
+.workbuddy-ai/

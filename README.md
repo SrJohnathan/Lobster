@@ -4,7 +4,8 @@ Motor de computação tensorial e inferência de modelos GGUF escrito em Rust pu
 com suporte planejado para Windows, Linux e Android.
 
 - Regras obrigatórias do repositório: [AGENTS.md](AGENTS.md)
-- Plano e fases: [Plano Lobster - motor de inferência GGUF em Rust puro.md](Plano%20Lobster%20-%20motor%20de%20infer%C3%AAncia%20GGUF%20em%20Rust%20puro.md)
+- Plano: [Plano Lobster - motor de inferência GGUF em Rust puro.md](Plano%20Lobster%20-%20motor%20de%20infer%C3%AAncia%20GGUF%20em%20Rust%20puro.md)
+- Acompanhamento das fases: [FASES.md](FASES.md)
 
 ## Estrutura do workspace
 
@@ -14,7 +15,7 @@ com suporte planejado para Windows, Linux e Android.
 | `crates/lobster-core-tensor` | Tipos, shapes, strides, views, operações e grafo |
 | `crates/lobster-core-backend` | Contratos neutros de backend, buffers e execução |
 | `crates/lobster-llm-gguf` | Leitura GGUF: cabeçalho, metadados, índices e mmap |
-| `crates/lobster-cli` | CLI `lobster` (atualmente só `--help` e `--version`) |
+| `crates/lobster-cli` | CLI `lobster` (`--help`, `--version`, `inspect <arquivo.gguf>`) |
 
 Crates planejados para fases seguintes (`lobster-core-cpu`, `lobster-core-wgpu`,
 `lobster-llm-tokenizer`, `lobster-llm-models`, `lobster-llm-runtime`,
@@ -22,8 +23,17 @@ Crates planejados para fases seguintes (`lobster-core-cpu`, `lobster-core-wgpu`,
 
 ## Status
 
-Fase 0 concluída: workspace, crates iniciais e CI. Nenhuma funcionalidade de
-inferência ou leitura GGUF foi implementada ainda.
+- **Fase 0:** concluída — workspace, crates iniciais e CI.
+- **Fase 1:** em andamento — leitor GGUF com mmap/validação e CLI `inspect`
+  prontos; tokenizer e validação contra o llama.cpp pendentes.
+
+Detalhes em [FASES.md](FASES.md).
+
+## Uso rápido
+
+```sh
+cargo run -p lobster-cli -- inspect caminho/para/modelo.gguf
+```
 
 ## Código de referência (estudo)
 
