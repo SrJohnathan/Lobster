@@ -13,11 +13,14 @@
 mod dtype;
 mod error;
 mod quant;
+mod quantized;
 mod shape;
+mod storage;
 mod tensor;
 
 pub use dtype::DType;
 pub use error::TensorError;
 pub use lobster_core_quant::F16;
 pub use shape::Shape;
+pub use storage::SharedBytes;
 pub use tensor::Tensor;

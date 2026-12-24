@@ -1,31 +1,39 @@
-//! Tensor contíguo em layout row-major com armazenamento F32 ou F16.
+//! Tensor contíguo em layout row-major com armazenamento F32, F16 ou quantizado.
+
+use std::fmt;
 
 use crate::DType;
 use crate::F16;
 use crate::error::TensorError;
 use crate::shape::Shape;
-
-/// Dados armazenados em um tensor.
-#[derive(Debug, Clone, PartialEq)]
-enum Storage {
-    F32(Vec<f32>),
-    F16(Vec<F16>),
-    /// Bytes de blocos quantizados; a variante só é criada com tipo quantizado.
-    Quantized {
-        dtype: DType,
-        data: Vec<u8>,
-    },
-}
+use crate::storage::Storage;
 
 /// Tensor denso e contíguo, em layout row-major (última dimensão mais interna).
 ///
 /// A forma é validada na criação: a quantidade de elementos precisa ser o
 /// produto das dimensões, sem overflow. Views e strides não são representados
 /// neste estágio; operações que precisam de recortes usam índices explícitos.
-#[derive(Debug, Clone, PartialEq)]
+/// Tensores quantizados podem compartilhar bytes de uma fonte externa (como o
+/// mmap do GGUF) sem copiá-los.
+#[derive(Clone)]
 pub struct Tensor {
-    shape: Shape,
-    storage: Storage,
+    pub(crate) shape: Shape,
+    pub(crate) storage: Storage,
+}
+
+impl fmt::Debug for Tensor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tensor")
+            .field("shape", &self.shape)
+            .field("dtype", &self.dtype())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Tensor {
+    fn eq(&self, other: &Self) -> bool {
+        self.shape == other.shape && self.storage == other.storage
+    }
 }
 
 impl Tensor {
@@ -91,47 +99,6 @@ impl Tensor {
         })
     }
 
-    /// Cria um tensor quantizado a partir dos bytes de blocos.
-    ///
-    /// `dtype` precisa ser um formato quantizado (`Q8_0`, `Q4_0`, `Q4_K` ou
-    /// `Q6_K`); a quantidade de elementos da forma precisa ser múltipla dos
-    /// valores por bloco e `data` precisa ter exatamente os bytes desses blocos.
-    ///
-    /// # Errors
-    ///
-    /// Retorna erro se `dtype` não for quantizado, se a forma não for
-    /// compatível com o bloco ou se a quantidade de bytes não corresponder.
-    pub fn from_quantized(dtype: DType, shape: Shape, data: Vec<u8>) -> Result<Self, TensorError> {
-        if !dtype.is_quantized() {
-            return Err(TensorError::NotQuantized { dtype });
-        }
-        let elements = shape.element_count()?;
-        let block_values = dtype.block_values();
-        if elements % block_values != 0 {
-            return Err(TensorError::QuantizedElementCount {
-                dtype,
-                elements,
-                block_values,
-            });
-        }
-        let expected = (elements / block_values)
-            .checked_mul(dtype.block_bytes())
-            .ok_or_else(|| TensorError::ElementCountOverflow {
-                dims: shape.dims().to_vec(),
-            })?;
-        if data.len() != expected {
-            return Err(TensorError::QuantizedByteLength {
-                dtype,
-                expected,
-                actual: data.len(),
-            });
-        }
-        Ok(Self {
-            shape,
-            storage: Storage::Quantized { dtype, data },
-        })
-    }
-
     /// Forma do tensor.
     #[must_use]
     pub fn shape(&self) -> &Shape {
@@ -155,7 +122,7 @@ impl Tensor {
             Storage::F32(data) => data.len(),
             Storage::F16(data) => data.len(),
             Storage::Quantized { dtype, data } => {
-                data.len() / dtype.block_bytes() * dtype.block_values()
+                data.as_slice().len() / dtype.block_bytes() * dtype.block_values()
             }
         }
     }
@@ -206,7 +173,7 @@ impl Tensor {
     #[must_use]
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match &self.storage {
-            Storage::Quantized { data, .. } => Some(data),
+            Storage::Quantized { data, .. } => Some(data.as_slice()),
             Storage::F32(_) | Storage::F16(_) => None,
         }
     }
@@ -223,7 +190,7 @@ impl Tensor {
             Storage::F16(data) => data.iter().map(|value| value.to_f32()).collect(),
             Storage::Quantized { dtype, data } => {
                 let mut output = vec![0.0f32; self.len()];
-                crate::quant::dequantize_to(*dtype, data, &mut output);
+                crate::quant::dequantize_to(*dtype, data.as_slice(), &mut output);
                 output
             }
         }
@@ -258,7 +225,7 @@ impl Tensor {
                 if index >= self.len() {
                     return None;
                 }
-                crate::quant::get_f32(*dtype, data, index)
+                crate::quant::get_f32(*dtype, data.as_slice(), index)
             }
         }
     }

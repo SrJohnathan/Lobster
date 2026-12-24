@@ -18,7 +18,7 @@ mod types;
 mod values;
 
 pub use error::GgufError;
-pub use file::GgufFile;
+pub use file::{GgufFile, SharedSource};
 pub use ggml_type::GgmlType;
 pub use metadata::{ArrayValue, Metadata, MetadataValue};
 pub use tensor::TensorInfo;

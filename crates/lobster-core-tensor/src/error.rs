@@ -52,6 +52,15 @@ pub enum TensorError {
         /// Tipo recebido.
         dtype: crate::DType,
     },
+    /// Faixa de bytes fora dos limites da fonte compartilhada.
+    SharedRangeOutOfBounds {
+        /// Offset inicial solicitado.
+        offset: usize,
+        /// Tamanho solicitado em bytes.
+        len: usize,
+        /// Tamanho total da fonte.
+        total: usize,
+    },
 }
 
 impl fmt::Display for TensorError {
@@ -95,6 +104,10 @@ impl fmt::Display for TensorError {
                 f,
                 "tipo {} não é quantizado; use from_f32/from_f16",
                 dtype.as_str()
+            ),
+            Self::SharedRangeOutOfBounds { offset, len, total } => write!(
+                f,
+                "faixa compartilhada [{offset}..+{len}] excede os {total} bytes da fonte"
             ),
         }
     }

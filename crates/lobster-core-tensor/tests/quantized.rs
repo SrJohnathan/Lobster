@@ -141,3 +141,57 @@ fn q4_k_e_q6_k_roundtrip_pelo_tensor() {
         );
     }
 }
+
+#[test]
+fn tensor_quantizado_compartilhado_le_sem_copiar() {
+    use std::sync::Arc;
+
+    use lobster_core_tensor::SharedBytes;
+
+    let dtype = DType::Q8_0;
+    let shape = Shape::new(vec![2, 32]);
+    let values: Vec<f32> = (0..64).map(|i| (i as f32 * 0.1).sin()).collect();
+    let mut data = vec![0u8; 64 / dtype.block_values() * dtype.block_bytes()];
+    q8_0::quantize_row(&values, &mut data).expect("quantizar Q8_0");
+    let source: SharedBytes = Arc::new(data.clone());
+    let shared = Tensor::from_quantized_shared(dtype, shape.clone(), source, 0, data.len())
+        .expect("tensor compartilhado");
+    let owned = Tensor::from_quantized(dtype, shape, data.clone()).expect("tensor próprio");
+    assert_eq!(shared, owned);
+    assert_eq!(shared.as_bytes().expect("bytes"), data.as_slice());
+    assert_eq!(shared.to_f32(), owned.to_f32());
+    assert_eq!(shared.get_f32(5), owned.get_f32(5));
+
+    // Fatia com offset no meio de uma fonte maior.
+    let mut padded = vec![0xAAu8; 7];
+    padded.extend_from_slice(&data);
+    let shifted = Tensor::from_quantized_shared(
+        dtype,
+        Shape::new(vec![2, 32]),
+        Arc::new(padded),
+        7,
+        data.len(),
+    )
+    .expect("fatia deslocada");
+    assert_eq!(shifted.as_bytes().expect("bytes"), data.as_slice());
+
+    let err = Tensor::from_quantized_shared(
+        dtype,
+        Shape::new(vec![2, 32]),
+        Arc::new(vec![0u8; 10]),
+        0,
+        10,
+    );
+    assert!(matches!(err, Err(TensorError::QuantizedByteLength { .. })));
+    let err = Tensor::from_quantized_shared(
+        dtype,
+        Shape::new(vec![2, 32]),
+        Arc::new(data.clone()),
+        1,
+        data.len(),
+    );
+    assert!(matches!(
+        err,
+        Err(TensorError::SharedRangeOutOfBounds { .. })
+    ));
+}

@@ -127,7 +127,7 @@ fn load_tensor(gguf: &GgufFile, name: &str, expected_dims: &[usize]) -> Result<T
         }
     };
     if dtype.is_quantized() {
-        return load_quantized(name, dtype, shape, elements, bytes);
+        return load_quantized(gguf, info, name, dtype, shape, elements);
     }
 
     let expected_bytes = elements
@@ -160,13 +160,15 @@ fn load_tensor(gguf: &GgufFile, name: &str, expected_dims: &[usize]) -> Result<T
     }
 }
 
-/// Carrega um tensor quantizado validando layout e tamanho dos bytes.
+/// Carrega um tensor quantizado validando layout e tamanho, sem copiar os
+/// bytes: o tensor compartilha a faixa correspondente do mmap do GGUF.
 fn load_quantized(
+    gguf: &GgufFile,
+    info: &lobster_llm_gguf::TensorInfo,
     name: &str,
     dtype: DType,
     shape: Shape,
     elements: usize,
-    bytes: &[u8],
 ) -> Result<Tensor, ModelError> {
     let dims = shape.dims();
     if dims.len() != 2 || dims[1] % dtype.block_values() != 0 {
@@ -178,12 +180,16 @@ fn load_quantized(
     let expected_bytes = (elements / dtype.block_values())
         .checked_mul(dtype.block_bytes())
         .ok_or(ModelError::InvalidConfig("tamanho do tensor excede usize"))?;
-    if bytes.len() != expected_bytes {
+    let bytes_len = gguf.tensor_data(info)?.len();
+    if bytes_len != expected_bytes {
         return Err(ModelError::TensorDataLength {
             name: name.to_owned(),
             expected: expected_bytes,
-            actual: bytes.len(),
+            actual: bytes_len,
         });
     }
-    Ok(Tensor::from_quantized(dtype, shape, bytes.to_vec())?)
+    let (source, offset, len) = gguf.tensor_shared(info)?;
+    Ok(Tensor::from_quantized_shared(
+        dtype, shape, source, offset, len,
+    )?)
 }

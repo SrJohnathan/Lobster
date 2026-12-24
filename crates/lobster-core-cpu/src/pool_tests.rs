@@ -1,0 +1,77 @@
+use super::*;
+use std::sync::Barrier;
+use std::sync::atomic::AtomicUsize;
+
+#[test]
+fn executa_em_todos_os_workers() {
+    let pool = SpinPool::new(4).expect("pool");
+    let counts: [AtomicUsize; 4] = std::array::from_fn(|_| AtomicUsize::new(0));
+    for _ in 0..50 {
+        pool.execute(|worker| {
+            counts[worker].fetch_add(1, Ordering::Relaxed);
+        });
+    }
+    for count in &counts {
+        assert_eq!(count.load(Ordering::Relaxed), 50);
+    }
+}
+
+#[test]
+fn propaga_panico_do_worker_e_continua_utilizavel() {
+    let pool = SpinPool::new(3).expect("pool");
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        pool.execute(|worker| {
+            if worker == 2 {
+                panic!("falha no worker");
+            }
+        });
+    }));
+    assert!(result.is_err());
+    let total = AtomicUsize::new(0);
+    pool.execute(|_| {
+        total.fetch_add(1, Ordering::Relaxed);
+    });
+    assert_eq!(total.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn propaga_panico_do_chamador() {
+    let pool = SpinPool::new(2).expect("pool");
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        pool.execute(|worker| {
+            if worker == 0 {
+                panic!("falha no chamador");
+            }
+        });
+    }));
+    assert!(result.is_err());
+    let total = AtomicUsize::new(0);
+    pool.execute(|_| {
+        total.fetch_add(1, Ordering::Relaxed);
+    });
+    assert_eq!(total.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn serializa_execucoes_concorrentes() {
+    let pool = Arc::new(SpinPool::new(3).expect("pool"));
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let pool = Arc::clone(&pool);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..20 {
+                let total = AtomicUsize::new(0);
+                pool.execute(|_| {
+                    total.fetch_add(1, Ordering::Relaxed);
+                });
+                assert_eq!(total.load(Ordering::Relaxed), 3);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("thread de teste");
+    }
+}

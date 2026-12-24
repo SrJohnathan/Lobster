@@ -18,6 +18,7 @@ mod pool;
 mod q8k;
 #[cfg(test)]
 mod q8k_ref;
+mod shared_ptr;
 #[cfg(target_arch = "x86_64")]
 mod simd_avx2;
 mod slice;

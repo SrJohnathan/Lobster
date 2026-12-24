@@ -4,7 +4,8 @@
 //! pelo backend; os laços são escritos em `f32` e convertem na leitura/escrita
 //! dos tensores.
 
-use crate::pool::{SharedPtr, SpinPool};
+use crate::pool::SpinPool;
+use crate::shared_ptr::SharedPtr;
 use crate::slice::{Slice, SliceMut};
 use lobster_core_backend::{RopeParams, RopeType};
 use lobster_core_tensor::{F16, Tensor};

@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use memmap2::{Mmap, MmapOptions};
 
@@ -10,13 +11,16 @@ use crate::metadata::Metadata;
 use crate::parser;
 use crate::tensor::TensorInfo;
 
+/// Fonte compartilhada de bytes (mmap) para tensores sem cópia.
+pub type SharedSource = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 /// Arquivo GGUF aberto e validado, com a seção de dados acessível por mmap.
 ///
 /// O arquivo mapeado não deve ser modificado por outro processo enquanto esta
 /// estrutura existir; alterações concorrentes de tamanho podem invalidar o
 /// mapeamento no nível do sistema operacional.
 pub struct GgufFile {
-    mmap: Mmap,
+    mmap: Arc<Mmap>,
     version: u32,
     metadata: Metadata,
     tensors: Vec<TensorInfo>,
@@ -51,7 +55,7 @@ impl GgufFile {
     fn from_mmap(mmap: Mmap) -> Result<Self, GgufError> {
         let parsed = parser::parse(&mmap)?;
         Ok(Self {
-            mmap,
+            mmap: Arc::new(mmap),
             version: parsed.version,
             metadata: parsed.metadata,
             tensors: parsed.tensors,
@@ -100,6 +104,34 @@ impl GgufFile {
     #[must_use]
     pub fn data(&self) -> &[u8] {
         &self.mmap[self.data_offset..]
+    }
+
+    /// Fonte compartilhada (mmap) e faixa absoluta dos bytes de um tensor.
+    ///
+    /// Retorna `(fonte, offset, tamanho)`: `offset` é absoluto no arquivo
+    /// mapeado e `tamanho` são os bytes do tensor. A fonte mantém o mmap vivo
+    /// mesmo depois que o `GgufFile` for descartado.
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`tensor_data`](Self::tensor_data).
+    pub fn tensor_shared(
+        &self,
+        tensor: &TensorInfo,
+    ) -> Result<(SharedSource, usize, usize), GgufError> {
+        let data = self.tensor_data(tensor)?;
+        let start = usize::try_from(tensor.offset()).map_err(|_| GgufError::Overflow {
+            what: "offset do tensor",
+        })?;
+        let absolute = self
+            .data_offset
+            .checked_add(start)
+            .ok_or(GgufError::Overflow {
+                what: "offset absoluto do tensor",
+            })?;
+        let mmap: Arc<Mmap> = Arc::clone(&self.mmap);
+        let source: SharedSource = mmap;
+        Ok((source, absolute, data.len()))
     }
 
     /// Retorna os bytes dos dados de um tensor.

@@ -48,9 +48,10 @@ Crates planejados para fases seguintes (`lobster-core-wgpu`, `lobster-server`,
   (`--threads`), prefill em lote com atenção causal (chunks de 64 tokens),
   comando `lobster bench` e benchmark registrado no TinyLlama Q4_K_M (4–6
   threads: decode ~29,1–29,7 tok/s contra ~31,6–33,8 do llama.cpp; prefill
-  ~98,9–110,0 contra ~119–130 tok/s). Pendentes: NEON (validar em ARM), layouts
-  intercalados/repack e carga zero-copy. A Fase 5 (Android) foi adiada por
-  decisão do usuário.
+  ~98,9–110,0 contra ~119–130 tok/s) e carga zero-copy dos pesos quantizados
+  via mmap (carga ~0,015–0,04 s, ~630 MB menos de RAM; o primeiro prefill
+  absorve os page faults). Pendentes: NEON (validar em ARM) e layouts
+  intercalados/repack. A Fase 5 (Android) foi adiada por decisão do usuário.
 
 Detalhes em [FASES.md](FASES.md).
 

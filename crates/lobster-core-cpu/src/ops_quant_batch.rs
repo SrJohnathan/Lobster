@@ -1,8 +1,9 @@
 //! Produto matriz-matriz em lote para pesos quantizados.
 
 use crate::ops_quant::{QuantMatrix, activations, dot_row_with, use_q8k_kernel};
-use crate::pool::{SharedPtr, SpinPool};
+use crate::pool::SpinPool;
 use crate::q8k::{self, BlockQ8K};
+use crate::shared_ptr::SharedPtr;
 use lobster_core_backend::BackendError;
 use lobster_core_tensor::{DType, F16, Tensor};
 

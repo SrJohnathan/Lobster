@@ -5,8 +5,9 @@
 //! sem expandir a matriz inteira para F32. O backend escolhe entre o caminho
 //! escalar e os kernels SIMD em tempo de execução.
 
-use crate::pool::{SharedPtr, SpinPool};
+use crate::pool::SpinPool;
 use crate::q8k::{self, BlockQ8K};
+use crate::shared_ptr::SharedPtr;
 use crate::slice::{Slice, SliceMut};
 use lobster_core_backend::BackendError;
 use lobster_core_quant::{q4_0, q4_k, q6_k, q8_0};
