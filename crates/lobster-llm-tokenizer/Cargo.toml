@@ -1,0 +1,15 @@
+[package]
+name = "lobster-llm-tokenizer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lobster-llm-gguf.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

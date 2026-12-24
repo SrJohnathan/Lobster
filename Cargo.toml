@@ -5,6 +5,7 @@ members = [
     "crates/lobster-core-tensor",
     "crates/lobster-core-backend",
     "crates/lobster-llm-gguf",
+    "crates/lobster-llm-tokenizer",
     "crates/lobster-cli",
 ]
 
@@ -19,6 +20,7 @@ lobster-core-quant = { path = "crates/lobster-core-quant" }
 lobster-core-tensor = { path = "crates/lobster-core-tensor" }
 lobster-core-backend = { path = "crates/lobster-core-backend" }
 lobster-llm-gguf = { path = "crates/lobster-llm-gguf" }
+lobster-llm-tokenizer = { path = "crates/lobster-llm-tokenizer" }
 
 [workspace.lints.rust]
 missing_docs = "warn"

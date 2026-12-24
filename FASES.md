@@ -57,14 +57,20 @@ Entregas concluídas:
   - `general.alignment` (padrão 32, precisa ser potência de dois U32);
   - offsets de tensor alinhados e dentro da seção de dados;
   - erros recuperáveis (`GgufError`) sem panic, inclusive para arquivos truncados em qualquer posição.
+- [x] `lobster-llm-tokenizer`: tokenizer SentencePiece (`tokenizer.ggml.model = "llama"`):
+  - vocabulário carregado dos metadados GGUF (`tokens`, `scores`, `token_type`), com validação de ids especiais e fallback de tokens de byte `<0xXX>`;
+  - `encode`/`encode_with_special` seguindo o algoritmo do llama.cpp (particionamento de tokens especiais, espaço escapado para `▁`, merge guloso por score com desempate pelo índice esquerdo, `rev_merge`, fallback de bytes);
+  - `decode`/`decode_bytes` com remoção do espaço inicial conforme `add_space_prefix` e omissão de BOS/EOS/controle;
+  - metadados `add_bos_token`, `add_eos_token`, `add_space_prefix` e `metaspace.prepend_scheme` (`never`/`first`/`always`).
+- [x] Paridade do tokenizer SPM com o llama.cpp: fixtures MIT de `vendor/llama.cpp/models/` versionadas em `crates/lobster-llm-tokenizer/tests/fixtures/llama-spm/` (`.inp`/`.out`), comparação token a token em todos os casos.
 - [x] `lobster-cli`: subcomando `lobster inspect <arquivo.gguf>` exibindo versão, alinhamento, offset dos dados, metadados e tensores (nome, tipo, dimensões, elementos, offset e tamanho).
-- [x] Testes: 28 no `lobster-llm-gguf` (parsing válido, todos os escalares, alinhamento, versões, truncamentos, limites, overflow e entradas inválidas) e 9 no `lobster-cli`.
+- [x] Testes: 28 no `lobster-llm-gguf` (parsing válido, todos os escalares, alinhamento, versões, truncamentos, limites, overflow e entradas inválidas), 17 no `lobster-llm-tokenizer` (paridade SPM, comportamento de encode/decode, erros de metadados/vocabulário), 9 no `lobster-cli` e 1 doctest; 2 testes opt-in (`#[ignore]`) com o TinyLlama real.
+- [x] Testado com arquivo real `vendor/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf` (668 MB — o arquivo é Q4_K_M, não Q8 como anotado antes): `lobster inspect` lista 23 metadados e 201 tensores; testes opt-in validam tensores/alinhamento e o tokenizer (`cargo test --workspace -- --ignored`).
 
 Pendências:
 
-- [ ] Criar `lobster-llm-tokenizer` (BPE GPT-2 e SentencePiece a partir dos metadados GGUF).
-- [ ] Validar tokens contra o llama.cpp em textos de teste (critério de pronto da fase).
-- [ ] Testar `lobster inspect` em um arquivo GGUF real (os testes atuais usam fixtures sintéticas).
+- [ ] Implementar BPE estilo GPT-2 (`tokenizer.ggml.model = "gpt2"`, `tokenizer.ggml.merges` e pré-tokenizador regex), ainda não suportado; `Tokenizer::from_gguf` retorna `UnsupportedModel`.
+- [ ] Testar `lobster inspect` e o tokenizer em outros modelos GGUF reais (Llama/Qwen com SPM) além do TinyLlama.
 
 ## Fase 2 — Core mínimo e CPU escalar F32/F16
 
@@ -135,7 +141,11 @@ Escopo:
 - **2026-12-24 — Alinhamento de tensores:** cada offset de tensor precisa ser múltiplo de `general.alignment`; offsets fora da seção de dados são rejeitados.
 - **2026-12-24 — Dependência do CLI:** `lobster-cli` depende diretamente de `lobster-llm-gguf` para o `inspect`; passará a consumir `lobster-llm-runtime` quando ele existir.
 - **2026-12-24 — Código de estudo:** `vendor/ggml` é apenas referência (clone raso do ggml v1.3.0), ignorado pelo Git e fora do workspace.
+- **2026-12-24 — Tokenizer SPM primeiro:** `lobster-llm-tokenizer` implementa apenas `model = "llama"` (SentencePiece) por enquanto; BPE GPT-2 exige o DSL de regex do `llama-vocab.cpp`/`unicode-data.cpp` e fica para depois.
+- **2026-12-24 — Fixtures do tokenizer:** vetores `.inp`/`.out` do llama.cpp (licença MIT) copiados para `crates/lobster-llm-tokenizer/tests/fixtures/llama-spm/` com `LICENSE-llama.cpp` e `README.md` indicando o commit de origem.
+- **2026-12-24 — `vendor/llama.cpp`:** clone raso (commit `0fd7adf8e96a15903f4d77e452b23c9eddfe1151`) usado apenas como referência de algoritmo e fonte das fixtures; não é compilado nem dependência. A compilação local falhou no ambiente (sem toolchain MSVC/`mt` acessível).
 
 ## Histórico
 
 - **2026-12-24:** Fase 0 concluída; Fase 1 iniciada com leitor GGUF, CLI `inspect` e testes.
+- **2026-12-24:** Tokenizer SentencePiece adicionado com paridade validada contra vetores do llama.cpp; testes opt-in com TinyLlama real.

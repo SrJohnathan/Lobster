@@ -88,6 +88,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lobster-llm-tokenizer"
+version = "0.1.0"
+dependencies = [
+ "lobster-llm-gguf",
+ "tempfile",
+]
+
+[[package]]
 name = "memmap2"
 version = "0.9.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
