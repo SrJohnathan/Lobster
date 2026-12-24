@@ -5,12 +5,16 @@
 //! o chamador garante AVX2 e FMA via detecção em runtime.
 
 mod q4_k;
+mod q4_k_group4;
 mod q6_k;
+mod q6_k_group4;
 
 use std::arch::x86_64::*;
 
 pub(crate) use q4_k::q4_k_q8_k_avx2;
+pub(crate) use q4_k_group4::q4_k_q8_k_group4_avx2;
 pub(crate) use q6_k::q6_k_q8_k_avx2;
+pub(crate) use q6_k_group4::q6_k_q8_k_group4_avx2;
 
 /// Indica se a CPU suporta AVX2 e FMA (detecção em runtime).
 pub(crate) fn available() -> bool {
@@ -55,7 +59,7 @@ pub(super) const K6_SHUFFLE: [u8; 128] = [
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::q8k::quantize_row;
+    use crate::q8k::{BlockQ8K, quantize_row};
     use crate::q8k_ref;
     use lobster_core_quant::{q4_k, q6_k};
 
@@ -96,6 +100,68 @@ mod tests {
         let avx2 = unsafe { q4_k_q8_k_avx2(&row, &q8) };
         let scalar = q8k_ref::dot_q4_k_q8_k(&row, &q8);
         assert_close(avx2, scalar, 1e-4, "Q4_K");
+    }
+
+    #[test]
+    fn q4_k_group4_avx2_bate_com_escalar() {
+        if !available() {
+            return;
+        }
+        let count = 1024;
+        let weights = values(0x5555, count);
+        let mut row = vec![0u8; count / q4_k::BLOCK_VALUES * q4_k::BLOCK_BYTES];
+        q4_k::quantize_row(&weights, &mut row).expect("quantizar Q4_K");
+        let mut blocks = Vec::new();
+        for seed in [0x6101u64, 0x6202, 0x6303, 0x6404] {
+            let activations = values(seed, count);
+            let mut q8 = Vec::new();
+            quantize_row(&activations, &mut q8);
+            blocks.push(q8);
+        }
+        let refs: [&[BlockQ8K]; 4] = [
+            &blocks[0][..],
+            &blocks[1][..],
+            &blocks[2][..],
+            &blocks[3][..],
+        ];
+        let mut out = [0.0f32; 4];
+        // SAFETY: `available()` confirmou AVX2/FMA e os blocos estão completos.
+        unsafe { q4_k_q8_k_group4_avx2(&row, &refs, &mut out) };
+        for (t, q8) in refs.iter().enumerate() {
+            let scalar = q8k_ref::dot_q4_k_q8_k(&row, q8);
+            assert_close(out[t], scalar, 1e-4, "Q4_K grupo 4");
+        }
+    }
+
+    #[test]
+    fn q6_k_group4_avx2_bate_com_escalar() {
+        if !available() {
+            return;
+        }
+        let count = 1024;
+        let weights = values(0x7777, count);
+        let mut row = vec![0u8; count / q6_k::BLOCK_VALUES * q6_k::BLOCK_BYTES];
+        q6_k::quantize_row(&weights, &mut row).expect("quantizar Q6_K");
+        let mut blocks = Vec::new();
+        for seed in [0x7101u64, 0x7202, 0x7303, 0x7404] {
+            let activations = values(seed, count);
+            let mut q8 = Vec::new();
+            quantize_row(&activations, &mut q8);
+            blocks.push(q8);
+        }
+        let refs: [&[BlockQ8K]; 4] = [
+            &blocks[0][..],
+            &blocks[1][..],
+            &blocks[2][..],
+            &blocks[3][..],
+        ];
+        let mut out = [0.0f32; 4];
+        // SAFETY: `available()` confirmou AVX2/FMA e os blocos estão completos.
+        unsafe { q6_k_q8_k_group4_avx2(&row, &refs, &mut out) };
+        for (t, q8) in refs.iter().enumerate() {
+            let scalar = q8k_ref::dot_q6_k_q8_k(&row, q8);
+            assert_close(out[t], scalar, 1e-4, "Q6_K grupo 4");
+        }
     }
 
     #[test]

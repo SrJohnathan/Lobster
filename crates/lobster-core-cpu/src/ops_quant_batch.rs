@@ -34,14 +34,15 @@ pub(crate) fn mat_mul(
     let per_token = blocks_per_token(cols, matrix.dtype);
     let mut temp = vec![0.0f32; matrix.rows * batch];
     for row in 0..matrix.rows {
-        let row_data = matrix.row(row);
-        for t in 0..batch {
-            let q8_t = q8
-                .as_ref()
-                .map(|all| &all[t * per_token..(t + 1) * per_token]);
-            temp[row * batch + t] =
-                dot_row_with(row_data, &x[t * cols..(t + 1) * cols], q8_t, matrix.dtype);
-        }
+        fill_row(
+            matrix.row(row),
+            x,
+            q8.as_deref(),
+            per_token,
+            cols,
+            matrix.dtype,
+            &mut temp[row * batch..(row + 1) * batch],
+        );
     }
     write_transposed(&temp, output, matrix.rows, batch);
     Ok(())
@@ -76,17 +77,69 @@ pub(crate) fn mat_mul_parallel(
         temp.par_chunks_mut(batch)
             .enumerate()
             .for_each(|(row, slots)| {
-                let row_data = matrix.row(row);
-                for (t, slot) in slots.iter_mut().enumerate() {
-                    let q8_t = q8
-                        .as_ref()
-                        .map(|all| &all[t * per_token..(t + 1) * per_token]);
-                    *slot = dot_row_with(row_data, &x[t * cols..(t + 1) * cols], q8_t, dtype);
-                }
+                fill_row(
+                    matrix.row(row),
+                    x,
+                    q8.as_deref(),
+                    per_token,
+                    cols,
+                    dtype,
+                    slots,
+                );
             });
     });
     write_transposed(&temp, output, matrix.rows, batch);
     Ok(())
+}
+
+/// Preenche `slots[t]` com o produto da linha `row_data` para cada token.
+///
+/// Em `x86_64` com AVX2+FMA, grupos de 4 tokens usam o kernel bloqueado que
+/// decodifica o bloco de peso uma única vez; os tokens restantes usam o kernel
+/// de um token.
+fn fill_row(
+    row_data: &[u8],
+    x: &[f32],
+    q8: Option<&[BlockQ8K]>,
+    per_token: usize,
+    cols: usize,
+    dtype: DType,
+    slots: &mut [f32],
+) {
+    let batch = slots.len();
+    let mut t = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if let Some(blocks) = q8 {
+        while t + 4 <= batch {
+            let q8_refs = [
+                &blocks[t * per_token..(t + 1) * per_token],
+                &blocks[(t + 1) * per_token..(t + 2) * per_token],
+                &blocks[(t + 2) * per_token..(t + 3) * per_token],
+                &blocks[(t + 3) * per_token..(t + 4) * per_token],
+            ];
+            let mut out = [0.0f32; 4];
+            // SAFETY: `q8` só é preparado quando `use_q8k_kernel` confirmou
+            // AVX2+FMA e o formato é Q4_K/Q6_K; os blocos estão completos.
+            unsafe {
+                match dtype {
+                    DType::Q4_K => {
+                        crate::simd_avx2::q4_k_q8_k_group4_avx2(row_data, &q8_refs, &mut out);
+                    }
+                    DType::Q6_K => {
+                        crate::simd_avx2::q6_k_q8_k_group4_avx2(row_data, &q8_refs, &mut out);
+                    }
+                    _ => unreachable!("q8 só é preparado para Q4_K/Q6_K"),
+                }
+            }
+            slots[t..t + 4].copy_from_slice(&out);
+            t += 4;
+        }
+    }
+    while t < batch {
+        let q8_t = q8.map(|all| &all[t * per_token..(t + 1) * per_token]);
+        slots[t] = dot_row_with(row_data, &x[t * cols..(t + 1) * cols], q8_t, dtype);
+        t += 1;
+    }
 }
 
 /// Quantiza cada linha de ativações em Q8_K quando o kernel AVX2 vai atuar.
