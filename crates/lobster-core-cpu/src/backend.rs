@@ -1,6 +1,6 @@
 //! Implementação escalar de referência do contrato [`Backend`].
 
-use lobster_core_backend::{Backend, BackendError};
+use lobster_core_backend::{Backend, BackendError, RopeParams};
 use lobster_core_tensor::Tensor;
 
 use crate::ops;
@@ -67,16 +67,15 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
-    fn rope(
-        &self,
-        input: &mut Tensor,
-        position: usize,
-        n_heads: usize,
-        head_dim: usize,
-        rope_dim: usize,
-        freq_base: f32,
-    ) -> Result<(), BackendError> {
+    fn rope(&self, input: &mut Tensor, params: RopeParams) -> Result<(), BackendError> {
         const OP: &str = "rope";
+        let RopeParams {
+            n_heads,
+            head_dim,
+            rope_dim,
+            freq_base,
+            ..
+        } = params;
         expect_rank(input, OP, 2, "2 ([n_heads, head_dim])")?;
         if n_heads == 0 || head_dim == 0 {
             return Err(BackendError::InvalidParameter {
@@ -93,7 +92,7 @@ impl Backend for CpuBackend {
         }
         expect_positive(OP, "freq_base", freq_base)?;
         expect_dense(input, OP)?;
-        ops::rope(input, position, n_heads, head_dim, rope_dim, freq_base);
+        ops::rope(input, params);
         Ok(())
     }
 

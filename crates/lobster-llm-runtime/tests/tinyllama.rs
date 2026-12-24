@@ -60,6 +60,12 @@ fn greedy_com_tinyllama_real() {
     let text = tokenizer.decode(&generated).expect("decodificar saída");
     println!("prompt={prompt:?} ids={ids:?}");
     println!("gerado={generated:?} texto={text:?}");
+    // Referência do llama.cpp (`llama-completion --temp 0`, prompt sem template
+    // de conversa): " Paris.\r\n\r\n2. B." — mesma sequência de tokens.
+    assert_eq!(
+        generated,
+        vec![3681, 29889, 13, 13, 29906, 29889, 350, 29889]
+    );
 
     let mut again_session = runtime.new_session(64).expect("criar sessão");
     let again = runtime

@@ -12,6 +12,37 @@ use lobster_core_tensor::Tensor;
 
 pub use error::BackendError;
 
+/// Convenção de pareamento do RoPE.
+///
+/// O ggml/llama.cpp usa [`Normal`](Self::Normal) para a arquitetura Llama
+/// (`GGML_ROPE_TYPE_NORMAL`: pares consecutivos `(2i, 2i + 1)`) e
+/// [`Neox`](Self::Neox) para arquiteturas como GPT-NeoX e Qwen
+/// (`GGML_ROPE_TYPE_NEOX`: pares `(i, i + rope_dim/2)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RopeType {
+    /// Pares consecutivos `(2i, 2i + 1)` dentro de `rope_dim`.
+    Normal,
+    /// Pares separados `(i, i + rope_dim/2)` dentro de `rope_dim`.
+    Neox,
+}
+
+/// Parâmetros de uma aplicação de RoPE.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RopeParams {
+    /// Posição do token na sequência.
+    pub position: usize,
+    /// Quantidade de cabeças no tensor de entrada.
+    pub n_heads: usize,
+    /// Dimensão de cada cabeça.
+    pub head_dim: usize,
+    /// Dimensões rotacionadas por cabeça (par, maior que zero, no máximo `head_dim`).
+    pub rope_dim: usize,
+    /// Base de frequência (`rope.freq_base`).
+    pub freq_base: f32,
+    /// Convenção de pareamento dos canais rotacionados.
+    pub rope_type: RopeType,
+}
+
 /// Contrato de execução de operações tensoriais.
 ///
 /// Os métodos recebem tensores já alocados pelo chamador e escrevem o resultado
@@ -60,26 +91,20 @@ pub trait Backend {
         output: &mut Tensor,
     ) -> Result<(), BackendError>;
 
-    /// RoPE estilo Neox aplicado no lugar sobre `input`.
+    /// RoPE aplicado no lugar sobre `input`.
     ///
     /// `input` tem forma `[n_heads, head_dim]` e é tratado como uma cabeça por
-    /// linha. Para cada cabeça, os pares `(i, i + rope_dim/2)` giram por
-    /// `posicao * freq_base^(-2i/rope_dim)`, para `i` em `0..rope_dim/2`;
-    /// dimensões além de `rope_dim` ficam inalteradas. `rope_dim` precisa ser
+    /// linha. Para cada cabeça, `rope_dim` dimensões são rotacionadas em
+    /// `rope_dim/2` pares; o par `i` gira pelo ângulo
+    /// `posicao * freq_base^(-2i/rope_dim)`. Em [`RopeType::Normal`] os pares
+    /// são `(2i, 2i + 1)`; em [`RopeType::Neox`] são `(i, i + rope_dim/2)`.
+    /// Dimensões além de `rope_dim` ficam inalteradas. `rope_dim` precisa ser
     /// par, maior que zero e menor ou igual a `head_dim`.
     ///
     /// # Errors
     ///
     /// Retorna erro de rank, forma ou parâmetro conforme a validação.
-    fn rope(
-        &self,
-        input: &mut Tensor,
-        position: usize,
-        n_heads: usize,
-        head_dim: usize,
-        rope_dim: usize,
-        freq_base: f32,
-    ) -> Result<(), BackendError>;
+    fn rope(&self, input: &mut Tensor, params: RopeParams) -> Result<(), BackendError>;
 
     /// Atenção com query única sobre um KV cache já preenchido.
     ///

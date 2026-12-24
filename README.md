@@ -36,13 +36,13 @@ Crates planejados para fases seguintes (`lobster-core-wgpu`, `lobster-server`,
   SwiGLU, soma e embedding), modelos Llama com KV cache e runtime mínimo com
   geração greedy. O forward é validado contra uma referência independente em
   modelo sintético.
-- **Fase 3:** concluída no escopo Q8_0/Q4_0/Q4_K/Q6_K — blocos quantizados com
-  dequantização de referência, tensores quantizados, kernels de `mat_vec` e
-  `embedding` consumindo blocos diretamente na CPU, carregamento de pesos
-  quantizados no Llama e execução com o TinyLlama real (`Q4_K_M`), com
-  dequantização conferida contra referência independente e geração greedy
-  coerente. Comparação direta com o llama.cpp e kernels SIMD/multithread ficam
-  para as próximas fases.
+- **Fase 3:** concluída — blocos quantizados com dequantização de referência,
+  tensores quantizados, kernels de `mat_vec` e `embedding` consumindo blocos
+  diretamente na CPU, carregamento de pesos quantizados no Llama e execução com
+  o TinyLlama real (`Q4_K_M`). A paridade foi validada contra o llama.cpp
+  compilado localmente (`llama-debug`/`llama-completion`): logits com
+  `rel_l2 = 0,0167` e `cosine = 0,99986`, top-1 e sequência greedy de 8 tokens
+  idênticos. Kernels SIMD/multithread ficam para a Fase 4.
 
 Detalhes em [FASES.md](FASES.md).
 
@@ -74,4 +74,6 @@ cargo check --workspace --target aarch64-linux-android
 cargo test --workspace -- --ignored
 # inferência com o TinyLlama real (mais rápida em release)
 cargo test --release -p lobster-llm-runtime --test tinyllama -- --ignored --nocapture
+# paridade de logits com o llama.cpp (requer logits gerados por llama-debug em target/llamacpp-ref/)
+cargo test --release -p lobster-llm-runtime --test llamacpp_parity -- --ignored --nocapture
 ```

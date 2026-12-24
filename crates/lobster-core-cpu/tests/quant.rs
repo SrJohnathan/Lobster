@@ -1,6 +1,6 @@
 //! Testes dos kernels quantizados contra o caminho denso equivalente.
 
-use lobster_core_backend::Backend;
+use lobster_core_backend::{Backend, RopeParams, RopeType};
 use lobster_core_cpu::CpuBackend;
 use lobster_core_quant::{q4_0, q4_k, q6_k, q8_0};
 use lobster_core_tensor::{DType, F16, Shape, Tensor};
@@ -263,7 +263,17 @@ fn operacoes_densas_rejeitam_tensores_quantizados() {
         err,
         Err(lobster_core_backend::BackendError::UnsupportedDType { op: "add", .. })
     ));
-    let err = backend.rope(&mut quantized.clone(), 0, 2, 16, 16, 10_000.0);
+    let err = backend.rope(
+        &mut quantized.clone(),
+        RopeParams {
+            position: 0,
+            n_heads: 2,
+            head_dim: 16,
+            rope_dim: 16,
+            freq_base: 10_000.0,
+            rope_type: RopeType::Normal,
+        },
+    );
     assert!(matches!(
         err,
         Err(lobster_core_backend::BackendError::UnsupportedDType { op: "rope", .. })

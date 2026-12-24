@@ -13,8 +13,8 @@ pronto forem atendidos e validados.
 | --- | --- | --- | --- |
 | 0 | Workspace, crates iniciais e CI | Todos os crates iniciais compilam nos targets definidos | **Concluída** (Linux/WSL pendente) |
 | 1 | `lobster-llm-gguf`, tokenizer e CLI de inspeção | Metadados/tensores validados; tokens iguais aos do llama.cpp em textos de teste | **Concluída** (escopo SPM + BPE GPT-2) |
-| 2 | Core mínimo e CPU escalar F32/F16 | Um Llama pequeno gera logits próximos aos do llama.cpp; comparação por operador/camada | **Concluída** (escopo F32/F16; comparação direta com llama.cpp pendente) |
-| 3 | Quantização Q8_0, Q4_0, Q4_K e Q6_K | Resultados numéricos dentro da tolerância definida; saída greedy comparável em prompts curtos | **Concluída** (escopo Q8_0/Q4_0/Q4_K/Q6_K; comparação direta com llama.cpp pendente) |
+| 2 | Core mínimo e CPU escalar F32/F16 | Um Llama pequeno gera logits próximos aos do llama.cpp; comparação por operador/camada | **Concluída** (escopo F32/F16; paridade direta com llama.cpp validada com TinyLlama na Fase 3) |
+| 3 | Quantização Q8_0, Q4_0, Q4_K e Q6_K | Resultados numéricos dentro da tolerância definida; saída greedy comparável em prompts curtos | **Concluída** |
 | 4 | CPU SIMD e multithread | AVX2/NEON comparados ao escalar; benchmark registrado contra llama.cpp | Pendente |
 | 5 | Android ARM64 | CLI ou app mínimo gera texto em aparelho real, com RAM e temperatura medidas | Pendente |
 | 6 | Runtime e servidor | Streaming, cancelamento, API OpenAI-compatible e suporte inicial a Qwen | Pendente |
@@ -81,7 +81,7 @@ Pendências:
 
 ## Fase 2 — Core mínimo e CPU escalar F32/F16
 
-**Status:** Concluída no escopo F32/F16 (comparação direta com llama.cpp e modelo real ficam para a Fase 3)
+**Status:** Concluída no escopo F32/F16 (paridade direta com llama.cpp validada com TinyLlama na Fase 3)
 
 Entregas concluídas:
 
@@ -89,7 +89,7 @@ Entregas concluídas:
   - `DType` (`F32`, `F16`) e `F16` próprio (binary16 com arredondamento round-to-nearest-even, subnormais, infinito e NaN), sem dependência externa;
   - `Shape` row-major com validação de overflow; `Tensor` contíguo F32/F16 com criação validada, acesso tipado, `to_f32`, `get_f32` e `reshape` sem cópia;
   - `TensorError` cobrindo overflow de dimensões, tamanho divergente, falha de alocação e tipo incompatível.
-- [x] `lobster-core-backend`: trait `Backend` com `mat_vec`, `rms_norm`, `rope` (Neox, pares `(i, i + rope_dim/2)`), `attention` (GQA/MQA, softmax com subtração do máximo), `swiglu`, `add` e `embedding`; todas as operações recebem saída pré-alocada, validam antes de escrever, acumulam em `f32` e convertem para o tipo da saída. `BackendError` cobre rank, forma e parâmetro inválidos.
+- [x] `lobster-core-backend`: trait `Backend` com `mat_vec`, `rms_norm`, `rope` (parametrizado por `RopeType`: `Normal` com pares consecutivos `(2i, 2i+1)`, usado pelo Llama do llama.cpp, e `Neox` com pares `(i, i + rope_dim/2)`), `attention` (GQA/MQA, softmax com subtração do máximo), `swiglu`, `add` e `embedding`; todas as operações recebem saída pré-alocada, validam antes de escrever, acumulam em `f32` e convertem para o tipo da saída. `BackendError` cobre rank, forma, parâmetro e tipo inválidos.
 - [x] `lobster-core-cpu`: `CpuBackend` escalar de referência, com views `Slice`/`SliceMut` para F32/F16, validação centralizada e kernels em laços simples; 11 testes (6 de operações incluindo F16 e GQA, 5 de erros e preservação da saída).
 - [x] `lobster-llm-models`:
   - `LlamaConfig::from_gguf` lendo `llama.embedding_length`, `block_count`, `attention.head_count`, `attention.head_count_kv` (padrão `head_count`), `feed_forward_length`, `context_length`, `layer_norm_rms_epsilon`, `rope.freq_base`, `rope.dimension_count` (padrão `head_dim`) e `n_vocab` de `token_embd.weight`; valida múltiplos, dimensões positivas, epsilon/theta finitos e `rope_dim` par;
@@ -103,13 +103,13 @@ Entregas concluídas:
 
 Pendências:
 
-- [ ] Comparar logits com o llama.cpp compilado (a compilação local falhou no ambiente por falta de toolchain MSVC/`mt`); por enquanto a validação é contra a referência independente e os testes por operador.
+- [x] Comparar logits com o llama.cpp compilado: concluído na Fase 3 com o llama.cpp compilado localmente (MSVC 2022 + NMake); ver Fase 3.
 - [x] Rodar o Llama sintético ou um modelo real em F32/F16 de ponta a ponta; o TinyLlama disponível é Q4_K_M e foi carregado/executado na Fase 3 (pesos quantizados).
 - [ ] Otimizar o `KvCache`/workspace (evitar cópias e alocações por passo) quando a Fase 4 introduzir SIMD/threads.
 
 ## Fase 3 — Quantização Q8_0, Q4_0, Q4_K e Q6_K
 
-**Status:** Concluída no escopo Q8_0/Q4_0/Q4_K/Q6_K (comparação direta com llama.cpp pendente)
+**Status:** Concluída
 
 Entregas concluídas:
 
@@ -131,12 +131,15 @@ Entregas concluídas:
   - `load_tensor` aceita F32, F16, Q8_0, Q4_0, Q4_K e Q6_K; tensores quantizados precisam ser matrizes com colunas múltiplas do bloco (novo erro `QuantizedTensorLayout`) e são armazenados em bytes, sem dequantização no carregamento; tipos não suportados (ex.: Q4_1/Q5_0) retornam `UnsupportedTensorType`.
   - Testes sintéticos com modelo Llama de 256 dimensões (1 camada, GQA 4/2) em cada formato quantizado e em formatos mistos (Q4_K + Q6_K), comparados a uma referência independente com os pesos decodificados (tolerância 1e-4), incluindo forward incremental e reset de cache.
   - Testes opt-in com o TinyLlama real: carregamento completo dos 201 tensores (135 Q4_K, 21 Q6_K e 45 F32) e verificação por hash FNV dos bits `f32` dos dois primeiros blocos de tensores Q4_K e Q6_K contra implementação independente em Python sobre os bytes do arquivo.
-- [x] `lobster-llm-runtime`: teste opt-in em release com TinyLlama real (prompt "The capital of France is"): logits finitos, `greedy_next` igual ao argmax e `generate_greedy` determinístico; a saída greedy de 8 tokens decodifica para `"the city of Paris, which is the"` (tempo de execução escalar em release: ~68 s para ~32 tokens processados neste ambiente, sem SIMD/threads — otimização fica para a Fase 4).
-- [x] Validação: `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace` (145 aprovados + 5 opt-in ignorados) e `cargo check --workspace --target aarch64-linux-android` aprovados localmente; testes opt-in do TinyLlama executados manualmente (2 em `lobster-llm-models`, 1 em `lobster-llm-runtime` em release).
+- [x] `lobster-llm-runtime`: testes opt-in em release com TinyLlama real (prompt "The capital of France is"):
+  - `greedy_com_tinyllama_real`: logits finitos, `greedy_next` igual ao argmax, `generate_greedy` determinístico e sequência greedy de 8 tokens `[3681, 29889, 13, 13, 29906, 29889, 350, 29889]` (`"Paris.\n\n2. B."`), idêntica à do `llama-completion --temp 0` do llama.cpp (`" Paris.\r\n\r\n2. B."`);
+  - `logits_batem_com_llamacpp`: compara os 32.000 logits do último token do prompt com o binário salvo pelo `llama-debug --save-logits` do llama.cpp (compilado localmente com MSVC 2022 + NMake em `target/llama-nmake`, sem GPU): `max_abs = 0.407`, `mean_abs = 0.068`, `rel_l2 = 0.0167`, `cosine = 0.99986`, top-1 idêntico (`3681`). Tolerância definida no teste: `rel_l2 < 0.02` e `cosine > 0.999`; a diferença residual vem da quantização das ativações em Q8_K e da acumulação SIMD/OpenMP do llama.cpp para pesos K-quant, enquanto o Lobster acumula em `f32` sobre blocos decodificados (o cache KV F32/F16 do llama.cpp não alterou os logits de referência).
+  - Tempo escalar em release neste ambiente: ~46–68 s para ~32 tokens processados, sem SIMD/threads — otimização fica para a Fase 4.
+- [x] Correção identificada pela paridade: o llama.cpp usa RoPE `NORMAL` (pares consecutivos `(2i, 2i+1)`) para `LLM_ARCH_LLAMA`, não `NEOX`; o backend passou a receber `RopeParams`/`RopeType`, o Llama usa `RopeType::Normal` e as referências dos testes foram atualizadas. Antes da correção, `rel_l2` era 0,265 e o top-1 divergia.
+- [x] Validação: `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace` (146 aprovados + 6 opt-in ignorados) e `cargo check --workspace --target aarch64-linux-android` aprovados localmente; testes opt-in do TinyLlama executados manualmente (2 em `lobster-llm-models` em debug, 3 em `lobster-llm-runtime` em release).
 
 Pendências:
 
-- [ ] Comparação direta de logits/saída greedy com o llama.cpp compilado (build local continua indisponível por falta de toolchain C); a validação numérica usa referência independente e vetores gerados a partir do layout do ggml.
 - [ ] Quantizadores Q4_K/Q6_K bit a bit compatíveis com o llama.cpp (hoje só a decodificação/inferência é compatível; os quantizadores de teste são simplificados).
 - [ ] Otimização dos kernels quantizados (SIMD/threads) e uso de buffers alinhados/sem cópia do mmap — Fase 4.
 
@@ -191,12 +194,14 @@ Escopo:
 - **2026-12-24 — Código de estudo:** `vendor/ggml` é apenas referência (clone raso do ggml v1.3.0), ignorado pelo Git e fora do workspace.
 - **2026-12-24 — BPE GPT-2:** implementado com pré-tokenizadores `gpt-2`/`llama3`/`qwen2` portados dos splits em C++ (sem o DSL de regex completo); `unicode-general-category` (Rust puro) fornece `\p{L}`/`\p{N}`. Pré-tokenizadores fora dessas famílias retornam `UnsupportedPreTokenizer`.
 - **2026-12-24 — Fixtures do tokenizer:** vetores `.inp`/`.out` do llama.cpp (licença MIT) copiados para `crates/lobster-llm-tokenizer/tests/fixtures/llama-spm/` com `LICENSE-llama.cpp` e `README.md` indicando o commit de origem.
-- **2026-12-24 — `vendor/llama.cpp`:** clone raso (commit `0fd7adf8e96a15903f4d77e452b23c9eddfe1151`) usado apenas como referência de algoritmo e fonte das fixtures; não é compilado nem dependência. A compilação local falhou no ambiente (sem toolchain MSVC/`mt` acessível).
+- **2026-12-24 — `vendor/llama.cpp`:** clone raso (commit `0fd7adf8e96a15903f4d77e452b23c9eddfe1151`) usado apenas como referência de algoritmo e fonte das fixtures; não é dependência do Lobster. Para a paridade da Fase 3 foi compilado localmente fora do workspace (`target/llama-nmake`) com MSVC 2022 Community (`cl` 19.44) + NMake e Windows SDK 10.0.26100, usando `llama-debug` e `llama-completion` como referência. A tentativa de usar WSL foi bloqueada pela política de comandos do ambiente; o MSVC local atendeu à validação.
 - **2026-12-24 — F16 próprio:** `F16` implementado em `lobster-core-tensor` (binary16 com round-to-nearest-even, subnormais, infinito e NaN), sem crate externa; validado com teste exaustivo de ida e volta nos 65536 padrões de bits.
 - **2026-12-24 — Layout dos tensores:** o Core usa row-major com a dimensão mais significativa primeiro; as dimensões GGUF (`ne[0]` primeiro) são invertidas no carregamento dos pesos.
 - **2026-12-24 — Contrato de backend:** operações recebem saída pré-alocada, validam formas/parâmetros antes de escrever, acumulam em `f32` e convertem para o tipo da saída; atenção suporta GQA/MQA exigindo `n_heads % n_kv == 0`.
 - **2026-12-24 — KV cache:** armazenado em F32 com forma `[n_kv, capacity, head_dim]` por camada; valores F16 são convertidos na escrita, a capacidade é fixa e `reset` apenas zera `len`.
 - **2026-12-24 — Forward Llama:** um token por passo com cache; tokens e capacidade são validados antes de qualquer alteração; `output.weight` é opcional e cai para `token_embd.weight`; o modelo não instancia backend (recebe `&dyn Backend`), e o runtime é quem escolhe o backend concreto.
+- **2026-12-24 — RoPE do Llama:** o llama.cpp usa `LLAMA_ROPE_TYPE_NORM` para `LLM_ARCH_LLAMA` (pares consecutivos `(2i, 2i+1)`); o backend expõe `RopeType::{Normal, Neox}` via `RopeParams` e o Llama usa `Normal`. A hipótese inicial de Neox na Fase 2 foi corrigida pela comparação direta com o llama.cpp.
+- **2026-12-24 — Tolerância de paridade com llama.cpp:** `rel_l2 < 0.02` e `cosine > 0.999` para os logits do TinyLlama, além de top-1 e sequência greedy idênticos. A diferença residual (~1,7% rel L2) vem da quantização Q8_K das ativações e da acumulação SIMD/OpenMP do llama.cpp; o Lobster acumula em f32 sobre blocos decodificados.
 - **2026-12-24 — Runtime mínimo:** Fase 2 entrega apenas carregamento + forward + greedy; sampling, templates, streaming e cancelamento ficam para a Fase 6.
 - **2026-12-24 — F16 no core-quant:** `F16` foi movido para `lobster-core-quant` (que não depende de nenhum outro crate) e re-exportado por `lobster-core-tensor`; os blocos quantizados precisam converter escalas F16 sem criar dependência circular.
 - **2026-12-24 — Pesos quantizados no Tensor:** `Tensor` ganhou armazenamento `Quantized` com bytes de blocos; `to_f32`/`get_f32` dequantizam sob demanda para referência/testes, enquanto os kernels de inferência consomem `as_bytes` bloco a bloco em buffers fixos na pilha.
@@ -210,4 +215,4 @@ Escopo:
 - **2026-12-24:** Tokenizer SentencePiece adicionado com paridade validada contra vetores do llama.cpp; testes opt-in com TinyLlama real.
 - **2026-12-24:** Tokenizer BPE GPT-2 adicionado (pré-tokenizadores gpt-2, llama3 e qwen2) com paridade validada em 4 fixtures do llama.cpp; Fase 1 concluída no escopo SPM + BPE.
 - **2026-12-24:** Fase 2 concluída no escopo F32/F16: Core tensorial, contrato de backend, CPU escalar, modelos Llama (config, pesos, KV cache, forward) e runtime mínimo com geração greedy; 120 testes aprovados no workspace.
-- **2026-12-24:** Fase 3 concluída no escopo Q8_0/Q4_0/Q4_K/Q6_K: blocos e dequantização em `lobster-core-quant`, tensores quantizados, kernels `mat_vec`/`embedding` na CPU, carregamento no modelo Llama e validação com TinyLlama real (greedy coerente e dequantização conferida contra referência independente); 145 testes aprovados + 5 opt-in.
+- **2026-12-24:** Fase 3 concluída: blocos e dequantização em `lobster-core-quant`, tensores quantizados, kernels `mat_vec`/`embedding` na CPU, carregamento no modelo Llama e validação com TinyLlama real; paridade direta com llama.cpp compilado localmente (logits com `rel_l2 = 0,0167`, `cosine = 0,99986`, top-1 e 8 tokens greedy idênticos) e correção do RoPE do Llama para pares consecutivos (`Normal`). 146 testes aprovados + 6 opt-in.

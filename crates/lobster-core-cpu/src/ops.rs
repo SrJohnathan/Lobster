@@ -4,6 +4,7 @@
 //! pelo backend; os laços são escritos em `f32` e convertem na leitura/escrita
 //! dos tensores.
 
+use lobster_core_backend::{RopeParams, RopeType};
 use lobster_core_tensor::Tensor;
 
 use crate::slice::{Slice, SliceMut};
@@ -44,15 +45,16 @@ pub(crate) fn rms_norm(input: &Tensor, weight: &Tensor, epsilon: f32, output: &m
     }
 }
 
-/// RoPE estilo Neox no lugar, com pares `(i, i + rope_dim/2)` por cabeça.
-pub(crate) fn rope(
-    input: &mut Tensor,
-    position: usize,
-    n_heads: usize,
-    head_dim: usize,
-    rope_dim: usize,
-    freq_base: f32,
-) {
+/// RoPE no lugar, com pares consecutivos (`Normal`) ou separados (`Neox`).
+pub(crate) fn rope(input: &mut Tensor, params: RopeParams) {
+    let RopeParams {
+        position,
+        n_heads,
+        head_dim,
+        rope_dim,
+        freq_base,
+        rope_type,
+    } = params;
     let mut data = SliceMut::new(input);
     let half = rope_dim / 2;
 
@@ -62,10 +64,14 @@ pub(crate) fn rope(
             let frequency = freq_base.powf(-2.0 * pair as f32 / rope_dim as f32);
             let angle = position as f32 * frequency;
             let (sin, cos) = angle.sin_cos();
-            let first = data.get(base + pair);
-            let second = data.get(base + pair + half);
-            data.set(base + pair, first * cos - second * sin);
-            data.set(base + pair + half, first * sin + second * cos);
+            let (first_index, second_index) = match rope_type {
+                RopeType::Normal => (base + 2 * pair, base + 2 * pair + 1),
+                RopeType::Neox => (base + pair, base + pair + half),
+            };
+            let first = data.get(first_index);
+            let second = data.get(second_index);
+            data.set(first_index, first * cos - second * sin);
+            data.set(second_index, first * sin + second * cos);
         }
     }
 }

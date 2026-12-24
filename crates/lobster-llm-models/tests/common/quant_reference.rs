@@ -109,7 +109,7 @@ fn rms_norm(input: &[f32], weight: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-/// RoPE Neox por cabeça, com pares `(i, i + rope_dim/2)`.
+/// RoPE normal do llama.cpp por cabeça, com pares `(2i, 2i + 1)`.
 fn rope(data: &mut [f32], position: usize, n_heads: usize) {
     let half = ROPE_DIM / 2;
     for head in 0..n_heads {
@@ -118,10 +118,12 @@ fn rope(data: &mut [f32], position: usize, n_heads: usize) {
             let frequency = ROPE_THETA.powf(-2.0 * pair as f32 / ROPE_DIM as f32);
             let angle = position as f32 * frequency;
             let (sin, cos) = angle.sin_cos();
-            let first = data[base + pair];
-            let second = data[base + pair + half];
-            data[base + pair] = first * cos - second * sin;
-            data[base + pair + half] = first * sin + second * cos;
+            let first_index = base + 2 * pair;
+            let second_index = first_index + 1;
+            let first = data[first_index];
+            let second = data[second_index];
+            data[first_index] = first * cos - second * sin;
+            data[second_index] = first * sin + second * cos;
         }
     }
 }

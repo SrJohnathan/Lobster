@@ -1,6 +1,6 @@
 //! Arquitetura Llama: carregamento de pesos, KV cache e forward de um token.
 
-use lobster_core_backend::Backend;
+use lobster_core_backend::{Backend, RopeParams, RopeType};
 use lobster_core_tensor::{Shape, Tensor};
 use lobster_llm_gguf::GgufFile;
 
@@ -164,19 +164,25 @@ impl LlamaModel {
             ws.k.reshape(Shape::new(kv_dims.to_vec()))?;
             backend.rope(
                 &mut ws.q,
-                position,
-                config.n_heads,
-                head_dim,
-                config.rope_dim,
-                config.rope_theta,
+                RopeParams {
+                    position,
+                    n_heads: config.n_heads,
+                    head_dim,
+                    rope_dim: config.rope_dim,
+                    freq_base: config.rope_theta,
+                    rope_type: RopeType::Normal,
+                },
             )?;
             backend.rope(
                 &mut ws.k,
-                position,
-                config.n_kv_heads,
-                head_dim,
-                config.rope_dim,
-                config.rope_theta,
+                RopeParams {
+                    position,
+                    n_heads: config.n_kv_heads,
+                    head_dim,
+                    rope_dim: config.rope_dim,
+                    freq_base: config.rope_theta,
+                    rope_type: RopeType::Normal,
+                },
             )?;
             cache.write(index, position, &ws.k, &ws.v)?;
 

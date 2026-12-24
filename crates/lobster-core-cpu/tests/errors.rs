@@ -1,6 +1,6 @@
 //! Testes de validação de forma e parâmetros do backend CPU.
 
-use lobster_core_backend::{Backend, BackendError};
+use lobster_core_backend::{Backend, BackendError, RopeParams, RopeType};
 use lobster_core_cpu::CpuBackend;
 use lobster_core_tensor::{Shape, Tensor};
 
@@ -78,7 +78,17 @@ fn rope_rejeita_parametros_e_forma() {
     let mut data = t(&[1, 4], &[1.0, 2.0, 3.0, 4.0]);
 
     for rope_dim in [0usize, 3, 6] {
-        let result = backend.rope(&mut data, 1, 1, 4, rope_dim, 10_000.0);
+        let result = backend.rope(
+            &mut data,
+            RopeParams {
+                position: 1,
+                n_heads: 1,
+                head_dim: 4,
+                rope_dim,
+                freq_base: 10_000.0,
+                rope_type: RopeType::Normal,
+            },
+        );
         assert!(
             matches!(
                 result,
@@ -91,14 +101,34 @@ fn rope_rejeita_parametros_e_forma() {
         );
     }
     assert!(matches!(
-        backend.rope(&mut data, 1, 1, 4, 4, 0.0),
+        backend.rope(
+            &mut data,
+            RopeParams {
+                position: 1,
+                n_heads: 1,
+                head_dim: 4,
+                rope_dim: 4,
+                freq_base: 0.0,
+                rope_type: RopeType::Normal,
+            },
+        ),
         Err(BackendError::InvalidParameter {
             op: "rope",
             name: "freq_base"
         })
     ));
     assert!(matches!(
-        backend.rope(&mut data, 1, 2, 4, 4, 10_000.0),
+        backend.rope(
+            &mut data,
+            RopeParams {
+                position: 1,
+                n_heads: 2,
+                head_dim: 4,
+                rope_dim: 4,
+                freq_base: 10_000.0,
+                rope_type: RopeType::Normal,
+            },
+        ),
         Err(BackendError::ShapeMismatch { .. })
     ));
 }
