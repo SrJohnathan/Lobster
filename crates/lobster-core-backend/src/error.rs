@@ -1,0 +1,52 @@
+//! Erros retornados pelos backends ao validar operações.
+
+use std::fmt;
+
+/// Erro de validação ou execução de uma operação de backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendError {
+    /// O tensor tem um rank diferente do esperado pela operação.
+    InvalidRank {
+        /// Nome da operação.
+        op: &'static str,
+        /// Rank esperado (descrição textual, como `"2 (matriz)"`).
+        expected: &'static str,
+        /// Rank encontrado.
+        actual: usize,
+    },
+    /// As dimensões dos tensores não são compatíveis entre si.
+    ShapeMismatch {
+        /// Nome da operação.
+        op: &'static str,
+        /// Descrição do conflito de formas.
+        detail: String,
+    },
+    /// Um parâmetro escalar está fora do domínio aceito.
+    InvalidParameter {
+        /// Nome da operação.
+        op: &'static str,
+        /// Nome do parâmetro inválido.
+        name: &'static str,
+    },
+}
+
+impl fmt::Display for BackendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRank {
+                op,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "{op}: rank inválido (esperado {expected}, recebido {actual})"
+            ),
+            Self::ShapeMismatch { op, detail } => write!(f, "{op}: {detail}"),
+            Self::InvalidParameter { op, name } => {
+                write!(f, "{op}: parâmetro inválido '{name}'")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BackendError {}

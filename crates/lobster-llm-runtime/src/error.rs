@@ -1,0 +1,48 @@
+//! Erros do runtime de inferência.
+
+use std::fmt;
+
+use lobster_core_tensor::TensorError;
+use lobster_llm_gguf::GgufError;
+use lobster_llm_models::ModelError;
+
+/// Erros retornados pelo runtime.
+#[derive(Debug)]
+pub enum RuntimeError {
+    /// Erro ao abrir ou ler o arquivo GGUF.
+    Gguf(GgufError),
+    /// Erro de modelo (configuração, pesos, KV cache ou execução).
+    Model(ModelError),
+    /// Erro de tensor ao alocar buffers do runtime.
+    Tensor(TensorError),
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Gguf(err) => write!(f, "erro GGUF: {err}"),
+            Self::Model(err) => write!(f, "{err}"),
+            Self::Tensor(err) => write!(f, "erro de tensor: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for RuntimeError {}
+
+impl From<GgufError> for RuntimeError {
+    fn from(err: GgufError) -> Self {
+        Self::Gguf(err)
+    }
+}
+
+impl From<ModelError> for RuntimeError {
+    fn from(err: ModelError) -> Self {
+        Self::Model(err)
+    }
+}
+
+impl From<TensorError> for RuntimeError {
+    fn from(err: TensorError) -> Self {
+        Self::Tensor(err)
+    }
+}

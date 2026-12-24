@@ -12,15 +12,17 @@ com suporte planejado para Windows, Linux e Android.
 | Crate | Responsabilidade |
 | --- | --- |
 | `crates/lobster-core-quant` | Blocos quantizados, layouts e dequantização de referência |
-| `crates/lobster-core-tensor` | Tipos, shapes, strides, views, operações e grafo |
-| `crates/lobster-core-backend` | Contratos neutros de backend, buffers e execução |
+| `crates/lobster-core-tensor` | Tensor contíguo F32/F16, `Shape`, `F16` e erros |
+| `crates/lobster-core-backend` | Contrato neutro de backend e execução de operações |
+| `crates/lobster-core-cpu` | Backend CPU escalar de referência (F32/F16) |
 | `crates/lobster-llm-gguf` | Leitura GGUF: cabeçalho, metadados, índices e mmap |
 | `crates/lobster-llm-tokenizer` | Tokenizers SentencePiece e BPE GPT-2 a partir dos metadados GGUF |
+| `crates/lobster-llm-models` | Configuração, pesos, KV cache e forward Llama (F32/F16) |
+| `crates/lobster-llm-runtime` | Carregamento, seleção de backend CPU, sessões e geração greedy |
 | `crates/lobster-cli` | CLI `lobster` (`--help`, `--version`, `inspect <arquivo.gguf>`) |
 
-Crates planejados para fases seguintes (`lobster-core-cpu`, `lobster-core-wgpu`,
-`lobster-llm-models`, `lobster-llm-runtime`, `lobster-server`, `lobster-ffi`)
-serão criados quando houver necessidade concreta.
+Crates planejados para fases seguintes (`lobster-core-wgpu`, `lobster-server`,
+`lobster-ffi`) serão criados quando houver necessidade concreta.
 
 ## Status
 
@@ -29,6 +31,12 @@ serão criados quando houver necessidade concreta.
   mmap/validação, CLI `inspect`, tokenizer SentencePiece e BPE (pré-tokenizadores
   `gpt-2`, `llama3`, `qwen2` e aliases), com paridade validada contra vetores do
   llama.cpp. Pré-tokenizadores BPE adicionais ficam como expansão futura.
+- **Fase 2:** concluída no escopo F32/F16 — Core tensorial (`F32`/`F16`),
+  contrato de backend, CPU escalar (mat_vec, RMSNorm, RoPE, atenção GQA,
+  SwiGLU, soma e embedding), modelos Llama com KV cache e runtime mínimo com
+  geração greedy. O forward é validado contra uma referência independente em
+  modelo sintético; comparação direta com o llama.cpp e pesos quantizados
+  ficam para a Fase 3.
 
 Detalhes em [FASES.md](FASES.md).
 

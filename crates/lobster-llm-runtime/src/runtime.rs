@@ -1,0 +1,198 @@
+//! Carregamento do modelo, sessões de inferência e geração greedy.
+
+use std::path::Path;
+
+use lobster_core_backend::Backend;
+use lobster_core_cpu::CpuBackend;
+use lobster_core_tensor::{Shape, Tensor};
+use lobster_llm_gguf::GgufFile;
+use lobster_llm_models::{KvCache, LlamaConfig, LlamaModel, ModelError};
+
+use crate::error::RuntimeError;
+
+/// Motor de inferência para um modelo carregado e o backend escolhido.
+///
+/// O runtime instancia o backend disponível (CPU nesta fase) e o mantém junto
+/// ao modelo. Cada [`Session`] tem KV cache e buffer de logits próprios, de
+/// modo que um mesmo runtime pode atender várias sessões sequencialmente.
+pub struct Runtime {
+    model: LlamaModel,
+    backend: Box<dyn Backend>,
+}
+
+impl std::fmt::Debug for Runtime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Runtime")
+            .field("config", self.model.config())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Runtime {
+    /// Abre um arquivo GGUF no disco, carrega o modelo e seleciona o backend CPU.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de leitura GGUF, arquitetura não suportada, metadados ou
+    /// tensores inválidos.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, RuntimeError> {
+        let gguf = GgufFile::open(path)?;
+        Self::from_gguf(&gguf)
+    }
+
+    /// Carrega o modelo a partir de um GGUF já aberto e seleciona o backend CPU.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro para arquitetura não suportada, metadados ou tensores
+    /// inválidos, ou tipos quantizados ainda não implementados.
+    pub fn from_gguf(gguf: &GgufFile) -> Result<Self, RuntimeError> {
+        let model = LlamaModel::from_gguf(gguf)?;
+        Ok(Self {
+            model,
+            backend: Box::new(CpuBackend),
+        })
+    }
+
+    /// Configuração do modelo carregado.
+    #[must_use]
+    pub fn config(&self) -> &LlamaConfig {
+        self.model.config()
+    }
+
+    /// Cria uma sessão vazia com KV cache de capacidade `capacity`.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro se a capacidade for zero ou se a alocação falhar.
+    pub fn new_session(&self, capacity: usize) -> Result<Session, RuntimeError> {
+        let cache = self.model.new_cache(capacity)?;
+        let logits = Tensor::zeros_f32(Shape::new(vec![self.model.config().n_vocab]))?;
+        Ok(Session { cache, logits })
+    }
+
+    /// Executa o forward dos tokens e atualiza o cache e os logits da sessão.
+    ///
+    /// Os tokens são processados a partir da posição atual do cache; ao final,
+    /// `session.logits()` contém os logits do último token informado.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro para lista vazia, token fora do vocabulário, cache cheio
+    /// ou erro do backend.
+    pub fn forward(&self, session: &mut Session, tokens: &[u32]) -> Result<(), RuntimeError> {
+        self.model.forward(
+            self.backend.as_ref(),
+            tokens,
+            &mut session.cache,
+            &mut session.logits,
+        )?;
+        Ok(())
+    }
+
+    /// Processa os tokens e retorna o token mais provável em seguida (greedy).
+    ///
+    /// Empates são resolvidos pelo menor índice de token; valores `NaN` são
+    /// ignorados.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de forward ou se os logits não contiverem nenhum valor
+    /// numérico.
+    pub fn greedy_next(&self, session: &mut Session, tokens: &[u32]) -> Result<u32, RuntimeError> {
+        self.forward(session, tokens)?;
+        greedy_token(&session.logits)
+    }
+
+    /// Gera até `max_new_tokens` tokens greedy a partir de `prompt`.
+    ///
+    /// O cache da sessão é avançado por todos os tokens do prompt e pelos
+    /// tokens gerados; a sessão deve começar vazia ou ser reiniciada antes de
+    /// uma nova sequência.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro para prompt vazio, token fora do vocabulário, cache cheio
+    /// ou erro do backend.
+    pub fn generate_greedy(
+        &self,
+        session: &mut Session,
+        prompt: &[u32],
+        max_new_tokens: usize,
+    ) -> Result<Vec<u32>, RuntimeError> {
+        if prompt.is_empty() {
+            return Err(ModelError::EmptyPrompt.into());
+        }
+        self.forward(session, prompt)?;
+        let mut generated = Vec::with_capacity(max_new_tokens);
+        for step in 0..max_new_tokens {
+            let next = greedy_token(&session.logits)?;
+            generated.push(next);
+            if step + 1 < max_new_tokens {
+                self.forward(session, &[next])?;
+            }
+        }
+        Ok(generated)
+    }
+}
+
+/// Sessão de inferência com KV cache e logits próprios.
+pub struct Session {
+    cache: KvCache,
+    logits: Tensor,
+}
+
+impl Session {
+    /// Quantidade de tokens já processados no cache.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Indica se nenhum token foi processado na sessão.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cache.is_empty()
+    }
+
+    /// Capacidade máxima de tokens do KV cache.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.cache.capacity()
+    }
+
+    /// Reinicia o cache para iniciar uma nova sequência.
+    pub fn reset(&mut self) {
+        self.cache.reset();
+    }
+
+    /// Logits em F32 do último forward, com forma `[n_vocab]`.
+    #[must_use]
+    pub fn logits(&self) -> &Tensor {
+        &self.logits
+    }
+
+    /// Valores dos logits do último forward.
+    #[must_use]
+    pub fn logits_values(&self) -> &[f32] {
+        self.logits.as_f32().unwrap_or(&[])
+    }
+}
+
+/// Escolhe o índice do maior logit finito, mantendo o menor índice em empates.
+fn greedy_token(logits: &Tensor) -> Result<u32, RuntimeError> {
+    let values = logits
+        .as_f32()
+        .ok_or(ModelError::InvalidConfig("logits devem ser F32"))?;
+    let mut best: Option<(usize, f32)> = None;
+    for (index, &value) in values.iter().enumerate() {
+        if value.is_nan() {
+            continue;
+        }
+        if best.is_none_or(|(_, current)| value > current) {
+            best = Some((index, value));
+        }
+    }
+    let (index, _) = best.ok_or(ModelError::InvalidConfig("logits sem valores numéricos"))?;
+    u32::try_from(index).map_err(|_| ModelError::InvalidConfig("índice de token excede u32").into())
+}

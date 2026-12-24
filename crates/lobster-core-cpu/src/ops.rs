@@ -1,0 +1,164 @@
+//! Kernels escalares de referência para CPU.
+//!
+//! Cada função pressupõe que as formas, ranks e parâmetros já foram validados
+//! pelo backend; os laços são escritos em `f32` e convertem na leitura/escrita
+//! dos tensores.
+
+use lobster_core_tensor::Tensor;
+
+use crate::slice::{Slice, SliceMut};
+
+/// Produto matriz-vetor row-major: `y[r] = sum_c w[r, c] * x[c]`.
+pub(crate) fn mat_vec(weight: &Tensor, input: &Tensor, output: &mut Tensor) {
+    let dims = weight.shape().dims();
+    let (rows, cols) = (dims[0], dims[1]);
+    let w = Slice::new(weight);
+    let x = Slice::new(input);
+    let mut y = SliceMut::new(output);
+
+    for row in 0..rows {
+        let base = row * cols;
+        let mut sum = 0.0f32;
+        for col in 0..cols {
+            sum += w.get(base + col) * x.get(col);
+        }
+        y.set(row, sum);
+    }
+}
+
+/// RMSNorm sobre um vetor: `y[i] = x[i] * w[i] / sqrt(mean(x^2) + eps)`.
+pub(crate) fn rms_norm(input: &Tensor, weight: &Tensor, epsilon: f32, output: &mut Tensor) {
+    let n = input.len();
+    let x = Slice::new(input);
+    let w = Slice::new(weight);
+    let mut y = SliceMut::new(output);
+
+    let mut sum_squares = 0.0f32;
+    for index in 0..n {
+        let value = x.get(index);
+        sum_squares += value * value;
+    }
+    let scale = 1.0 / (sum_squares / n as f32 + epsilon).sqrt();
+    for index in 0..n {
+        y.set(index, x.get(index) * scale * w.get(index));
+    }
+}
+
+/// RoPE estilo Neox no lugar, com pares `(i, i + rope_dim/2)` por cabeça.
+pub(crate) fn rope(
+    input: &mut Tensor,
+    position: usize,
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    freq_base: f32,
+) {
+    let mut data = SliceMut::new(input);
+    let half = rope_dim / 2;
+
+    for head in 0..n_heads {
+        let base = head * head_dim;
+        for pair in 0..half {
+            let frequency = freq_base.powf(-2.0 * pair as f32 / rope_dim as f32);
+            let angle = position as f32 * frequency;
+            let (sin, cos) = angle.sin_cos();
+            let first = data.get(base + pair);
+            let second = data.get(base + pair + half);
+            data.set(base + pair, first * cos - second * sin);
+            data.set(base + pair + half, first * sin + second * cos);
+        }
+    }
+}
+
+/// Atenção de query única sobre um KV cache `[n_kv, capacity, head_dim]`.
+pub(crate) fn attention(
+    query: &Tensor,
+    keys: &Tensor,
+    values: &Tensor,
+    seq_len: usize,
+    scale: f32,
+    output: &mut Tensor,
+) {
+    let q_dims = query.shape().dims();
+    let (n_heads, head_dim) = (q_dims[0], q_dims[1]);
+    let kv_dims = keys.shape().dims();
+    let (n_kv, capacity) = (kv_dims[0], kv_dims[1]);
+    let group = n_heads / n_kv;
+
+    let q = Slice::new(query);
+    let k = Slice::new(keys);
+    let v = Slice::new(values);
+    let mut out = SliceMut::new(output);
+    let mut scores = vec![0.0f32; seq_len];
+
+    for head in 0..n_heads {
+        let kv_head = head / group;
+        let q_base = head * head_dim;
+        let kv_base = kv_head * capacity * head_dim;
+
+        let mut max_score = f32::NEG_INFINITY;
+        for (position, score_slot) in scores.iter_mut().enumerate() {
+            let k_base = kv_base + position * head_dim;
+            let mut dot = 0.0f32;
+            for dim in 0..head_dim {
+                dot += q.get(q_base + dim) * k.get(k_base + dim);
+            }
+            let score = dot * scale;
+            *score_slot = score;
+            if score > max_score {
+                max_score = score;
+            }
+        }
+
+        let mut sum = 0.0f32;
+        for score in &mut scores {
+            *score = (*score - max_score).exp();
+            sum += *score;
+        }
+        for score in &mut scores {
+            *score /= sum;
+        }
+
+        for dim in 0..head_dim {
+            let mut acc = 0.0f32;
+            for (position, &weight) in scores.iter().enumerate() {
+                acc += weight * v.get(kv_base + position * head_dim + dim);
+            }
+            out.set(q_base + dim, acc);
+        }
+    }
+}
+
+/// SwiGLU: `y[i] = silu(gate[i]) * up[i]`, com `silu(x) = x / (1 + e^-x)`.
+pub(crate) fn swiglu(gate: &Tensor, up: &Tensor, output: &mut Tensor) {
+    let g = Slice::new(gate);
+    let u = Slice::new(up);
+    let mut y = SliceMut::new(output);
+    for index in 0..g.len() {
+        let value = g.get(index);
+        let silu = value / (1.0 + (-value).exp());
+        y.set(index, silu * u.get(index));
+    }
+}
+
+/// Soma elemento a elemento.
+pub(crate) fn add(a: &Tensor, b: &Tensor, output: &mut Tensor) {
+    let left = Slice::new(a);
+    let right = Slice::new(b);
+    let mut y = SliceMut::new(output);
+    for index in 0..left.len() {
+        y.set(index, left.get(index) + right.get(index));
+    }
+}
+
+/// Copia uma linha da tabela de embedding.
+pub(crate) fn embedding(table: &Tensor, token: usize, output: &mut Tensor) {
+    let dims = table.shape().dims();
+    let embedding_dim = dims[1];
+    let row = Slice::new(table);
+    let mut y = SliceMut::new(output);
+    let base = token * embedding_dim;
+    for index in 0..embedding_dim {
+        y.set(index, row.get(base + index));
+    }
+}

@@ -13,7 +13,7 @@ pronto forem atendidos e validados.
 | --- | --- | --- | --- |
 | 0 | Workspace, crates iniciais e CI | Todos os crates iniciais compilam nos targets definidos | **Concluída** (Linux/WSL pendente) |
 | 1 | `lobster-llm-gguf`, tokenizer e CLI de inspeção | Metadados/tensores validados; tokens iguais aos do llama.cpp em textos de teste | **Concluída** (escopo SPM + BPE GPT-2) |
-| 2 | Core mínimo e CPU escalar F32/F16 | Um Llama pequeno gera logits próximos aos do llama.cpp; comparação por operador/camada | Pendente |
+| 2 | Core mínimo e CPU escalar F32/F16 | Um Llama pequeno gera logits próximos aos do llama.cpp; comparação por operador/camada | **Concluída** (escopo F32/F16; comparação direta com llama.cpp pendente) |
 | 3 | Quantização Q8_0, Q4_0, Q4_K e Q6_K | Resultados numéricos dentro da tolerância definida; saída greedy comparável em prompts curtos | Pendente |
 | 4 | CPU SIMD e multithread | AVX2/NEON comparados ao escalar; benchmark registrado contra llama.cpp | Pendente |
 | 5 | Android ARM64 | CLI ou app mínimo gera texto em aparelho real, com RAM e temperatura medidas | Pendente |
@@ -81,13 +81,31 @@ Pendências:
 
 ## Fase 2 — Core mínimo e CPU escalar F32/F16
 
-**Status:** Pendente
+**Status:** Concluída no escopo F32/F16 (comparação direta com llama.cpp e modelo real ficam para a Fase 3)
 
-Escopo:
+Entregas concluídas:
 
-- Core tensorial mínimo (`lobster-core-tensor`), contrato de backend (`lobster-core-backend`) e backend CPU escalar (`lobster-core-cpu`).
-- Operações iniciais: produto matriz-vetor, RMSNorm, RoPE, atenção, SwiGLU e KV cache.
-- Um Llama pequeno gera logits próximos aos do llama.cpp, com comparação por operador/camada.
+- [x] `lobster-core-tensor`:
+  - `DType` (`F32`, `F16`) e `F16` próprio (binary16 com arredondamento round-to-nearest-even, subnormais, infinito e NaN), sem dependência externa;
+  - `Shape` row-major com validação de overflow; `Tensor` contíguo F32/F16 com criação validada, acesso tipado, `to_f32`, `get_f32` e `reshape` sem cópia;
+  - `TensorError` cobrindo overflow de dimensões, tamanho divergente, falha de alocação e tipo incompatível.
+- [x] `lobster-core-backend`: trait `Backend` com `mat_vec`, `rms_norm`, `rope` (Neox, pares `(i, i + rope_dim/2)`), `attention` (GQA/MQA, softmax com subtração do máximo), `swiglu`, `add` e `embedding`; todas as operações recebem saída pré-alocada, validam antes de escrever, acumulam em `f32` e convertem para o tipo da saída. `BackendError` cobre rank, forma e parâmetro inválidos.
+- [x] `lobster-core-cpu`: `CpuBackend` escalar de referência, com views `Slice`/`SliceMut` para F32/F16, validação centralizada e kernels em laços simples; 11 testes (6 de operações incluindo F16 e GQA, 5 de erros e preservação da saída).
+- [x] `lobster-llm-models`:
+  - `LlamaConfig::from_gguf` lendo `llama.embedding_length`, `block_count`, `attention.head_count`, `attention.head_count_kv` (padrão `head_count`), `feed_forward_length`, `context_length`, `layer_norm_rms_epsilon`, `rope.freq_base`, `rope.dimension_count` (padrão `head_dim`) e `n_vocab` de `token_embd.weight`; valida múltiplos, dimensões positivas, epsilon/theta finitos e `rope_dim` par;
+  - `LlamaWeights` carregando `token_embd.weight`, `output_norm.weight`, `output.weight` opcional e todos os tensores `blk.N.*` em F32/F16, invertendo as dimensões GGUF (`ne[0]` primeiro) para row-major; erros para tensor ausente, forma incompatível, tipo quantizado e bytes inválidos;
+  - `KvCache` em F32 com forma `[n_kv, capacity, head_dim]` por camada, `write`/`advance`/`reset`/`matches`, validação de capacidade;
+  - `LlamaModel::forward` por token: embedding, RMSNorm da atenção, projeções Q/K/V, RoPE, escrita no cache, atenção GQA, projeção de saída e residual, RMSNorm/SwiGLU/FFN e residual, RMSNorm final e logits (com fallback de `output.weight` para `token_embd.weight`); tokens e capacidade validados antes de alterar o cache;
+  - `ModelError` cobrindo GGUF, tensor, backend, metadados, configuração, tensores, token, contexto, prompt vazio e cache incompatível.
+- [x] `lobster-llm-runtime`: `Runtime::open`/`from_gguf` com backend CPU instanciado via `Box<dyn Backend>`, `Session` com KV cache e logits próprios, `forward`, `greedy_next`, `generate_greedy` (greedy determinístico) e `RuntimeError`.
+- [x] Testes: 51 novos (11 em `lobster-core-tensor`, 11 em `lobster-core-cpu`, 26 em `lobster-llm-models`, 3 em `lobster-llm-runtime`), total do workspace 120 aprovados + 2 opt-in. O forward de ponta a ponta usa um Llama sintético F32 e F16 (2 camadas, GQA, `n_vocab = 7`) comparado com uma implementação de referência independente em `tests/common/reference.rs`, além de equivalência entre prompt completo e passo a passo, fallback de `output.weight`, reset de cache e validações de erro.
+- [x] `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace` e `cargo check --workspace --target aarch64-linux-android` aprovados localmente.
+
+Pendências:
+
+- [ ] Comparar logits com o llama.cpp compilado (a compilação local falhou no ambiente por falta de toolchain MSVC/`mt`); por enquanto a validação é contra a referência independente e os testes por operador.
+- [ ] Rodar o Llama sintético ou um modelo real em F32/F16 de ponta a ponta; o TinyLlama disponível é Q4_K_M e retorna `UnsupportedTensorType` até a Fase 3.
+- [ ] Otimizar o `KvCache`/workspace (evitar cópias e alocações por passo) quando a Fase 4 introduzir SIMD/threads.
 
 ## Fase 3 — Quantização Q8_0, Q4_0, Q4_K e Q6_K
 
@@ -151,9 +169,16 @@ Escopo:
 - **2026-12-24 — BPE GPT-2:** implementado com pré-tokenizadores `gpt-2`/`llama3`/`qwen2` portados dos splits em C++ (sem o DSL de regex completo); `unicode-general-category` (Rust puro) fornece `\p{L}`/`\p{N}`. Pré-tokenizadores fora dessas famílias retornam `UnsupportedPreTokenizer`.
 - **2026-12-24 — Fixtures do tokenizer:** vetores `.inp`/`.out` do llama.cpp (licença MIT) copiados para `crates/lobster-llm-tokenizer/tests/fixtures/llama-spm/` com `LICENSE-llama.cpp` e `README.md` indicando o commit de origem.
 - **2026-12-24 — `vendor/llama.cpp`:** clone raso (commit `0fd7adf8e96a15903f4d77e452b23c9eddfe1151`) usado apenas como referência de algoritmo e fonte das fixtures; não é compilado nem dependência. A compilação local falhou no ambiente (sem toolchain MSVC/`mt` acessível).
+- **2026-12-24 — F16 próprio:** `F16` implementado em `lobster-core-tensor` (binary16 com round-to-nearest-even, subnormais, infinito e NaN), sem crate externa; validado com teste exaustivo de ida e volta nos 65536 padrões de bits.
+- **2026-12-24 — Layout dos tensores:** o Core usa row-major com a dimensão mais significativa primeiro; as dimensões GGUF (`ne[0]` primeiro) são invertidas no carregamento dos pesos.
+- **2026-12-24 — Contrato de backend:** operações recebem saída pré-alocada, validam formas/parâmetros antes de escrever, acumulam em `f32` e convertem para o tipo da saída; atenção suporta GQA/MQA exigindo `n_heads % n_kv == 0`.
+- **2026-12-24 — KV cache:** armazenado em F32 com forma `[n_kv, capacity, head_dim]` por camada; valores F16 são convertidos na escrita, a capacidade é fixa e `reset` apenas zera `len`.
+- **2026-12-24 — Forward Llama:** um token por passo com cache; tokens e capacidade são validados antes de qualquer alteração; `output.weight` é opcional e cai para `token_embd.weight`; o modelo não instancia backend (recebe `&dyn Backend`), e o runtime é quem escolhe o backend concreto.
+- **2026-12-24 — Runtime mínimo:** Fase 2 entrega apenas carregamento + forward + greedy; sampling, templates, streaming e cancelamento ficam para a Fase 6.
 
 ## Histórico
 
 - **2026-12-24:** Fase 0 concluída; Fase 1 iniciada com leitor GGUF, CLI `inspect` e testes.
 - **2026-12-24:** Tokenizer SentencePiece adicionado com paridade validada contra vetores do llama.cpp; testes opt-in com TinyLlama real.
 - **2026-12-24:** Tokenizer BPE GPT-2 adicionado (pré-tokenizadores gpt-2, llama3 e qwen2) com paridade validada em 4 fixtures do llama.cpp; Fase 1 concluída no escopo SPM + BPE.
+- **2026-12-24:** Fase 2 concluída no escopo F32/F16: Core tensorial, contrato de backend, CPU escalar, modelos Llama (config, pesos, KV cache, forward) e runtime mínimo com geração greedy; 120 testes aprovados no workspace.

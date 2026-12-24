@@ -4,8 +4,11 @@ members = [
     "crates/lobster-core-quant",
     "crates/lobster-core-tensor",
     "crates/lobster-core-backend",
+    "crates/lobster-core-cpu",
     "crates/lobster-llm-gguf",
+    "crates/lobster-llm-models",
     "crates/lobster-llm-tokenizer",
+    "crates/lobster-llm-runtime",
     "crates/lobster-cli",
 ]
 
@@ -19,8 +22,11 @@ publish = false
 lobster-core-quant = { path = "crates/lobster-core-quant" }
 lobster-core-tensor = { path = "crates/lobster-core-tensor" }
 lobster-core-backend = { path = "crates/lobster-core-backend" }
+lobster-core-cpu = { path = "crates/lobster-core-cpu" }
 lobster-llm-gguf = { path = "crates/lobster-llm-gguf" }
 lobster-llm-tokenizer = { path = "crates/lobster-llm-tokenizer" }
+lobster-llm-models = { path = "crates/lobster-llm-models" }
+lobster-llm-runtime = { path = "crates/lobster-llm-runtime" }
 
 [workspace.lints.rust]
 missing_docs = "warn"

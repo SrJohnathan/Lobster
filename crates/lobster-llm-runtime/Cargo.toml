@@ -1,0 +1,19 @@
+[package]
+name = "lobster-llm-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lobster-core-backend.workspace = true
+lobster-core-cpu.workspace = true
+lobster-core-tensor.workspace = true
+lobster-llm-gguf.workspace = true
+lobster-llm-models.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
