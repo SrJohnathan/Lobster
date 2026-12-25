@@ -1,0 +1,207 @@
+//! Validação de requisições OpenAI e construção de parâmetros de geração.
+
+use std::io;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use lobster_llm_runtime::{ChatMessage, SamplingParams};
+use serde_json::Value;
+
+/// Erro tratado pelo servidor HTTP.
+#[derive(Debug)]
+pub(crate) enum ApiError {
+    /// Requisição inválida (HTTP 400).
+    BadRequest(String),
+    /// Falha interna (HTTP 500).
+    Internal(String),
+    /// Erro de escrita no socket (conexão fechada etc.).
+    Io(io::Error),
+}
+
+impl From<io::Error> for ApiError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Requisição validada de `/v1/chat/completions`.
+pub(crate) struct ChatRequest {
+    pub(crate) messages: Vec<ChatMessage>,
+    pub(crate) max_tokens: usize,
+    pub(crate) stream: bool,
+    pub(crate) sampling: SamplingParams,
+}
+
+/// Requisição validada de `/v1/completions`.
+pub(crate) struct CompletionRequest {
+    pub(crate) prompt: String,
+    pub(crate) max_tokens: usize,
+    pub(crate) stream: bool,
+    pub(crate) sampling: SamplingParams,
+}
+
+/// Converte um objeto JSON em requisição de chat.
+pub(crate) fn parse_chat_request(value: &Value) -> Result<ChatRequest, ApiError> {
+    let array = value
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::BadRequest("campo 'messages' (array) é obrigatório".to_owned()))?;
+    if array.is_empty() {
+        return Err(ApiError::BadRequest(
+            "'messages' não pode ser vazio".to_owned(),
+        ));
+    }
+    let mut messages = Vec::with_capacity(array.len());
+    for (index, item) in array.iter().enumerate() {
+        let role = item
+            .get("role")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::BadRequest(format!("messages[{index}].role ausente")))?;
+        let content = item.get("content").and_then(Value::as_str).ok_or_else(|| {
+            ApiError::BadRequest(format!("messages[{index}].content precisa ser string"))
+        })?;
+        let role = match role {
+            "system" | "developer" => lobster_llm_runtime::Role::System,
+            "user" => lobster_llm_runtime::Role::User,
+            "assistant" => lobster_llm_runtime::Role::Assistant,
+            other => {
+                return Err(ApiError::BadRequest(format!(
+                    "messages[{index}].role desconhecido: {other}"
+                )));
+            }
+        };
+        messages.push(ChatMessage::new(role, content));
+    }
+    Ok(ChatRequest {
+        messages,
+        max_tokens: parse_max_tokens(value)?,
+        stream: parse_stream(value),
+        sampling: parse_sampling(value)?,
+    })
+}
+
+/// Converte um objeto JSON em requisição de completion.
+pub(crate) fn parse_completion_request(value: &Value) -> Result<CompletionRequest, ApiError> {
+    let prompt = value
+        .get("prompt")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::BadRequest("campo 'prompt' (string) é obrigatório".to_owned()))?
+        .to_owned();
+    if prompt.is_empty() {
+        return Err(ApiError::BadRequest(
+            "'prompt' não pode ser vazio".to_owned(),
+        ));
+    }
+    Ok(CompletionRequest {
+        prompt,
+        max_tokens: parse_max_tokens(value)?,
+        stream: parse_stream(value),
+        sampling: parse_sampling(value)?,
+    })
+}
+
+/// Lê `max_tokens` (ou `max_completion_tokens`), com padrão 64.
+fn parse_max_tokens(value: &Value) -> Result<usize, ApiError> {
+    let raw = value
+        .get("max_tokens")
+        .or_else(|| value.get("max_completion_tokens"));
+    match raw {
+        None | Some(Value::Null) => Ok(64),
+        Some(item) => {
+            let number = item.as_u64().ok_or_else(|| {
+                ApiError::BadRequest("max_tokens precisa ser inteiro >= 0".to_owned())
+            })?;
+            usize::try_from(number)
+                .map_err(|_| ApiError::BadRequest("max_tokens excede usize".to_owned()))
+        }
+    }
+}
+
+/// Lê `stream` (booleano, padrão `false`).
+fn parse_stream(value: &Value) -> bool {
+    value
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Lê os parâmetros de amostragem aceitos pela API (incluindo extensões).
+fn parse_sampling(value: &Value) -> Result<SamplingParams, ApiError> {
+    let mut params = SamplingParams::default();
+    if let Some(item) = value.get("temperature") {
+        params.temperature = parse_f32(item, "temperature")?;
+    }
+    if let Some(item) = value.get("top_p") {
+        params.top_p = parse_f32(item, "top_p")?;
+    }
+    if let Some(item) = value.get("top_k") {
+        let number = item
+            .as_u64()
+            .ok_or_else(|| ApiError::BadRequest("top_k precisa ser inteiro >= 0".to_owned()))?;
+        params.top_k = usize::try_from(number)
+            .map_err(|_| ApiError::BadRequest("top_k excede usize".to_owned()))?;
+    }
+    if let Some(item) = value.get("min_p") {
+        params.min_p = parse_f32(item, "min_p")?;
+    }
+    if let Some(item) = value
+        .get("repeat_penalty")
+        .or_else(|| value.get("repetition_penalty"))
+    {
+        params.repetition_penalty = parse_f32(item, "repeat_penalty")?;
+    }
+    if let Some(item) = value.get("seed") {
+        params.seed = item
+            .as_u64()
+            .ok_or_else(|| ApiError::BadRequest("seed precisa ser inteiro >= 0".to_owned()))?;
+    }
+    params
+        .validate()
+        .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    Ok(params)
+}
+
+/// Lê um número JSON como `f32`.
+fn parse_f32(item: &Value, name: &str) -> Result<f32, ApiError> {
+    let number = item
+        .as_f64()
+        .ok_or_else(|| ApiError::BadRequest(format!("{name} precisa ser numérico")))?;
+    Ok(number as f32)
+}
+
+/// Razão de término OpenAI a partir da quantidade gerada.
+pub(crate) fn finish_reason(generated: usize, max_tokens: usize) -> &'static str {
+    if generated >= max_tokens {
+        "length"
+    } else {
+        "stop"
+    }
+}
+
+/// Valida o tamanho do prompt contra o contexto do servidor.
+pub(crate) fn check_context(
+    prompt_len: usize,
+    max_tokens: usize,
+    context: usize,
+) -> Result<(), ApiError> {
+    let needed = prompt_len
+        .checked_add(max_tokens)
+        .ok_or_else(|| ApiError::BadRequest("prompt + max_tokens excede usize".to_owned()))?;
+    if needed > context {
+        return Err(ApiError::BadRequest(format!(
+            "contexto insuficiente: prompt={prompt_len} max_tokens={max_tokens} contexto={context}"
+        )));
+    }
+    Ok(())
+}
+
+/// Segundos desde a época Unix (0 se o relógio estiver antes de 1970).
+pub(crate) fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+#[path = "params_tests.rs"]
+mod tests;

@@ -1,0 +1,107 @@
+//! Binário do servidor HTTP compatível com OpenAI.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use lobster_server::{ServerConfig, serve};
+
+const HELP: &str = "\
+lobster-server — servidor HTTP local com API compatível com OpenAI
+
+Uso:
+  lobster-server <arquivo.gguf> [--host H] [--port P] [--threads N] [--context N] [--model NOME]
+
+Opções:
+  -h, --help       Exibe esta ajuda
+  -V, --version    Exibe a versão
+  --host H         Endereço de escuta (padrão: 127.0.0.1)
+  --port P         Porta TCP (padrão: 8080; 0 escolhe uma porta livre)
+  --threads N      Threads do backend CPU (padrão: núcleos disponíveis)
+  --context N      Capacidade do KV cache por requisição (padrão: 1024)
+  --model NOME     Nome exposto em /v1/models (padrão: nome do arquivo)";
+
+fn parse_usize(flag: &str, value: Option<&String>) -> Result<usize, String> {
+    let value = value.ok_or_else(|| format!("{flag} exige um valor inteiro"))?;
+    value
+        .parse::<usize>()
+        .map_err(|_| format!("valor inválido para {flag}: {value}"))
+}
+
+fn parse_args(args: &[String]) -> Result<ServerConfig, String> {
+    let Some(first) = args.first() else {
+        return Err("informe o arquivo GGUF: lobster-server <arquivo.gguf>".to_owned());
+    };
+    if first == "-h" || first == "--help" {
+        return Err(HELP.to_owned());
+    }
+    if first.starts_with('-') {
+        return Err("informe o arquivo GGUF antes das opções".to_owned());
+    }
+    let mut config = ServerConfig::new(PathBuf::from(first));
+    let mut index = 1;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let value = args.get(index + 1);
+        match flag {
+            "--host" => {
+                config.host = value
+                    .cloned()
+                    .ok_or_else(|| "--host exige um endereço".to_owned())?;
+            }
+            "--port" => {
+                let port = parse_usize(flag, value)?;
+                config.port = u16::try_from(port)
+                    .map_err(|_| format!("porta fora da faixa 0..=65535: {port}"))?;
+            }
+            "--threads" | "-t" => config.threads = parse_usize(flag, value)?,
+            "--context" => config.context = parse_usize(flag, value)?,
+            "--model" => {
+                config.model_name = Some(
+                    value
+                        .cloned()
+                        .ok_or_else(|| "--model exige um nome".to_owned())?,
+                );
+            }
+            other => return Err(format!("opção desconhecida: {other}")),
+        }
+        index += 2;
+    }
+    if config.threads == 0 {
+        return Err("--threads precisa ser maior que zero".to_owned());
+    }
+    if config.context == 0 {
+        return Err("--context precisa ser maior que zero".to_owned());
+    }
+    Ok(config)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--version") {
+        println!("lobster-server {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    if args.first().map(String::as_str) == Some("--help") {
+        println!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+    let config = match parse_args(&args) {
+        Ok(config) => config,
+        Err(message) => {
+            if message == HELP {
+                println!("{HELP}");
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("erro: {message}");
+            eprintln!("use `lobster-server --help` para ver as opções disponíveis");
+            return ExitCode::from(2);
+        }
+    };
+    match serve(config) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("erro: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}

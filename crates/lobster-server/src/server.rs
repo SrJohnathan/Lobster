@@ -1,0 +1,217 @@
+//! Servidor HTTP mínimo com API compatível com OpenAI.
+
+use std::fmt;
+use std::io::{self, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::thread;
+
+use lobster_llm_gguf::{GgufError, GgufFile};
+use lobster_llm_runtime::{ChatTemplate, Runtime, RuntimeError};
+use lobster_llm_tokenizer::{Tokenizer, TokenizerError};
+use serde_json::json;
+
+use crate::api;
+use crate::http;
+use crate::params;
+
+/// Configuração do servidor HTTP.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    /// Caminho do arquivo GGUF.
+    pub path: PathBuf,
+    /// Endereço de escuta (padrão `127.0.0.1`).
+    pub host: String,
+    /// Porta TCP (`0` escolhe uma porta livre; padrão `8080`).
+    pub port: u16,
+    /// Threads do backend CPU.
+    pub threads: usize,
+    /// Capacidade do KV cache por requisição.
+    pub context: usize,
+    /// Nome do modelo exposto na API (padrão: nome do arquivo).
+    pub model_name: Option<String>,
+}
+
+impl ServerConfig {
+    /// Configuração padrão para um arquivo GGUF.
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        let threads = thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        Self {
+            path: path.into(),
+            host: "127.0.0.1".to_owned(),
+            port: 8080,
+            threads,
+            context: 1024,
+            model_name: None,
+        }
+    }
+}
+
+/// Erro do servidor.
+#[derive(Debug)]
+pub enum ServerError {
+    /// Configuração inválida.
+    Config(String),
+    /// Erro ao abrir o GGUF.
+    Gguf(GgufError),
+    /// Erro do runtime ao carregar o modelo.
+    Runtime(RuntimeError),
+    /// Erro do tokenizer.
+    Tokenizer(TokenizerError),
+    /// Erro de E/S ou de bind.
+    Io {
+        /// Contexto da operação.
+        context: &'static str,
+        /// Erro original.
+        source: io::Error,
+    },
+}
+
+impl fmt::Display for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(message) => write!(f, "configuração inválida: {message}"),
+            Self::Gguf(err) => write!(f, "erro GGUF: {err}"),
+            Self::Runtime(err) => write!(f, "erro do runtime: {err}"),
+            Self::Tokenizer(err) => write!(f, "erro do tokenizer: {err}"),
+            Self::Io { context, source } => write!(f, "{context}: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for ServerError {}
+
+impl From<GgufError> for ServerError {
+    fn from(err: GgufError) -> Self {
+        Self::Gguf(err)
+    }
+}
+
+impl From<RuntimeError> for ServerError {
+    fn from(err: RuntimeError) -> Self {
+        Self::Runtime(err)
+    }
+}
+
+impl From<TokenizerError> for ServerError {
+    fn from(err: TokenizerError) -> Self {
+        Self::Tokenizer(err)
+    }
+}
+
+/// Estado compartilhado entre conexões (runtime e tokenizer são imutáveis).
+pub(crate) struct ServerState {
+    pub(crate) runtime: Runtime,
+    pub(crate) tokenizer: Tokenizer,
+    pub(crate) template: ChatTemplate,
+    pub(crate) model_name: String,
+    pub(crate) context: usize,
+    pub(crate) created: u64,
+    pub(crate) next_id: AtomicU64,
+}
+
+/// Inicia o servidor HTTP e bloqueia até um erro fatal no listener.
+///
+/// # Errors
+///
+/// Retorna erro de configuração, carregamento do modelo, tokenizer/template ou
+/// de bind/listener.
+pub fn serve(config: ServerConfig) -> Result<(), ServerError> {
+    if config.threads == 0 {
+        return Err(ServerError::Config(
+            "threads precisa ser maior que zero".to_owned(),
+        ));
+    }
+    if config.context == 0 {
+        return Err(ServerError::Config(
+            "context precisa ser maior que zero".to_owned(),
+        ));
+    }
+    let gguf = GgufFile::open(&config.path)?;
+    let tokenizer = Tokenizer::from_gguf(&gguf)?;
+    let runtime = Runtime::from_gguf_with_threads(&gguf, config.threads)?;
+    let eos_text = tokenizer
+        .eos_token_id()
+        .and_then(|id| tokenizer.token_text(id))
+        .unwrap_or("")
+        .to_owned();
+    let template = ChatTemplate::from_gguf(&gguf, &eos_text)?;
+    let model_name = config.model_name.clone().unwrap_or_else(|| {
+        config
+            .path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("modelo")
+            .to_owned()
+    });
+    let state = Arc::new(ServerState {
+        runtime,
+        tokenizer,
+        template,
+        model_name,
+        context: config.context,
+        created: params::now_secs(),
+        next_id: AtomicU64::new(1),
+    });
+    let address = format!("{}:{}", config.host, config.port);
+    let listener = TcpListener::bind(&address).map_err(|source| ServerError::Io {
+        context: "não foi possível abrir o listener",
+        source,
+    })?;
+    let local = listener
+        .local_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or(address);
+    eprintln!(
+        "lobster-server ouvindo em http://{local} (modelo {})",
+        state.model_name
+    );
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(stream) => {
+                let state = Arc::clone(&state);
+                thread::spawn(move || {
+                    if let Err(err) = handle_connection(stream, &state) {
+                        eprintln!("conexão encerrada: {err}");
+                    }
+                });
+            }
+            Err(err) => eprintln!("falha ao aceitar conexão: {err}"),
+        }
+    }
+    Ok(())
+}
+
+/// Lê uma requisição, despacha a rota e escreve a resposta.
+fn handle_connection(mut stream: TcpStream, state: &Arc<ServerState>) -> io::Result<()> {
+    let request = {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        match http::read_request(&mut reader)? {
+            Some(request) => request,
+            None => return Ok(()),
+        }
+    };
+    if request.method == "OPTIONS" {
+        stream.write_all(
+            b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nConnection: close\r\n\r\n",
+        )?;
+        return stream.flush();
+    }
+    match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/health") => http::write_json(&mut stream, 200, &json!({"status": "ok"})),
+        ("GET", "/v1/models") => http::write_json(&mut stream, 200, &api::models_response(state)),
+        ("POST", "/v1/chat/completions") => {
+            api::handle_chat_completions(state, &request.body, &mut stream)
+        }
+        ("POST", "/v1/completions") => api::handle_completions(state, &request.body, &mut stream),
+        (_, "/health" | "/v1/models" | "/v1/chat/completions" | "/v1/completions") => {
+            http::write_error(&mut stream, 405, "método não permitido")
+        }
+        _ => http::write_error(&mut stream, 404, "rota não encontrada"),
+    }
+}

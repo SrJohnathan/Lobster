@@ -1,0 +1,85 @@
+use serde_json::json;
+
+use super::*;
+use lobster_llm_runtime::Role;
+
+#[test]
+fn valida_requisicao_de_chat_com_extensoes() {
+    let value = json!({
+        "model": "tiny",
+        "messages": [
+            {"role": "system", "content": "Você é útil"},
+            {"role": "developer", "content": "Extra"},
+            {"role": "user", "content": "Oi"},
+            {"role": "assistant", "content": "Olá"}
+        ],
+        "max_completion_tokens": 12,
+        "stream": true,
+        "temperature": 0.5,
+        "top_p": 0.9,
+        "top_k": 20,
+        "min_p": 0.05,
+        "repeat_penalty": 1.2,
+        "seed": 7
+    });
+    let request = parse_chat_request(&value).expect("requisição válida");
+    assert_eq!(request.messages.len(), 4);
+    assert_eq!(request.messages[0].role, Role::System);
+    assert_eq!(request.messages[1].role, Role::System);
+    assert_eq!(request.messages[2].role, Role::User);
+    assert_eq!(request.messages[3].role, Role::Assistant);
+    assert_eq!(request.max_tokens, 12);
+    assert!(request.stream);
+    assert_eq!(request.sampling.temperature, 0.5);
+    assert_eq!(request.sampling.top_p, 0.9);
+    assert_eq!(request.sampling.top_k, 20);
+    assert_eq!(request.sampling.min_p, 0.05);
+    assert_eq!(request.sampling.repetition_penalty, 1.2);
+    assert_eq!(request.sampling.seed, 7);
+}
+
+#[test]
+fn padroes_e_erros_de_chat() {
+    let value = json!({"messages": [{"role": "user", "content": "Oi"}]});
+    let request = parse_chat_request(&value).expect("padrões");
+    assert_eq!(request.max_tokens, 64);
+    assert!(!request.stream);
+    assert_eq!(request.sampling, SamplingParams::default());
+
+    let invalid = [
+        json!({}),
+        json!({"messages": []}),
+        json!({"messages": [{"role": "user"}]}),
+        json!({"messages": [{"role": "user", "content": 1}]}),
+        json!({"messages": [{"role": "outro", "content": "x"}]}),
+        json!({"messages": [{"role": "user", "content": "x"}], "max_tokens": -1}),
+        json!({"messages": [{"role": "user", "content": "x"}], "temperature": -1.0}),
+        json!({"messages": [{"role": "user", "content": "x"}], "top_p": 0.0}),
+        json!({"messages": [{"role": "user", "content": "x"}], "seed": -1}),
+    ];
+    for item in invalid {
+        assert!(
+            matches!(parse_chat_request(&item), Err(ApiError::BadRequest(_))),
+            "deveria rejeitar {item}"
+        );
+    }
+}
+
+#[test]
+fn valida_requisicao_de_completion() {
+    let value = json!({"prompt": "Olá", "max_tokens": 5, "temperature": 0});
+    let request = parse_completion_request(&value).expect("válida");
+    assert_eq!(request.prompt, "Olá");
+    assert_eq!(request.max_tokens, 5);
+    assert_eq!(request.sampling.temperature, 0.0);
+    assert!(!request.stream);
+
+    assert!(matches!(
+        parse_completion_request(&json!({})),
+        Err(ApiError::BadRequest(_))
+    ));
+    assert!(matches!(
+        parse_completion_request(&json!({"prompt": ""})),
+        Err(ApiError::BadRequest(_))
+    ));
+}

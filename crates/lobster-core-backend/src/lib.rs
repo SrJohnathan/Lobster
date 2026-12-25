@@ -58,7 +58,7 @@ pub struct RopeParams {
 /// `Q4_0`, `Q4_K` e `Q6_K`), consumidos diretamente em blocos; as demais
 /// operações exigem tensores densos e retornam [`BackendError::UnsupportedDType`]
 /// para tensores quantizados.
-pub trait Backend {
+pub trait Backend: Send + Sync {
     /// Produto matriz-vetor `output = weight * input`.
     ///
     /// - `weight`: rank 2, forma `[linhas, colunas]`, row-major; aceita F32,

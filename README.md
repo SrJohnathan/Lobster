@@ -17,12 +17,13 @@ com suporte planejado para Windows, Linux e Android.
 | `crates/lobster-core-cpu` | Backend CPU escalar, kernels AVX2/FMA (Q4_K/Q6_K × Q8_K) e pool próprio `SpinPool` |
 | `crates/lobster-llm-gguf` | Leitura GGUF: cabeçalho, metadados, índices e mmap |
 | `crates/lobster-llm-tokenizer` | Tokenizers SentencePiece e BPE GPT-2 a partir dos metadados GGUF |
-| `crates/lobster-llm-models` | Configuração, pesos, KV cache e forward Llama (F32/F16) |
-| `crates/lobster-llm-runtime` | Carregamento, seleção de backend CPU, sessões e geração greedy |
-| `crates/lobster-cli` | CLI `lobster` (`--help`, `--version`, `inspect <arquivo.gguf>`) |
+| `crates/lobster-llm-models` | Configuração, pesos, KV cache e forward Llama (denso/quantizado, incremental e prefill em lote) |
+| `crates/lobster-llm-runtime` | Carregamento, backend CPU, sessões, amostragem, templates de conversa e geração com streaming/cancelamento |
+| `crates/lobster-server` | Servidor HTTP local com API OpenAI-compatible (chat/completions, SSE streaming) |
+| `crates/lobster-cli` | CLI `lobster` (`inspect`, `bench`, `generate`, `chat`) |
 
-Crates planejados para fases seguintes (`lobster-core-wgpu`, `lobster-server`,
-`lobster-ffi`) serão criados quando houver necessidade concreta.
+Crates planejados para fases seguintes (`lobster-core-wgpu`, `lobster-ffi`)
+serão criados quando houver necessidade concreta.
 
 ## Status
 
@@ -55,9 +56,10 @@ Crates planejados para fases seguintes (`lobster-core-wgpu`, `lobster-server`,
 - **Fase 6:** em andamento — runtime com amostragem (temperatura, top-k, top-p,
   min-p, penalidade de repetição, seed determinística), streaming/cancelamento
   por callback, EOS, templates de conversa (`RoleTags`/TinyLlama e `ChatMl`),
-  CLI `lobster generate` e CLI `lobster chat` (one-shot/interativo, histórico
-  multturno). Pendentes: `lobster-server` OpenAI-compatible, sampling extra e
-  Qwen.
+  CLI `lobster generate`/`lobster chat` e `lobster-server` com API
+  OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, SSE streaming,
+  `/v1/models`, `/health`). Pendentes: sampling extra, templates Jinja
+  arbitrários, autenticação e Qwen.
 
 Detalhes em [FASES.md](FASES.md).
 
@@ -70,6 +72,8 @@ cargo run --release -p lobster-cli -- generate caminho/para/modelo.gguf --prompt
 cargo run --release -p lobster-cli -- generate caminho/para/modelo.gguf --prompt "The capital of France is" --max 32 --threads 4 --temp 0.8 --top-k 40 --top-p 0.95 --seed 42
 cargo run --release -p lobster-cli -- chat caminho/para/modelo.gguf --system "You are a helpful assistant" --message "What is the capital of France?" --max 24 --threads 4 --temp 0
 cargo run --release -p lobster-cli -- chat caminho/para/modelo.gguf --max 32 --threads 4 --temp 0.8 --seed 42
+cargo run --release -p lobster-server -- caminho/para/modelo.gguf --port 8080 --threads 4 --context 1024 --model meu-modelo
+# POST http://127.0.0.1:8080/v1/chat/completions (JSON ou stream SSE) e /v1/completions
 ```
 
 ## Código de referência (estudo)
