@@ -4,7 +4,9 @@
 //! (licença MIT), adaptada aos tipos do Lobster. Só é compilada em `x86_64`;
 //! o chamador garante AVX2 e FMA via detecção em runtime.
 
+mod attention;
 mod legacy;
+mod math;
 mod q4_k;
 mod q4_k_8x8;
 mod q4_k_8x8_common;
@@ -15,7 +17,11 @@ mod q6_k_group4;
 
 use std::arch::x86_64::*;
 
+pub(crate) use attention::{
+    attention_batch_f32, attention_batch_pool_f32, attention_f32, attention_pool_f32,
+};
 pub(crate) use legacy::legacy_dot;
+pub(crate) use math::swiglu_f32;
 pub(crate) use q4_k::q4_k_q8_k_avx2;
 pub(crate) use q4_k_8x8::q4_k_8x8_q8_k_avx2;
 pub(crate) use q4_k_8x8_gemm::q4_k_8x8_q8_k_gemm4_avx2;
@@ -31,6 +37,26 @@ pub(crate) fn available() -> bool {
 /// Indica se a CPU suporta AVX2, FMA e F16C (detecção em runtime).
 pub(crate) fn f16c_available() -> bool {
     available() && is_x86_feature_detected!("f16c")
+}
+
+/// Indica se a CPU suporta AVX-VNNI (CPUID.7.1:EAX[4]).
+///
+/// AVX2/FMA/F16C continuam sendo validados pelo despacho de cada kernel;
+/// esta checagem cobre apenas a extensão VNNI.
+pub(crate) fn vnni_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        // SAFETY: CPUID existe em x86_64 e a folha 7 informa a subfolha máxima.
+        #[allow(unused_unsafe)]
+        unsafe {
+            let max = __cpuid(0).eax;
+            if max < 7 {
+                return false;
+            }
+            let leaf = __cpuid_count(7, 0);
+            leaf.eax >= 1 && (__cpuid_count(7, 1).eax & (1 << 4)) != 0
+        }
+    })
 }
 
 /// Converte um F16 little-endian para F32 usando F16C (uma instrução, sem branch).
@@ -57,6 +83,32 @@ pub(super) unsafe fn hsum_float_8(x: __m256) -> f32 {
     res = _mm_add_ps(res, _mm_movehl_ps(res, res));
     res = _mm_add_ss(res, _mm_movehdup_ps(res));
     _mm_cvtss_f32(res)
+}
+
+/// Soma quatro produtos `u8 × i8` por lane e acumula em i32 (`vpdpbusd`).
+///
+/// Usa a forma VEX (AVX-VNNI) via asm, porque o intrínseco estável
+/// `_mm256_dpbusd_epi32` emite a codificação EVEX de AVX512VNNI.
+///
+/// # Safety
+///
+/// Requer CPU com AVX2 e AVX-VNNI (detectados pelo chamador via
+/// [`vnni_available`]).
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn dpbusd(acc: __m256i, weights: __m256i, input: __m256i) -> __m256i {
+    let mut sum = acc;
+    // SAFETY: o chamador verificou AVX-VNNI e o sistema habilitou YMM.
+    unsafe {
+        std::arch::asm!(
+            "{{vex}} vpdpbusd {sum}, {weights}, {input}",
+            sum = inout(ymm_reg) sum,
+            weights = in(ymm_reg) weights,
+            input = in(ymm_reg) input,
+            options(pure, nomem, nostack)
+        );
+    }
+    sum
 }
 
 /// Tabela de shuffles de escalas/mínimos do Q4_K (8 linhas de 32 bytes).

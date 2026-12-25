@@ -104,7 +104,7 @@ pub(crate) fn mat_vec(
     input: &Tensor,
     output: &mut Tensor,
     q8_cached: Option<&[BlockQ8K]>,
-    packed: Option<&RepackedQ4K>,
+    _packed: Option<&RepackedQ4K>,
 ) -> Result<(), BackendError> {
     let matrix = QuantMatrix::new(weight)?;
     let (owned, borrowed) = activations(input);
@@ -115,7 +115,8 @@ pub(crate) fn mat_vec(
         None
     };
     let q8_blocks = q8_cached.or(q8_owned.as_deref());
-    if let (Some(packed), Some(blocks)) = (packed, q8_blocks) {
+    #[cfg(target_arch = "x86_64")]
+    if let (Some(packed), Some(blocks)) = (_packed, q8_blocks) {
         if packed.rows() == matrix.rows && packed.columns() == matrix.cols {
             mat_vec_repacked(packed, blocks, output);
             return Ok(());
@@ -140,7 +141,7 @@ pub(crate) fn mat_vec_parallel(
     output: &mut Tensor,
     pool: &SpinPool,
     q8_cached: Option<&[BlockQ8K]>,
-    packed: Option<&RepackedQ4K>,
+    _packed: Option<&RepackedQ4K>,
 ) -> Result<(), BackendError> {
     let matrix = QuantMatrix::new(weight)?;
     let (owned, borrowed) = activations(input);
@@ -151,7 +152,8 @@ pub(crate) fn mat_vec_parallel(
         None
     };
     let q8_slice = q8_cached.or(q8_owned.as_deref());
-    if let (Some(packed), Some(blocks)) = (packed, q8_slice) {
+    #[cfg(target_arch = "x86_64")]
+    if let (Some(packed), Some(blocks)) = (_packed, q8_slice) {
         if packed.rows() == matrix.rows && packed.columns() == matrix.cols {
             mat_vec_repacked_parallel(packed, blocks, output, pool);
             return Ok(());
@@ -197,6 +199,7 @@ pub(crate) fn mat_vec_parallel(
 ///
 /// O chamador garante AVX2/FMA (repack só é criado nesse caso), forma
 /// compatível e `q8` com um bloco por bloco de coluna.
+#[cfg(target_arch = "x86_64")]
 fn mat_vec_repacked(packed: &RepackedQ4K, q8: &[BlockQ8K], output: &mut Tensor) {
     let blocks = packed.blocks_per_row();
     let q8 = &q8[..blocks];
@@ -214,6 +217,7 @@ fn mat_vec_repacked(packed: &RepackedQ4K, q8: &[BlockQ8K], output: &mut Tensor) 
 }
 
 /// Versão paralela: distribui grupos de 8 linhas no pool sem cópia extra em F32.
+#[cfg(target_arch = "x86_64")]
 fn mat_vec_repacked_parallel(
     packed: &RepackedQ4K,
     q8: &[BlockQ8K],
@@ -261,6 +265,7 @@ fn mat_vec_repacked_parallel(
 }
 
 /// Copia `values` para uma saída densa F32 ou F16 já validada pelo backend.
+#[cfg(target_arch = "x86_64")]
 fn write_rows(values: &[f32], output: &mut Tensor) {
     if let Some(out) = output.as_f32_mut() {
         out.copy_from_slice(values);

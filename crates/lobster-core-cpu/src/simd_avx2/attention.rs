@@ -1,0 +1,199 @@
+//! Atenção GQA/MQA (query única ou em lote) em AVX2/FMA.
+//!
+//! Este módulo distribui tarefas `(token, cabeça)` em série ou no pool; o
+//! kernel de uma cabeça fica em `attention_head.rs`.
+
+#[path = "attention_head.rs"]
+mod head;
+
+use head::compute_task;
+
+use crate::pool::SpinPool;
+use crate::shared_ptr::SharedPtr;
+
+/// Atenção causal em lote `[lote, n_heads, head_dim]` sobre o KV cache.
+///
+/// O token `t` atende às posições `0..start_position + t + 1`. Requer
+/// `n_heads` múltiplo de `n_kv` e dimensões já validadas pelo backend.
+///
+/// # Safety
+///
+/// Requer CPU com AVX2/FMA e que os slices cubram as formas declaradas.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn attention_batch_f32(
+    query: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    output: &mut [f32],
+    batch: usize,
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    capacity: usize,
+    start_position: usize,
+    scale: f32,
+) {
+    let tasks = batch * n_heads;
+    let mut scores = vec![0.0f32; start_position + batch];
+    let out = SharedPtr::new(output.as_mut_ptr());
+    let (q_ptr, k_ptr, v_ptr) = (query.as_ptr(), keys.as_ptr(), values.as_ptr());
+    let score_ptr = scores.as_mut_ptr();
+    // SAFETY: as tarefas são executadas em sequência e cobrem todas as
+    // cabeças de todos os tokens, com escrita disjunta na saída.
+    unsafe {
+        for task in 0..tasks {
+            compute_task(
+                task,
+                q_ptr,
+                k_ptr,
+                v_ptr,
+                &out,
+                n_heads,
+                n_kv,
+                head_dim,
+                capacity,
+                start_position,
+                scale,
+                score_ptr,
+            );
+        }
+    }
+}
+
+/// Versão paralela da atenção em lote: distribui tarefas `(token, cabeça)`
+/// no pool, com um buffer de escores por worker.
+///
+/// # Safety
+///
+/// Requer CPU com AVX2/FMA e que os slices cubram as formas declaradas.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn attention_batch_pool_f32(
+    query: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    output: &mut [f32],
+    batch: usize,
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    capacity: usize,
+    start_position: usize,
+    scale: f32,
+    pool: &SpinPool,
+) {
+    let tasks = batch * n_heads;
+    let max_len = start_position + batch;
+    let threads = pool.threads();
+    let mut scratch = vec![0.0f32; threads * max_len];
+    let scores = SharedPtr::new(scratch.as_mut_ptr());
+    let out = SharedPtr::new(output.as_mut_ptr());
+    pool.execute(|worker| {
+        let chunk = tasks.div_ceil(threads);
+        let start = (worker * chunk).min(tasks);
+        let end = ((worker + 1) * chunk).min(tasks);
+        // SAFETY: cada worker usa apenas sua faixa de escores e escreve nas
+        // saídas das suas tarefas; `pool.execute` garante memória sincronizada.
+        unsafe {
+            let worker_scores = scores.slice_mut(worker * max_len, max_len).as_mut_ptr();
+            for task in start..end {
+                compute_task(
+                    task,
+                    query.as_ptr(),
+                    keys.as_ptr(),
+                    values.as_ptr(),
+                    &out,
+                    n_heads,
+                    n_kv,
+                    head_dim,
+                    capacity,
+                    start_position,
+                    scale,
+                    worker_scores,
+                );
+            }
+        }
+    });
+}
+
+/// Atenção com query única sobre um KV cache preenchido (`seq_len` posições).
+///
+/// # Safety
+///
+/// Requer CPU com AVX2/FMA e que os slices cubram as formas declaradas.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn attention_f32(
+    query: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    output: &mut [f32],
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    capacity: usize,
+    seq_len: usize,
+    scale: f32,
+) {
+    // SAFETY: os mesmos contratos de `attention_batch_f32` com lote unitário.
+    // `start_position = seq_len - 1` faz o token único atender a `0..seq_len`.
+    unsafe {
+        attention_batch_f32(
+            query,
+            keys,
+            values,
+            output,
+            1,
+            n_heads,
+            n_kv,
+            head_dim,
+            capacity,
+            seq_len - 1,
+            scale,
+        );
+    }
+}
+
+/// Versão paralela da atenção com query única sobre `seq_len` posições.
+///
+/// # Safety
+///
+/// Requer CPU com AVX2/FMA e que os slices cubram as formas declaradas.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn attention_pool_f32(
+    query: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    output: &mut [f32],
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    capacity: usize,
+    seq_len: usize,
+    scale: f32,
+    pool: &SpinPool,
+) {
+    // SAFETY: mesmos contratos da versão em lote com lote unitário.
+    unsafe {
+        attention_batch_pool_f32(
+            query,
+            keys,
+            values,
+            output,
+            1,
+            n_heads,
+            n_kv,
+            head_dim,
+            capacity,
+            seq_len - 1,
+            scale,
+            pool,
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "attention_tests.rs"]
+mod tests;

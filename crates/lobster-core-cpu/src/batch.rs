@@ -1,9 +1,11 @@
 //! Validação e despacho das operações em lote (prefill) do backend CPU.
 
 use lobster_core_backend::{BackendError, RopeParams};
+#[cfg(target_arch = "x86_64")]
+use lobster_core_tensor::DType;
 use lobster_core_tensor::Tensor;
 
-use crate::cpu::{CpuBackend, PARALLEL_MIN_WORK};
+use crate::cpu::{CpuBackend, PARALLEL_MIN_WORK, attention_parallel_worth};
 use crate::ops_batch;
 use crate::ops_quant_batch;
 use crate::ops_quant_embed;
@@ -44,6 +46,19 @@ pub(crate) fn mat_mul(
     let work = rows.saturating_mul(cols).saturating_mul(batch);
     let parallel = backend.pool().is_some() && rows >= 2 && work >= PARALLEL_MIN_WORK;
     if weight.dtype().is_quantized() {
+        #[cfg(target_arch = "x86_64")]
+        if weight.dtype() == DType::Q8_0
+            && let Some(blocks) = backend.q8_0_blocks(input, batch, cols)
+        {
+            return crate::q8_0_int::product(
+                weight,
+                &blocks,
+                batch,
+                output,
+                backend.pool().filter(|_| parallel),
+                backend.q8_0_packed(weight).as_deref(),
+            );
+        }
         let q8 = backend.q8_blocks(input, weight.dtype(), batch, cols);
         let q8_slice = q8.as_deref().map(Vec::as_slice);
         let packed = if q8_slice.is_some() {
@@ -200,6 +215,7 @@ pub(crate) fn rope_batch(input: &mut Tensor, params: RopeParams) -> Result<(), B
 
 /// Atenção causal em lote: valida query/keys/values/saída e a janela causal.
 pub(crate) fn attention_batch(
+    backend: &CpuBackend,
     query: &Tensor,
     keys: &Tensor,
     values: &Tensor,
@@ -269,6 +285,10 @@ pub(crate) fn attention_batch(
     expect_dense(keys, OP)?;
     expect_dense(values, OP)?;
     expect_dense(output, OP)?;
-    ops_batch::attention_batch(query, keys, values, start_position, scale, output);
+    let positions = batch.saturating_mul(start_position.saturating_add(batch));
+    let pool = backend
+        .pool()
+        .filter(|_| attention_parallel_worth(n_heads, head_dim, positions));
+    ops_batch::attention_batch(query, keys, values, start_position, scale, output, pool);
     Ok(())
 }

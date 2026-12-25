@@ -73,6 +73,7 @@ pub(crate) struct SpinPool {
     workers: Vec<JoinHandle<()>>,
     dynamic: bool,
     max_chunk: usize,
+    chunks_per_thread: usize,
     caller_idle: Mutex<Option<Instant>>,
 }
 
@@ -94,10 +95,14 @@ impl SpinPool {
     pub(crate) fn new(threads: usize) -> Result<Self, BackendError> {
         let threads = threads.max(1);
         let inner = Arc::new(Inner {
+            // 2 ms de espera ativa cobre as pausas entre operações de um token
+            // e mantém os workers quentes; depois disso eles dormem no condvar.
             spin_duration: std::env::var("LOBSTER_POOL_SPIN_US")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
-                .map_or(Duration::ZERO, |us| Duration::from_micros(us.min(10_000))),
+                .map_or(Duration::from_micros(2_000), |us| {
+                    Duration::from_micros(us.min(10_000))
+                }),
             profile: profile::Profile::from_env(threads),
             generation: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
@@ -131,8 +136,13 @@ impl SpinPool {
             max_chunk: std::env::var("LOBSTER_POOL_CHUNK")
                 .ok()
                 .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(64)
+                .unwrap_or(512)
                 .clamp(1, 4096),
+            chunks_per_thread: std::env::var("LOBSTER_POOL_CHUNKS")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(128)
+                .clamp(1, 1024),
             caller_idle: Mutex::new(None),
         })
     }
@@ -142,8 +152,12 @@ impl SpinPool {
         self.threads
     }
 
-    /// Distribui intervalos disjuntos. No modo dinâmico, cada worker reserva
-    /// pequenos chunks por contador atômico até esgotar o trabalho.
+    /// Distribui intervalos disjuntos com escalonamento guiado.
+    ///
+    /// No modo dinâmico, o tamanho do chunk parte de `restante / (4 * threads)`
+    /// (streaming longo e eficiente) e decai até `grain` conforme o trabalho
+    /// acaba, reduzindo a cauda da barreira. A reserva usa CAS para permitir
+    /// chunks de tamanho variável sem `fetch_add`.
     pub(crate) fn for_each_range<F>(&self, total: usize, task: F)
     where
         F: Fn(std::ops::Range<usize>) + Sync,
@@ -151,8 +165,9 @@ impl SpinPool {
         let next = AtomicUsize::new(0);
         let fixed = total.div_ceil(self.threads);
         let grain = total
-            .div_ceil(self.threads.saturating_mul(8))
+            .div_ceil(self.threads.saturating_mul(self.chunks_per_thread))
             .clamp(1, self.max_chunk);
+        let share = self.threads.saturating_mul(4).max(1);
         self.execute(|worker| {
             // Reserva espaço para a última tentativa de cada worker sem wraparound.
             if self.dynamic
@@ -161,11 +176,19 @@ impl SpinPool {
                     .is_some()
             {
                 loop {
-                    let start = next.fetch_add(grain, Ordering::Relaxed);
-                    if start >= total {
+                    let current = next.load(Ordering::Relaxed);
+                    if current >= total {
                         break;
                     }
-                    task(start..start.saturating_add(grain).min(total));
+                    let remaining = total - current;
+                    let chunk = (remaining / share).max(grain).min(self.max_chunk);
+                    let end = current.saturating_add(chunk).min(total);
+                    if next
+                        .compare_exchange_weak(current, end, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        task(current..end);
+                    }
                 }
             } else {
                 let start = worker.saturating_mul(fixed).min(total);

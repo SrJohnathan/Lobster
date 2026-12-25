@@ -15,7 +15,7 @@ de GPU. A validação de cada plataforma ainda está em andamento.
 - Inferência Llama e Qwen2, com suporte inicial ao Gemma 4 E2B denso.
 - Geração de texto, chat, amostragem e streaming.
 - Entrada visual inicial para Gemma 4 E2B e LLaVA 1.5 com mmproj compatível.
-- CPU com caminhos escalares e SIMD, incluindo AVX2/FMA e F16C quando disponíveis.
+- CPU com caminhos escalares e SIMD (AVX2/FMA/F16C e AVX-VNNI opcional): Q8_0 inteiro com repack 8×8 e GEMM de 4 tokens, K-quants com Q8_K, atenção e SwiGLU vetorizados e pool próprio.
 - Backends opcionais Vulkan e WGPU, CLI e servidor HTTP compatível com a API OpenAI.
 
 Os formatos, arquiteturas e backends têm níveis diferentes de validação.
@@ -27,6 +27,7 @@ Consulte [Gemma 4](docs/gemma4.md), [LLaVA](docs/llava.md) e
 - [Plano do projeto](Plano%20Lobster%20-%20motor%20de%20infer%C3%AAncia%20GGUF%20em%20Rust%20puro.md)
 - [Fases](FASES.md) e [recursos futuros](FUTURO.md)
 - [Desempenho em CPU](docs/roadmap-desempenho-cpu.md)
+- [Diagnóstico e resolução do Q8_0 em CPU](docs/q8-llama-gap.md)
 - [Teste de afinidade no i5-13400F](docs/benchmark-afinidade-cpu.md)
 - [Regras de contribuição](AGENTS.md)
 
@@ -37,7 +38,7 @@ Consulte [Gemma 4](docs/gemma4.md), [LLaVA](docs/llava.md) e
 | `crates/lobster-core-quant` | Blocos quantizados Q8_0/Q4_0/Q4_K/Q6_K, dequantização e quantizadores de referência |
 | `crates/lobster-core-tensor` | Tensor contíguo F32/F16 e quantizado, `Shape`, `F16` e erros |
 | `crates/lobster-core-backend` | Contrato neutro de backend e execução de operações |
-| `crates/lobster-core-cpu` | Backend CPU escalar, kernels AVX2/FMA (Q4_K/Q6_K × Q8_K) e pool próprio `SpinPool` |
+| `crates/lobster-core-cpu` | Backend CPU escalar, kernels AVX2/FMA (Q8_0, Q4_0, Q4_K/Q6_K × Q8_K), atenção/SwiGLU vetorizados e pool próprio `SpinPool` |
 | `crates/lobster-core-vulkan` | Backend GPU Vulkan 1.0 via `ash`, com shaders WGSL traduzidos para SPIR-V em tempo de build |
 | `crates/lobster-core-wgpu` | Backend GPU WGPU (`wgpu 27`, Vulkan/DX12), com WGSL compilado pelo próprio WGPU |
 | `crates/lobster-llm-gguf` | Leitura GGUF: cabeçalho, metadados, índices e mmap |
@@ -58,10 +59,23 @@ obrigatória. A paridade numérica e o desempenho são verificados por formato,
 modelo e backend. A comparação com llama.cpp depende da configuração e do
 hardware utilizados.
 
-Há um experimento AVX-VNNI para produtos Q6_K × Q8_K. Ele fica desativado
-por padrão porque o microbenchmark local favoreceu AVX2. Para experimentá-lo,
-defina `LOBSTER_CPU_VNNI=1` antes de iniciar o processo. O fallback permanece
-ativo em CPUs sem suporte.
+Em `x86_64` com AVX2/FMA, pesos Q8_0 usam por padrão o produto inteiro
+(ativações quantizadas em Q8_0, como o llama.cpp), com repack 8×8 preparado
+na carga e GEMM de 4 tokens no prefill; AVX-VNNI é usado quando disponível.
+Isso difere ~1,4% nos logits do caminho F32 exato e adiciona uma cópia
+privada dos pesos Q8_0 em RAM (metade da RAM disponível é o orçamento
+padrão; modelos grandes ficam sem repack automaticamente). Para voltar ao
+caminho F32 use `LOBSTER_Q8_0_INTEGER=0`; para desligar o repack use
+`LOBSTER_Q8_0_REPACK=0` ou `LOBSTER_Q8_0_REPACK_MAX_MB=0`; para ajustar o
+orçamento use `LOBSTER_Q8_0_REPACK_MAX_MB=<MiB>`; para desligar VNNI use
+`LOBSTER_Q8_0_VNNI=0`. O fallback permanece ativo em CPUs sem AVX2.
+Detalhes e medições (com llama.cpp compilado com AVX-VNNI) em
+[docs/q8-llama-gap.md](docs/q8-llama-gap.md) e
+[docs/q8-0-integer.md](docs/q8-0-integer.md).
+
+Há também um experimento AVX-VNNI para produtos Q6_K × Q8_K. Ele fica
+desativado por padrão porque o microbenchmark local favoreceu AVX2. Para
+experimentá-lo, defina `LOBSTER_CPU_VNNI=1` antes de iniciar o processo.
 
 ## Uso rápido
 

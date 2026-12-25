@@ -145,7 +145,7 @@ Pendências:
 
 ## Fase 4 — CPU SIMD e multithread
 
-**Status:** Parcial — AVX2/FMA, multithread (pool próprio), prefill em lote, kernels bloqueados de 4 tokens e carga zero-copy concluídos e medidos; NEON e layouts intercalados pendentes
+**Status:** Parcial — AVX2/FMA, multithread (pool próprio), prefill em lote, kernels bloqueados de 4 tokens, carga zero-copy, Q8_0 inteiro com repack 8×8/GEMM de 4 tokens e atenção/SwiGLU vetorizados concluídos e medidos; NEON, repack Q6_K_8 e kernels Q4_0 pendentes
 
 Entregas concluídas:
 
@@ -172,14 +172,19 @@ Entregas concluídas:
   | llama.cpp `b1-0fd7adf`, 8 threads (prompt 17/n 9) | ~140–169 | ~32,4–37,0 |
 
   Os números escalares foram medidos antes do SIMD (prompt 8/gen 4); os de AVX2 com prompt 16/gen 8 (3 execuções; houve variação de ~10–20% entre execuções neste ambiente, inclusive no llama.cpp, que roda junto com aplicativos de fundo do usuário). As linhas de AVX2/SpinPool foram medidas antes da carga zero-copy (pesos copiados) e com o ambiente mais ocioso; depois, com o emulador Android HD-Player consumindo ~2,4 núcleos em segundo plano, tanto o Lobster quanto o llama.cpp oscilaram bastante (o modo copiado caiu para ~31–34 tok/s de prefill e ~13–18 tok/s de decode). O llama.cpp foi compilado localmente com MSVC 2022 + NMake (AVX2/OpenMP, `-ngl 0`, `-t 4/8`, `--temp 0`, `-no-cnv`). Com o SpinPool o custo de sincronização caiu de ~70 µs para ~1–5 µs por chamada (microbenchmark: 256×2048 em 4 threads caiu de ~96 µs para ~25 µs; 2048×2048 de ~174 µs para ~71 µs). Em 4–6 threads o decode ficou em ~29,1–29,7 tok/s (~87–93% do llama.cpp em 4 threads) e o prefill em ~98,9–110,0 tok/s (~77–85% do llama.cpp em 4 threads); acima de 6 threads o ganho some (núcleos P/E e contenção da espera ativa). A diferença restante vem de repack/layouts intercalados e kernels de decode. Microbenchmarks: `mat_vec` Q4_K ~19–21 GB/s e Q6_K ~14 GB/s em 4 threads.
-- [x] Validação: `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace` (156 aprovados + 6 opt-in ignorados) e `cargo check --workspace --target aarch64-linux-android` aprovados localmente.
+- [x] Q8_0 inteiro como padrão em `x86_64` com AVX2/FMA (`LOBSTER_Q8_0_INTEGER=0` volta ao F32): quantização de ativações em Q8_0 escalar e AVX2 (`q8_0_quant.rs`, blocos idênticos), produto inteiro por linha (`q8_0_kernel.rs`), repack 8×8 preparado em paralelo na carga (`q8_0_repack.rs`, `LOBSTER_Q8_0_REPACK=0` desliga) e GEMM 8 linhas × 4 tokens com AVX-VNNI (`vpdpbusd` em asm VEX, `LOBSTER_Q8_0_VNNI=0` desliga) e fallback AVX2/FMA (`q8_0_gemm4.rs`). O repack ocupa os mesmos bytes do peso original (~1,1 GB no TinyLlama Q8_0, medido: working set 1064 → 2116 MB e memória privada 14 → 1065 MB) e leva ~0,33–0,38 s na carga. Para limitar o custo em modelos grandes, o repack respeita um orçamento de memória (padrão: metade da RAM disponível via `GlobalMemoryStatusEx`/`/proc/meminfo`; `LOBSTER_Q8_0_REPACK_MAX_MB` sobrescreve; decisão tudo-ou-nada na carga); no Android/aarch64 o módulo não é compilado.
+- [x] Atenção e SwiGLU vetorizados em AVX2/FMA (`simd_avx2/attention*.rs`, `math.rs`): `exp` polinomial (erro relativo ~2,5e-7), softmax e soma de `values` vetorizadas; atenção paralela por cabeças no pool acima de 100 mil produtos. Decode da atenção caiu de ~314 µs para ~40 µs por chamada (e ~23 µs com o pool no contexto 256); `attention_batch` de ~1,4 ms para ~65–90 µs; `swiglu` de ~19,8 µs para ~4–5 µs.
+- [x] Pool: escalonamento guiado (chunks grandes no início, pequenos no fim), spin padrão de 2 ms (`LOBSTER_POOL_SPIN_US=0` desliga), 128 chunks por thread e teto de 512 grupos (`LOBSTER_POOL_CHUNKS`/`LOBSTER_POOL_CHUNK`).
+- [x] Benchmark Q8_0 (TinyLlama 1.1B Q8_0, i5-13400F, 6 threads, prompt 32/geração 128/contexto 256, 5 rodadas intercaladas, 25/12/2026) com llama.cpp `0fd7adf` recompilado com **AVX-VNNI** (`system_info` confirma `AVX_VNNI = 1`; o build anterior sem VNNI dava 114,8 tok/s de prefill e foi descartado): Lobster 290,6 tok/s de prefill e 19,46 de decode contra 128,4 e 20,31 do llama.cpp `--repack 1` (prefill 2,26× mais rápido; decode dentro da variação; Lobster forçado em AVX2 sem VNNI: 186,2 de prefill). Em 4 threads: 245,1/20,53 contra 113,3/21,06. Em contexto 1024 (prompt 512/geração 64): 297,6/20,18 contra 130,2/19,68. Números absolutos variam entre janelas; consulte [docs/q8-llama-gap.md](docs/q8-llama-gap.md).
+- [x] Validação: `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace` e `cargo check --workspace --target aarch64-linux-android` aprovados localmente; testes opt-in de paridade (`llamacpp_parity` com referência regerada com `-ctk f32 -ctv f32 -fa off -t 1`: `rel_l2 = 0,0206`, `cosine = 0,99979`, top-1 idêntico; o próprio llama.cpp varia 0,0195–0,0209 entre FA on/off e KV F32/F16 neste modelo, então o teste usa `rel_l2 < 0,03` e `cosine > 0,9995` com essa justificativa registrada; a precisão dos kernels fica nos testes unitários contra referências escalares, 1e-4 a 2e-5; `tinyllama` com os 8 tokens greedy idênticos ao llama.cpp).
 
 Pendências:
 
 - [ ] NEON (aarch64): não implementado nem executado neste ambiente (sem hardware ARM/qemu); o target Android compila com o fallback escalar. Validar em aparelho real na Fase 5.
 - [x] Repack Q4_K 8×8 AVX2 na carga (layout `block_q4_Kx8` do llama.cpp), com kernels GEMV e GEMM de 4 tokens; cópia repackada ocupa os mesmos bytes do peso original (~455 MB no TinyLlama Q4_K_M).
 - [ ] Repack Q6_K 8×8 (`Q6_K_8` do llama.cpp), pendente até o perfil justificar.
-- [ ] Kernels AVX2 dedicados para Q8_0/Q4_0 (hoje escalares; TinyLlama Q4_K_M não os usa).
+- [x] Kernels AVX2 dedicados para Q8_0 (inteiro, repack 8×8, GEMM de 4 tokens e VNNI).
+- [ ] Kernels AVX2 dedicados para Q4_0 (hoje usa `legacy_dot` F32; TinyLlama Q4_K_M não o usa).
 - [ ] Benchmarks adicionais em hardware mais limitado (ARM/Android e outro desktop) e em ambiente ocioso (o emulador Android em segundo plano adiciona ~2,4 núcleos de carga e grande variância).
 
 ## Fase 5 — Android ARM64

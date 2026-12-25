@@ -178,3 +178,84 @@ fn add_bias_em_vetor_e_em_lote() {
         .expect("lote F16");
     assert_close(&batch16.to_f32(), &[1.5, 1.0, 5.0, -0.5, -3.0, -1.0], 2e-3);
 }
+
+// Dados pseudoaleatórios determinísticos para tensores de atenção.
+fn pseudo(seed: u64, count: usize) -> Vec<f32> {
+    let mut state = seed;
+    (0..count)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let unit = ((state >> 40) as u32) as f32 / (1u32 << 24) as f32;
+            unit * 2.0 - 1.0
+        })
+        .collect()
+}
+
+#[test]
+fn attention_paralela_concorda_com_serial() {
+    // Trabalho acima do limiar (32 cabeças × 64 × 280 > 500 mil).
+    let (n_heads, n_kv, head_dim, capacity, seq_len) = (32, 4, 64, 300, 280);
+    let query = t32(&[n_heads, head_dim], &pseudo(0x11, n_heads * head_dim));
+    let keys = t32(
+        &[n_kv, capacity, head_dim],
+        &pseudo(0x22, n_kv * capacity * head_dim),
+    );
+    let values = t32(
+        &[n_kv, capacity, head_dim],
+        &pseudo(0x33, n_kv * capacity * head_dim),
+    );
+    let mut serial = Tensor::zeros_f32(Shape::new(vec![n_heads, head_dim])).expect("saída");
+    let mut parallel = Tensor::zeros_f32(Shape::new(vec![n_heads, head_dim])).expect("saída");
+    let scale = 0.125;
+    CpuBackend::default()
+        .attention(&query, &keys, &values, seq_len, scale, &mut serial)
+        .expect("serial");
+    CpuBackend::with_threads(4)
+        .expect("pool")
+        .attention(&query, &keys, &values, seq_len, scale, &mut parallel)
+        .expect("paralela");
+    assert_close(
+        parallel.as_f32().expect("F32"),
+        serial.as_f32().expect("F32"),
+        1e-5,
+    );
+
+    // Lote com trabalho suficiente: 4 tokens × 32 cabeças × posições até 204.
+    let (batch, start) = (4usize, 200usize);
+    let batch_query = t32(
+        &[batch, n_heads, head_dim],
+        &pseudo(0x44, batch * n_heads * head_dim),
+    );
+    let mut serial_batch =
+        Tensor::zeros_f32(Shape::new(vec![batch, n_heads, head_dim])).expect("saída");
+    let mut parallel_batch =
+        Tensor::zeros_f32(Shape::new(vec![batch, n_heads, head_dim])).expect("saída");
+    CpuBackend::default()
+        .attention_batch(
+            &batch_query,
+            &keys,
+            &values,
+            start,
+            scale,
+            &mut serial_batch,
+        )
+        .expect("serial em lote");
+    CpuBackend::with_threads(4)
+        .expect("pool")
+        .attention_batch(
+            &batch_query,
+            &keys,
+            &values,
+            start,
+            scale,
+            &mut parallel_batch,
+        )
+        .expect("paralela em lote");
+    assert_close(
+        parallel_batch.as_f32().expect("F32"),
+        serial_batch.as_f32().expect("F32"),
+        1e-5,
+    );
+}

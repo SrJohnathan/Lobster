@@ -5,6 +5,8 @@ use lobster_core_cpu::CpuBackend;
 use lobster_core_quant::{q4_0, q4_k, q6_k, q8_0};
 use lobster_core_tensor::{DType, F16, Shape, Tensor};
 
+mod common;
+
 const FORMATS: [DType; 4] = [DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q6_K];
 
 /// Quantiza valores row-major no formato pedido.
@@ -57,8 +59,8 @@ fn values(seed: u64, count: usize) -> Vec<f32> {
 /// Tolerância relativa do mat_vec quantizado contra o denso.
 ///
 /// Em `x86_64` com AVX2, Q4_K/Q6_K usam ativações Q8_K (como o llama.cpp),
-/// introduzindo erro de quantização de ~1% nos produtos; os demais formatos
-/// e CPUs sem AVX2 usam a decodificação F32 exata.
+/// introduzindo erro de quantização nos produtos. Q8_0 experimental usa
+/// a ativação reconstruída em `reference_input` para comparação exata.
 fn tolerance(dtype: DType) -> f32 {
     if matches!(dtype, DType::Q4_K | DType::Q6_K) {
         0.02
@@ -86,7 +88,9 @@ fn mat_vec_quantizado_bate_com_denso() {
         let cols = dtype.block_values() * 2;
         let (quantized, dense) = pair(dtype, rows, cols, 0xABCD_1234);
         let input_data = values(0x5555, cols);
+        let reference = common::reference_input(dtype, &input_data);
         let input = Tensor::from_f32(Shape::new(vec![cols]), input_data).expect("entrada");
+        let reference = Tensor::from_f32(Shape::new(vec![cols]), reference).expect("referência");
 
         let mut out_quant = Tensor::zeros_f32(Shape::new(vec![rows])).expect("saída");
         let mut out_dense = Tensor::zeros_f32(Shape::new(vec![rows])).expect("saída");
@@ -94,7 +98,7 @@ fn mat_vec_quantizado_bate_com_denso() {
             .mat_vec(&quantized, &input, &mut out_quant)
             .unwrap_or_else(|err| panic!("{}: {err}", dtype.as_str()));
         backend
-            .mat_vec(&dense, &input, &mut out_dense)
+            .mat_vec(&dense, &reference, &mut out_dense)
             .expect("mat_vec denso");
 
         assert_close(
@@ -117,6 +121,8 @@ fn mat_vec_quantizado_com_entrada_e_saida_f16() {
             .map(F16::from_f32)
             .collect();
         let input = Tensor::from_f16(Shape::new(vec![cols]), input_data).expect("entrada F16");
+        let reference = common::reference_input(dtype, &input.to_f32());
+        let reference = Tensor::from_f32(Shape::new(vec![cols]), reference).expect("referência");
 
         let mut out_quant = Tensor::zeros_f16(Shape::new(vec![rows])).expect("saída F16");
         let mut out_dense = Tensor::zeros_f16(Shape::new(vec![rows])).expect("saída F16");
@@ -124,7 +130,7 @@ fn mat_vec_quantizado_com_entrada_e_saida_f16() {
             .mat_vec(&quantized, &input, &mut out_quant)
             .unwrap_or_else(|err| panic!("{}: {err}", dtype.as_str()));
         backend
-            .mat_vec(&dense, &input, &mut out_dense)
+            .mat_vec(&dense, &reference, &mut out_dense)
             .expect("mat_vec denso");
 
         assert_close(

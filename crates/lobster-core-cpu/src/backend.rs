@@ -4,7 +4,7 @@ use lobster_core_backend::{Backend, BackendError, RopeParams};
 use lobster_core_tensor::Tensor;
 
 use crate::batch;
-use crate::cpu::{CpuBackend, parallel_worth};
+use crate::cpu::{CpuBackend, attention_parallel_worth, parallel_worth};
 use crate::ops;
 use crate::ops_quant;
 use crate::ops_quant_embed;
@@ -19,6 +19,25 @@ impl Backend for CpuBackend {
         input: &Tensor,
         products: &mut [(&Tensor, &mut Tensor)],
     ) -> Result<(), BackendError> {
+        #[cfg(target_arch = "x86_64")]
+        if crate::projection_group::eligible(self, input, products)
+            && products
+                .iter()
+                .any(|(w, _)| w.dtype() == lobster_core_tensor::DType::Q8_0)
+            && let Some(blocks) = self.q8_0_blocks(input, 1, input.shape().dims()[0])
+        {
+            if products
+                .iter()
+                .all(|(w, _)| w.dtype() == lobster_core_tensor::DType::Q8_0)
+            {
+                return crate::q8_0_int::group(self, products, &blocks);
+            }
+            // Projeções mistas reutilizam o cache de ativação por chamada.
+            for (weight, output) in products {
+                self.mat_vec(weight, input, output)?;
+            }
+            return Ok(());
+        }
         if crate::projection_group::eligible(self, input, products) {
             return crate::projection_group::execute(self, input, products);
         }
@@ -45,6 +64,20 @@ impl Backend for CpuBackend {
         expect_dense(input, OP)?;
         expect_dense(output, OP)?;
         if weight.dtype().is_quantized() {
+            #[cfg(target_arch = "x86_64")]
+            if weight.dtype() == lobster_core_tensor::DType::Q8_0
+                && let Some(blocks) = self.q8_0_blocks(input, 1, cols)
+            {
+                let pool = self.pool().filter(|_| parallel_worth(rows, cols));
+                return crate::q8_0_int::product(
+                    weight,
+                    &blocks,
+                    1,
+                    output,
+                    pool,
+                    self.q8_0_packed(weight).as_deref(),
+                );
+            }
             let q8 = self.q8_blocks(input, weight.dtype(), 1, cols);
             let q8_slice = q8.as_deref().map(Vec::as_slice);
             let packed = if q8_slice.is_some() {
@@ -114,7 +147,7 @@ impl Backend for CpuBackend {
         scale: f32,
         output: &mut Tensor,
     ) -> Result<(), BackendError> {
-        batch::attention_batch(query, keys, values, start_position, scale, output)
+        batch::attention_batch(self, query, keys, values, start_position, scale, output)
     }
 
     fn rms_norm(
@@ -221,7 +254,10 @@ impl Backend for CpuBackend {
         expect_dense(keys, OP)?;
         expect_dense(values, OP)?;
         expect_dense(output, OP)?;
-        ops::attention(query, keys, values, seq_len, scale, output);
+        let pool = self
+            .pool()
+            .filter(|_| attention_parallel_worth(n_heads, head_dim, seq_len));
+        ops::attention(query, keys, values, seq_len, scale, output, pool);
         Ok(())
     }
 
@@ -278,6 +314,26 @@ impl Backend for CpuBackend {
             // O repack é opcional: formas inelegíveis continuam no caminho
             // original sem erro.
             let _ = self.repacked_q4k(weight);
+        }
+        // Q8_0 elegível é repackado aqui para sair do primeiro prefill. A
+        // decisão é tudo-ou-nada pelo orçamento de memória: se o total não
+        // couber, todos os pesos seguem no produto inteiro por linha, sem
+        // cópia extra.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut total = 0usize;
+            for weight in weights {
+                if let Some(bytes) = self.q8_0_repack_bytes(weight) {
+                    total = total.saturating_add(bytes);
+                }
+            }
+            if self.q8_0_repack_fits(total) {
+                for weight in weights {
+                    let _ = self.q8_0_packed(weight);
+                }
+            } else {
+                self.q8_0_deny_repack();
+            }
         }
         Ok(())
     }

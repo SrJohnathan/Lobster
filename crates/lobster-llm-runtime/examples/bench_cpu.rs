@@ -201,14 +201,19 @@ impl Backend for TimingBackend<'_> {
     }
 }
 
-/// Nome da medição de produto, separado pelo tipo do peso.
+/// Nome da medição de produto, separado pelo tipo e forma do peso.
 fn mat_op(kind: &'static str, weight: &Tensor) -> &'static str {
     match (kind, weight.dtype()) {
         ("mat_vec", lobster_core_tensor::DType::Q4_K) => "mat_vec_q4k",
         ("mat_vec", lobster_core_tensor::DType::Q6_K) => "mat_vec_q6k",
         ("mat_mul", lobster_core_tensor::DType::Q4_K) => "mat_mul_q4k",
         ("mat_mul", lobster_core_tensor::DType::Q6_K) => "mat_mul_q6k",
-        ("mat_vec", _) => "mat_vec_other",
+        ("mat_vec", _) => match weight.shape().dims() {
+            [32000, 2048] => "mat_vec_output",
+            [2048, 5632] => "mat_vec_down",
+            [2048, 2048] => "mat_vec_o",
+            _ => "mat_vec_other",
+        },
         _ => "mat_mul_other",
     }
 }

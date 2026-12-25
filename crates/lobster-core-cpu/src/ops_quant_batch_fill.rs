@@ -3,11 +3,13 @@
 
 use crate::ops_quant::dot_row_with;
 use crate::q8k::BlockQ8K;
+#[cfg(target_arch = "x86_64")]
 use crate::repack_cache::RepackedQ4K;
 use crate::shared_ptr::SharedPtr;
 use lobster_core_tensor::{DType, F16, Tensor};
 
 /// Escreve os resultados do grupo 8×8 direto em `out[t * rows + group * 8..]`.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn fill_group_direct(
     packed: &RepackedQ4K,
     group: usize,
@@ -26,6 +28,7 @@ pub(crate) fn fill_group_direct(
 /// # Safety
 /// O chamador garante que `[group * 8, group * 8 + 8)` em cada token é exclusivo
 /// deste worker e está dentro da alocação de `base` (`batch * rows`).
+#[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn fill_group_direct_ptr(
     packed: &RepackedQ4K,
     group: usize,
@@ -47,6 +50,7 @@ pub(crate) unsafe fn fill_group_direct_ptr(
 }
 
 /// Preenche `slots[row * batch + t]` para saída F16 (caminho de fallback).
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn fill_group_temp(
     packed: &RepackedQ4K,
     group: usize,
@@ -71,6 +75,7 @@ pub(crate) fn fill_group_temp(
 ///
 /// # Safety
 /// O chamador garante AVX2+FMA (garantido pelo repack) e segurança de `emit`.
+#[cfg(target_arch = "x86_64")]
 unsafe fn for_each_group_chunk(
     packed: &RepackedQ4K,
     group: usize,

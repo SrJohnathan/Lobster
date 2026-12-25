@@ -5,7 +5,9 @@ use std::arch::x86_64::*;
 use lobster_core_quant::q6_k;
 
 use crate::q8k::{BlockQ8K, read_f16};
-use crate::simd_avx2::{K6_SHUFFLE, f16c_available, hsum_float_8, read_f16_f16c};
+use crate::simd_avx2::{
+    K6_SHUFFLE, dpbusd, f16c_available, hsum_float_8, read_f16_f16c, vnni_available,
+};
 
 /// Carrega a máscara de shuffle das escalas do grupo `index`.
 #[inline]
@@ -39,24 +41,6 @@ pub(crate) unsafe fn q6_k_q8_k_avx2(row: &[u8], q8: &[BlockQ8K]) -> f32 {
     }
 }
 
-// CPUID.7.1:EAX[4] indica AVX-VNNI. AVX2/FMA/F16C já foram
-// validados pelo despacho, incluindo o suporte do sistema aos registradores YMM.
-fn vnni_available() -> bool {
-    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        // SAFETY: CPUID é disponível em x86_64 e a folha 7 informa a subfolha máxima.
-        #[allow(unused_unsafe)]
-        unsafe {
-            let max = __cpuid(0).eax;
-            if max < 7 {
-                return false;
-            }
-            let leaf = __cpuid_count(7, 0);
-            leaf.eax >= 1 && (__cpuid_count(7, 1).eax & (1 << 4)) != 0
-        }
-    })
-}
-
 // O caminho experimental é opt-in até demonstrar ganho em modelos reais.
 fn vnni_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -71,19 +55,8 @@ fn vnni_enabled() -> bool {
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn dot_vnni(quants: __m256i, input: __m256i) -> __m256i {
-    let mut sum = _mm256_setzero_si256();
-    // SAFETY: o chamador verificou AVX-VNNI e o sistema habilitou YMM.
-    // A forma VEX mantém compatibilidade com Rust 1.85 sem intrínsecos novos.
-    unsafe {
-        std::arch::asm!(
-            "{{vex}} vpdpbusd {sum}, {quants}, {input}",
-            sum = inout(ymm_reg) sum,
-            quants = in(ymm_reg) quants,
-            input = in(ymm_reg) input,
-            options(pure, nomem, nostack)
-        );
-    }
-    sum
+    // SAFETY: o chamador verificou AVX-VNNI.
+    unsafe { dpbusd(_mm256_setzero_si256(), quants, input) }
 }
 
 // Cada vetor contém dois grupos de 16 valores, com escalas i8 distintas.

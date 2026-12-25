@@ -37,6 +37,8 @@ pub struct CpuBackend {
     threads: usize,
     pool: Option<Arc<SpinPool>>,
     q8_cache: Arc<Q8Cache>,
+    #[cfg(target_arch = "x86_64")]
+    q8_0_cache: Arc<crate::q8_0_int::Cache>,
     repack_cache: Arc<RepackCache>,
 }
 
@@ -53,6 +55,8 @@ impl CpuBackend {
                 threads: 1,
                 pool: None,
                 q8_cache: Arc::new(Q8Cache::new()),
+                #[cfg(target_arch = "x86_64")]
+                q8_0_cache: Arc::new(crate::q8_0_int::Cache::new()),
                 repack_cache: Arc::new(RepackCache::new()),
             });
         }
@@ -61,6 +65,8 @@ impl CpuBackend {
             threads,
             pool: Some(Arc::new(pool)),
             q8_cache: Arc::new(Q8Cache::new()),
+            #[cfg(target_arch = "x86_64")]
+            q8_0_cache: Arc::new(crate::q8_0_int::Cache::new()),
             repack_cache: Arc::new(RepackCache::new()),
         })
     }
@@ -74,6 +80,42 @@ impl CpuBackend {
         cols: usize,
     ) -> Option<Arc<Vec<crate::q8k::BlockQ8K>>> {
         self.q8_cache.blocks(input, dtype, batch, cols)
+    }
+
+    /// Prepara ativações Q8_0 para o caminho inteiro experimental.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn q8_0_blocks(
+        &self,
+        input: &Tensor,
+        batch: usize,
+        cols: usize,
+    ) -> Option<Arc<Vec<crate::q8_0_int::Block>>> {
+        self.q8_0_cache.blocks(input, batch, cols)
+    }
+
+    /// Retorna a cópia repackada Q8_0 (8×8), preparando-a na primeira chamada
+    /// com o pool do backend quando disponível.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn q8_0_packed(&self, weight: &Tensor) -> Option<Arc<crate::q8_0_int::Packed>> {
+        self.q8_0_cache.packed(weight, self.pool())
+    }
+
+    /// Bytes da cópia repackada Q8_0 quando o peso é elegível ao layout 8×8.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn q8_0_repack_bytes(&self, weight: &Tensor) -> Option<usize> {
+        self.q8_0_cache.eligible_bytes(weight)
+    }
+
+    /// Indica se o total de pesos Q8_0 elegíveis cabe no orçamento do repack.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn q8_0_repack_fits(&self, total_bytes: usize) -> bool {
+        self.q8_0_cache.repack_fits(total_bytes)
+    }
+
+    /// Bloqueia o repack Q8_0 após a carga decidir que o total não cabe.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn q8_0_deny_repack(&self) {
+        self.q8_0_cache.deny_repack();
     }
 
     /// Retorna o peso Q4_K repackado em 8×8, quando o kernel AVX2 está
@@ -110,6 +152,8 @@ impl Default for CpuBackend {
             threads: 1,
             pool: None,
             q8_cache: Arc::new(Q8Cache::new()),
+            #[cfg(target_arch = "x86_64")]
+            q8_0_cache: Arc::new(crate::q8_0_int::Cache::new()),
             repack_cache: Arc::new(RepackCache::new()),
         }
     }
@@ -138,4 +182,15 @@ pub(crate) fn repack_available() -> bool {
 /// Indica se o tamanho da matriz justifica o caminho paralelo.
 pub(crate) fn parallel_worth(rows: usize, cols: usize) -> bool {
     rows >= 2 && rows.saturating_mul(cols) >= PARALLEL_MIN_WORK
+}
+
+/// Trabalho mínimo (cabeças × dimensão × posições) para paralelizar atenção.
+///
+/// Abaixo disso o custo de despacho do pool supera o ganho; com contexto
+/// longo a atenção cresce linearmente e passa a valer a pena.
+pub(crate) const ATTENTION_PARALLEL_MIN_WORK: usize = 100_000;
+
+/// Indica se a atenção tem trabalho suficiente para o pool.
+pub(crate) fn attention_parallel_worth(n_heads: usize, head_dim: usize, positions: usize) -> bool {
+    n_heads.saturating_mul(head_dim).saturating_mul(positions) >= ATTENTION_PARALLEL_MIN_WORK
 }

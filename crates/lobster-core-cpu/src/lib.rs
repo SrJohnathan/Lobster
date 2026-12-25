@@ -13,6 +13,7 @@ mod cpu;
 mod dense_batch;
 #[cfg(target_arch = "x86_64")]
 mod dense_simd;
+mod memory;
 mod ops;
 mod ops_batch;
 mod ops_f32;
@@ -23,6 +24,8 @@ mod ops_quant_embed;
 mod pool;
 mod projection_group;
 mod q4_k_8x8;
+#[cfg(target_arch = "x86_64")]
+mod q8_0_int;
 mod q8_cache;
 mod q8k;
 #[cfg(test)]

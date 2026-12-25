@@ -8,6 +8,7 @@ use lobster_core_tensor::Tensor;
 
 use crate::ops;
 use crate::ops_f32;
+use crate::pool::SpinPool;
 use crate::slice::{Slice, SliceMut};
 
 /// Produto matriz-matriz denso `Y[t] = W * X[t]` para `T` tokens.
@@ -88,8 +89,9 @@ pub(crate) fn attention_batch(
     start_position: usize,
     scale: f32,
     output: &mut Tensor,
+    pool: Option<&SpinPool>,
 ) {
-    if ops_f32::attention_batch(query, keys, values, start_position, scale, output) {
+    if ops_f32::attention_batch(query, keys, values, start_position, scale, output, pool) {
         return;
     }
     let q_dims = query.shape().dims();

@@ -1,10 +1,9 @@
 //! Produto matriz-matriz em lote para pesos quantizados.
 
 use crate::ops_quant::{QuantMatrix, activations, use_q8k_kernel};
-use crate::ops_quant_batch_fill::{
-    fill_group_direct, fill_group_direct_ptr, fill_group_temp, fill_row_direct, fill_row_temp,
-    write_transposed_f16,
-};
+#[cfg(target_arch = "x86_64")]
+use crate::ops_quant_batch_fill::{fill_group_direct, fill_group_direct_ptr, fill_group_temp};
+use crate::ops_quant_batch_fill::{fill_row_direct, fill_row_temp, write_transposed_f16};
 use crate::pool::SpinPool;
 use crate::q8k::{self, BlockQ8K};
 use crate::repack_cache::RepackedQ4K;
@@ -21,7 +20,7 @@ pub(crate) fn mat_mul(
     input: &Tensor,
     output: &mut Tensor,
     q8_cached: Option<&[BlockQ8K]>,
-    packed: Option<&RepackedQ4K>,
+    _packed: Option<&RepackedQ4K>,
 ) -> Result<(), BackendError> {
     let matrix = QuantMatrix::new(weight)?;
     let (batch, cols) = validate_batch_input(input, matrix.cols)?;
@@ -37,7 +36,8 @@ pub(crate) fn mat_mul(
     };
     let q8 = q8_cached.or(q8_owned.as_deref());
     let rows = matrix.rows;
-    if let (Some(packed), Some(blocks)) = (packed, q8)
+    #[cfg(target_arch = "x86_64")]
+    if let (Some(packed), Some(blocks)) = (_packed, q8)
         && packed.rows() == rows
         && packed.columns() == matrix.cols
     {
@@ -100,7 +100,7 @@ pub(crate) fn mat_mul_parallel(
     output: &mut Tensor,
     pool: &SpinPool,
     q8_cached: Option<&[BlockQ8K]>,
-    packed: Option<&RepackedQ4K>,
+    _packed: Option<&RepackedQ4K>,
 ) -> Result<(), BackendError> {
     let matrix = QuantMatrix::new(weight)?;
     let (batch, cols) = validate_batch_input(input, matrix.cols)?;
@@ -116,7 +116,8 @@ pub(crate) fn mat_mul_parallel(
     };
     let q8_slice = q8_cached.or(q8_owned.as_deref());
     let rows = matrix.rows;
-    if let (Some(packed), Some(blocks)) = (packed, q8_slice)
+    #[cfg(target_arch = "x86_64")]
+    if let (Some(packed), Some(blocks)) = (_packed, q8_slice)
         && packed.rows() == rows
         && packed.columns() == matrix.cols
     {

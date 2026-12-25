@@ -21,15 +21,23 @@ fn load(model: &QuantModel) -> (NamedTempFile, LlamaModel) {
 
 /// Tolerância relativa dos logits contra a referência F32.
 ///
-/// Em `x86_64` com AVX2, Q4_K/Q6_K usam ativações Q8_K (como o llama.cpp) e o
-/// erro de quantização se acumula pelas camadas; os demais formatos e CPUs
-/// sem AVX2 usam a decodificação F32 exata.
+/// Em `x86_64` com AVX2, Q4_K/Q6_K usam ativações Q8_K (como o llama.cpp) e
+/// Q8_0 usa ativações Q8_0 (caminho inteiro, padrão salvo
+/// `LOBSTER_Q8_0_INTEGER=0`); o erro de quantização se acumula pelas camadas.
+/// Os demais formatos e CPUs sem AVX2 usam a decodificação F32 exata.
 fn tolerance(dtype: DType) -> f32 {
     if matches!(dtype, DType::Q4_K | DType::Q6_K) {
-        0.03
-    } else {
-        1e-4
+        return 0.03;
     }
+    #[cfg(target_arch = "x86_64")]
+    if dtype == DType::Q8_0
+        && is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("fma")
+        && std::env::var_os("LOBSTER_Q8_0_INTEGER").as_deref() != Some(std::ffi::OsStr::new("0"))
+    {
+        return 0.03;
+    }
+    1e-4
 }
 
 fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32, label: &str) {

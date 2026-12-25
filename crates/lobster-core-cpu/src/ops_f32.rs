@@ -3,6 +3,8 @@
 use lobster_core_backend::{RopeParams, RopeType};
 use lobster_core_tensor::Tensor;
 
+use crate::pool::SpinPool;
+
 /// Atenção causal com query única usando slices F32 diretos.
 ///
 /// Retorna `false` quando algum tensor não é F32; nesse caso o chamador usa o
@@ -14,6 +16,7 @@ pub(crate) fn attention(
     seq_len: usize,
     scale: f32,
     output: &mut Tensor,
+    pool: Option<&SpinPool>,
 ) -> bool {
     let q_dims = query.shape().dims();
     let (n_heads, head_dim) = (q_dims[0], q_dims[1]);
@@ -28,6 +31,21 @@ pub(crate) fn attention(
     ) else {
         return false;
     };
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd_avx2::available() {
+        // SAFETY: AVX2/FMA detectados e os slices cobrem as formas validadas.
+        unsafe {
+            match pool {
+                Some(pool) => crate::simd_avx2::attention_pool_f32(
+                    q, k, v, out, n_heads, n_kv, head_dim, capacity, seq_len, scale, pool,
+                ),
+                None => crate::simd_avx2::attention_f32(
+                    q, k, v, out, n_heads, n_kv, head_dim, capacity, seq_len, scale,
+                ),
+            }
+        }
+        return true;
+    }
     let mut scores = vec![0.0f32; seq_len];
     for head in 0..n_heads {
         let kv_head = head / group;
@@ -71,6 +89,12 @@ pub(crate) fn swiglu(gate: &Tensor, up: &Tensor, output: &mut Tensor) -> bool {
     let (Some(g), Some(u), Some(y)) = (gate.as_f32(), up.as_f32(), output.as_f32_mut()) else {
         return false;
     };
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd_avx2::available() {
+        // SAFETY: AVX2/FMA detectados e os slices têm a mesma forma validada.
+        unsafe { crate::simd_avx2::swiglu_f32(g, u, y) };
+        return true;
+    }
     for index in 0..g.len() {
         let value = g[index];
         let silu = value / (1.0 + (-value).exp());
@@ -172,6 +196,7 @@ pub(crate) fn attention_batch(
     start_position: usize,
     scale: f32,
     output: &mut Tensor,
+    pool: Option<&SpinPool>,
 ) -> bool {
     let q_dims = query.shape().dims();
     let (batch, n_heads, head_dim) = (q_dims[0], q_dims[1], q_dims[2]);
@@ -186,6 +211,42 @@ pub(crate) fn attention_batch(
     ) else {
         return false;
     };
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd_avx2::available() {
+        // SAFETY: AVX2/FMA detectados e os slices cobrem as formas validadas.
+        unsafe {
+            match pool {
+                Some(pool) => crate::simd_avx2::attention_batch_pool_f32(
+                    q,
+                    k,
+                    v,
+                    out,
+                    batch,
+                    n_heads,
+                    n_kv,
+                    head_dim,
+                    capacity,
+                    start_position,
+                    scale,
+                    pool,
+                ),
+                None => crate::simd_avx2::attention_batch_f32(
+                    q,
+                    k,
+                    v,
+                    out,
+                    batch,
+                    n_heads,
+                    n_kv,
+                    head_dim,
+                    capacity,
+                    start_position,
+                    scale,
+                ),
+            }
+        }
+        return true;
+    }
     let mut scores = vec![0.0f32; start_position + batch];
     for token in 0..batch {
         let seq_len = start_position + token + 1;

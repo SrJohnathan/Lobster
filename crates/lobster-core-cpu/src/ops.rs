@@ -168,6 +168,7 @@ pub(crate) fn attention(
     seq_len: usize,
     scale: f32,
     output: &mut Tensor,
+    pool: Option<&SpinPool>,
 ) {
     let q_dims = query.shape().dims();
     let (n_heads, head_dim) = (q_dims[0], q_dims[1]);
@@ -175,7 +176,7 @@ pub(crate) fn attention(
     let (n_kv, capacity) = (kv_dims[0], kv_dims[1]);
     let group = n_heads / n_kv;
 
-    if ops_f32::attention(query, keys, values, seq_len, scale, output) {
+    if ops_f32::attention(query, keys, values, seq_len, scale, output, pool) {
         return;
     }
 
