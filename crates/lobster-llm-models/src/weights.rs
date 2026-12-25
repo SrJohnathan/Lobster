@@ -97,7 +97,11 @@ impl LlamaWeights {
 /// forma do Core é invertida para `[linhas, colunas]` em row-major. Tensores
 /// quantizados são validados como matrizes com colunas múltiplas do bloco e
 /// copiados em bytes, sem dequantização antecipada.
-fn load_tensor(gguf: &GgufFile, name: &str, expected_dims: &[usize]) -> Result<Tensor, ModelError> {
+pub(crate) fn load_tensor(
+    gguf: &GgufFile,
+    name: &str,
+    expected_dims: &[usize],
+) -> Result<Tensor, ModelError> {
     let info = gguf
         .tensor(name)
         .ok_or_else(|| ModelError::MissingTensor(name.to_owned()))?;
@@ -118,6 +122,24 @@ fn load_tensor(gguf: &GgufFile, name: &str, expected_dims: &[usize]) -> Result<T
     let shape = Shape::new(expected_dims.to_vec());
     let elements = shape.element_count()?;
     let bytes = gguf.tensor_data(info)?;
+    if info.ggml_type() == GgmlType::BF16 {
+        let expected = elements
+            .checked_mul(2)
+            .ok_or(ModelError::InvalidConfig("tamanho BF16 excede usize"))?;
+        if bytes.len() != expected {
+            return Err(ModelError::TensorDataLength {
+                name: name.to_owned(),
+                expected,
+                actual: bytes.len(),
+            });
+        }
+        // BF16 corresponde aos 16 bits superiores de um F32 IEEE 754.
+        let values = bytes
+            .chunks_exact(2)
+            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
+            .collect();
+        return Ok(Tensor::from_f32(shape, values)?);
+    }
     let dtype = match info.ggml_type() {
         GgmlType::F32 => DType::F32,
         GgmlType::F16 => DType::F16,

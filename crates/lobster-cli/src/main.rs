@@ -8,6 +8,7 @@ mod args;
 mod bench;
 mod chat;
 mod generate;
+mod generate_vision;
 mod inspect;
 
 use std::path::PathBuf;
@@ -23,6 +24,7 @@ Uso:
   lobster bench <arquivo.gguf> [--prompt N] [--gen N] [--context N] [--threads N]
                  [--backend cpu|vulkan|wgpu]
   lobster generate <arquivo.gguf> --prompt TEXTO [--max N] [--context N] [--threads N]
+                   [--mmproj PROJETOR.gguf --image IMAGEM]
                    [--backend cpu|vulkan|wgpu]
                    [--temp F] [--top-k N] [--top-p F] [--min-p F]
                    [--repeat-penalty F] [--frequency-penalty F] [--presence-penalty F]
@@ -43,6 +45,7 @@ Comandos:
   inspect          Exibe versão, alinhamento, metadados e tensores de um arquivo GGUF
   bench            Mede carga, prefill e decode (padrões: prompt 32, gen 16, contexto 256)
   generate         Gera texto a partir de um prompt (completion cru, streaming)
+                   Para LLaVA e Gemma 4, use <image> no prompt com --mmproj e --image
   chat             Conversa com o template do GGUF (interativo ou one-shot com --message)";
 
 /// Resultado do processamento dos argumentos da linha de comando.

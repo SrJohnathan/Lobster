@@ -62,6 +62,10 @@ pub(crate) fn mat_mul(
         return ops_quant_batch::mat_mul(weight, input, output, q8_slice, packed_ref);
     }
     expect_dense(weight, OP)?;
+    #[cfg(target_arch = "x86_64")]
+    if crate::dense_batch::mat_mul(backend, weight, input, output) {
+        return Ok(());
+    }
     ops_batch::mat_mul(weight, input, output);
     Ok(())
 }

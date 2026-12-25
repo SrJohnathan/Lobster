@@ -141,3 +141,35 @@ $llama = 'vendor/llama.cpp/build-bench-static/bin/llama-bench.exe'
 ```
 
 Os resultados individuais desta execução estão em `target/cpu-compare-results.json`, com saídas detalhadas em `target/compare-*`. Esses arquivos locais não fazem parte do código versionado.
+
+## 6. Experimento de projeções agrupadas
+
+O decode agrupa Q/K/V e Gate/Up pelo contrato `mat_vec_group`. O CPU usa um despacho do pool para grupos elegíveis Q4_K/Q6_K com saída F32, compartilhando a quantização da entrada. Outros casos usam os produtos individuais. O prefill permanece inalterado.
+
+Comparação com o checkpoint `4925da1`, TinyLlama Q4_K_M, 4 threads, contexto 64, 7 rodadas intercaladas em release. Cada processo executou um aquecimento e uma medição.
+
+| Geração | Decode antes, mediana | Decode agrupado, mediana |
+|---|---:|---:|
+| 8 passos | 224,33 ms | 225,04 ms |
+| 32 passos | 1.594,23 ms | 1.514,22 ms |
+
+A bateria de 32 passos variou bastante entre rodadas, de 1.036,56 a 1.857,64 ms no checkpoint. Na última rodada, os tempos foram 1.066,79 e 1.022,32 ms. Não foi possível controlar clock e afinidade. O ganho de decode ainda precisa ser confirmado em uma janela estável. Os resultados brutos estão em `target/fusion-results.json` e `target/fusion-long-results.json`.
+
+Para repetir a medição do código atual, execute `cargo run --release -p lobster-llm-runtime --example bench_cpu -- vendor/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf 16 32 64 4 7`. Para comparar com o checkpoint, compile a mesma opção no commit anterior e alterne os executáveis.
+
+## 7. Q4_0 e Q8_0 no CPU
+
+Os produtos matriz-vetor e os produtos por token no prefill usam AVX2/FMA quando disponíveis. Os kernels expandem os quants diretamente em registradores e aplicam a escala F16 em F32. O caminho escalar permanece disponível. O decode também pode agrupar projeções Q4_0/Q8_0 com as projeções K elegíveis. A entrada desses dois formatos permanece F32.
+
+Benchmark sintético de `mat_vec`, release, 4 threads, três rodadas intercaladas. Cada valor é a mediana das medianas de nove amostras de cinco produtos. Os pesos são reutilizados e podem permanecer em cache.
+
+| Formato | Matriz | Antes | AVX2/FMA |
+|---|---|---:|---:|
+| Q4_0 | 2048×2048 | 2,100 ms | 0,366 ms |
+| Q4_0 | 5632×2048 | 4,522 ms | 2,457 ms |
+| Q8_0 | 2048×2048 | 2,330 ms | 0,670 ms |
+| Q8_0 | 5632×2048 | 4,985 ms | 1,197 ms |
+
+Houve variação considerável entre amostras e o clock não foi controlado. Estes resultados medem kernels sintéticos e não estabelecem o ganho de inferência de um modelo Q8_0. Os arquivos locais estão em `target/legacy-before-*.txt` e `target/legacy-after-*.txt`.
+
+Para medir o caminho atual, execute `cargo run --release -p lobster-core-cpu --example bench_legacy_quant`.

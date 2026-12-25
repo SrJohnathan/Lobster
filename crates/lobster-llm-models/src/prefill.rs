@@ -23,16 +23,29 @@ impl LlamaModel {
         output_weight: &Tensor,
         logits: &mut Tensor,
     ) -> Result<(), ModelError> {
-        let config = &self.config;
         let batch = tokens.len();
+        let mut ws = BatchWorkspace::new(&self.config, batch)?;
+
+        backend.embedding_batch(&self.weights.token_embd, tokens, &mut ws.x)?;
+        self.forward_batch_workspace(backend, ws, cache, output_weight, logits)
+    }
+
+    /// Executa um lote já embutido, compartilhando a atenção causal com o texto.
+    pub(crate) fn forward_batch_workspace(
+        &self,
+        backend: &dyn Backend,
+        mut ws: BatchWorkspace,
+        cache: &mut KvCache,
+        output_weight: &Tensor,
+        logits: &mut Tensor,
+    ) -> Result<(), ModelError> {
+        let config = &self.config;
+        let batch = ws.x.shape().dims()[0];
         let start_position = cache.len();
         let head_dim = config.head_dim;
         let q_dim = config.n_heads * head_dim;
         let kv_dim = config.n_kv_heads * head_dim;
         let scale = 1.0 / (head_dim as f32).sqrt();
-        let mut ws = BatchWorkspace::new(config, batch)?;
-
-        backend.embedding_batch(&self.weights.token_embd, tokens, &mut ws.x)?;
 
         for (index, layer) in self.weights.layers.iter().enumerate() {
             backend.rms_norm_batch(&ws.x, &layer.attn_norm, config.rms_epsilon, &mut ws.norm)?;

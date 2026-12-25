@@ -14,6 +14,10 @@ use crate::args;
 pub struct GenerateOptions {
     /// Caminho do arquivo GGUF.
     pub path: PathBuf,
+    /// GGUF do projetor visual LLaVA.
+    pub mmproj: Option<PathBuf>,
+    /// Imagem local inserida no marcador `<image>`.
+    pub image: Option<PathBuf>,
     /// Prompt de texto (completion cru, sem template de conversa).
     pub prompt: String,
     /// Máximo de tokens novos.
@@ -37,6 +41,8 @@ impl GenerateOptions {
             .unwrap_or(1);
         Self {
             path,
+            mmproj: None,
+            image: None,
             prompt,
             max_tokens: 32,
             context: 512,
@@ -56,6 +62,12 @@ impl GenerateOptions {
         }
         if self.prompt.is_empty() {
             return Err("--prompt não pode ser vazio".to_owned());
+        }
+        if self.mmproj.is_some() != self.image.is_some() {
+            return Err("--mmproj e --image devem ser informados juntos".to_owned());
+        }
+        if self.image.is_some() && self.prompt.matches("<image>").count() != 1 {
+            return Err("o prompt multimodal exige exatamente um marcador <image>".to_owned());
         }
         self.sampling.validate().map_err(|err| err.to_string())?;
         StopSequences::new(self.stop.clone()).map_err(|err| err.to_string())?;
@@ -93,6 +105,12 @@ pub fn parse(args: &[String]) -> Result<GenerateOptions, String> {
                 prompt_set = true;
             }
             "--max" | "-n" => options.max_tokens = args::parse_usize(flag, value)?,
+            "--mmproj" => {
+                options.mmproj = Some(PathBuf::from(value.ok_or("--mmproj exige um caminho")?))
+            }
+            "--image" => {
+                options.image = Some(PathBuf::from(value.ok_or("--image exige um caminho")?))
+            }
             "--context" => options.context = args::parse_usize(flag, value)?,
             "--threads" | "-t" => options.threads = args::parse_usize(flag, value)?,
             "--backend" => options.backend = args::parse_backend(flag, value)?,
@@ -125,15 +143,25 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     let runtime = Runtime::from_gguf_with_backend(&gguf, options.backend, options.threads)
         .map_err(|err| err.to_string())?;
 
-    let prompt_ids = tokenizer
-        .encode(&options.prompt, true)
-        .map_err(|err| err.to_string())?;
-    if prompt_ids.is_empty() {
+    let vision = crate::generate_vision::VisionPrompt::prepare(options, &tokenizer)?;
+    let prompt_ids = if let Some(vision) = &vision {
+        vision.text_tokens()
+    } else {
+        tokenizer
+            .encode(&options.prompt, true)
+            .map_err(|err| err.to_string())?
+    };
+    if prompt_ids.is_empty() && vision.is_none() {
         return Err("o prompt não produziu tokens".to_owned());
     }
+    let image_tokens = match &vision {
+        Some(v) => v.image_tokens()?,
+        None => 0,
+    };
     let needed = prompt_ids
         .len()
-        .checked_add(options.max_tokens)
+        .checked_add(image_tokens)
+        .and_then(|n| n.checked_add(options.max_tokens))
         .ok_or_else(|| "prompt + max excede o limite representável".to_owned())?;
     if needed > options.context {
         return Err(format!(
@@ -146,6 +174,9 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     let mut session = runtime
         .new_session(options.context)
         .map_err(|err| err.to_string())?;
+    if let Some(vision) = &vision {
+        vision.prefill(&runtime, &mut session)?;
+    }
     let config = GenerationConfig {
         max_new_tokens: options.max_tokens,
         sampling: options.sampling.clone(),
@@ -157,18 +188,22 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     let mut generated = Vec::new();
     let mut last_text = String::new();
     let mut stops = StopSequences::new(options.stop.clone()).map_err(|err| err.to_string())?;
-    runtime
-        .generate(&mut session, &prompt_ids, &config, |token| {
-            generated.push(token);
-            last_text = tokenizer.decode(&generated).unwrap_or_default();
-            let (delta, hit) = stops.process(&last_text);
-            if !delta.is_empty() {
-                let _ = out.write_all(delta.as_bytes());
-                let _ = out.flush();
-            }
-            !hit
-        })
-        .map_err(|err| err.to_string())?;
+    let mut on_token = |token| {
+        generated.push(token);
+        last_text = tokenizer.decode(&generated).unwrap_or_default();
+        let (delta, hit) = stops.process(&last_text);
+        if !delta.is_empty() {
+            let _ = out.write_all(delta.as_bytes());
+            let _ = out.flush();
+        }
+        !hit
+    };
+    if vision.is_some() {
+        runtime.generate_prefilled(&mut session, &prompt_ids, &config, &mut on_token)
+    } else {
+        runtime.generate(&mut session, &prompt_ids, &config, &mut on_token)
+    }
+    .map_err(|err| err.to_string())?;
     let tail = stops.flush(&last_text);
     if !tail.is_empty() {
         let _ = out.write_all(tail.as_bytes());

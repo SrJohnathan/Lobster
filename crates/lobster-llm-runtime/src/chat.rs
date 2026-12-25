@@ -81,6 +81,8 @@ pub enum ChatTemplate {
     },
     /// ChatML: `<|im_start|>papel\nconteúdo<|im_end|>\n`.
     ChatMl,
+    /// Turnos Gemma 4 com o papel `model` para respostas.
+    Gemma4,
 }
 
 impl ChatTemplate {
@@ -108,6 +110,9 @@ impl ChatTemplate {
     /// Retorna [`RuntimeError::UnsupportedChatTemplate`] para templates fora
     /// dos formatos reconhecidos.
     pub fn from_jinja(template: &str, eos_token: &str) -> Result<Self, RuntimeError> {
+        if template.contains("<|turn>") && template.contains("<turn|>") {
+            return Ok(Self::Gemma4);
+        }
         if template.contains("<|im_start|>") && template.contains("<|im_end|>") {
             return Ok(Self::ChatMl);
         }
@@ -141,6 +146,22 @@ impl ChatTemplate {
         }
         let mut prompt = String::new();
         match self {
+            Self::Gemma4 => {
+                for message in messages {
+                    let role = match message.role {
+                        Role::Assistant => "model",
+                        role => role.as_str(),
+                    };
+                    prompt.push_str("<|turn>");
+                    prompt.push_str(role);
+                    prompt.push('\n');
+                    prompt.push_str(&message.content);
+                    prompt.push_str("<turn|>\n");
+                }
+                if add_generation_prompt {
+                    prompt.push_str("<|turn>model\n");
+                }
+            }
             Self::RoleTags { eos_token } => {
                 for (index, message) in messages.iter().enumerate() {
                     prompt.push_str("<|");

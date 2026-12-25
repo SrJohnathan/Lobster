@@ -10,10 +10,10 @@ workspace = true
 
 [dependencies]
 lobster-core-backend.workspace = true
+lobster-core-quant.workspace = true
 lobster-core-tensor.workspace = true
 lobster-llm-gguf.workspace = true
 
 [dev-dependencies]
 lobster-core-cpu.workspace = true
-lobster-core-quant.workspace = true
 tempfile = "3"

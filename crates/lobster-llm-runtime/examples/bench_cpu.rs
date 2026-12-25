@@ -60,6 +60,16 @@ impl<'a> TimingBackend<'a> {
 }
 
 impl Backend for TimingBackend<'_> {
+    fn mat_vec_group(
+        &self,
+        input: &Tensor,
+        products: &mut [(&Tensor, &mut Tensor)],
+    ) -> Result<(), BackendError> {
+        let start = Instant::now();
+        let result = self.inner.mat_vec_group(input, products);
+        self.record("mat_vec_group", start, result)
+    }
+
     fn mat_vec(
         &self,
         weight: &Tensor,

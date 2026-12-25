@@ -12,6 +12,8 @@ pub enum Architecture {
     Llama,
     /// Qwen2: RoPE `Neox` e viés nas projeções Q/K/V.
     Qwen2,
+    /// Gemma 4 denso, com atenção local e global.
+    Gemma4,
 }
 
 impl Architecture {
@@ -21,6 +23,7 @@ impl Architecture {
         match self {
             Self::Llama => "llama",
             Self::Qwen2 => "qwen2",
+            Self::Gemma4 => "gemma4",
         }
     }
 
@@ -29,7 +32,7 @@ impl Architecture {
     pub fn rope_type(self) -> RopeType {
         match self {
             Self::Llama => RopeType::Normal,
-            Self::Qwen2 => RopeType::Neox,
+            Self::Qwen2 | Self::Gemma4 => RopeType::Neox,
         }
     }
 
@@ -82,6 +85,9 @@ impl LlamaConfig {
         let architecture_name = metadata
             .get_str("general.architecture")
             .ok_or(ModelError::MissingMetadata("general.architecture"))?;
+        if architecture_name == "gemma4" {
+            return Ok(crate::gemma4::Gemma4Config::from_gguf(gguf)?.summary);
+        }
         let architecture = match architecture_name {
             "llama" => Architecture::Llama,
             "qwen2" => Architecture::Qwen2,
@@ -102,6 +108,7 @@ impl LlamaConfig {
             optional_f32(metadata, keys.rope_freq_base)?.unwrap_or(match architecture {
                 Architecture::Llama => 10_000.0,
                 Architecture::Qwen2 => 1_000_000.0,
+                Architecture::Gemma4 => 1_000_000.0,
             });
 
         if n_embd == 0 || n_layers == 0 || n_heads == 0 || n_kv_heads == 0 || n_ffn == 0 {
@@ -239,17 +246,33 @@ impl Keys {
                 key_length: "qwen2.attention.key_length",
                 value_length: "qwen2.attention.value_length",
             },
+            Architecture::Gemma4 => Self {
+                embedding_length: "gemma4.embedding_length",
+                block_count: "gemma4.block_count",
+                head_count: "gemma4.attention.head_count",
+                head_count_kv: "gemma4.attention.head_count_kv",
+                feed_forward_length: "gemma4.feed_forward_length",
+                context_length: "gemma4.context_length",
+                rms_epsilon: "gemma4.attention.layer_norm_rms_epsilon",
+                rope_freq_base: "gemma4.rope.freq_base",
+                rope_dim: "gemma4.rope.dimension_count",
+                key_length: "gemma4.attention.key_length",
+                value_length: "gemma4.attention.value_length",
+            },
         }
     }
 }
 
 /// Lê um metadado `uint32`/`int32` obrigatório e não negativo.
-fn required_u32(metadata: &Metadata, key: &'static str) -> Result<u32, ModelError> {
+pub(crate) fn required_u32(metadata: &Metadata, key: &'static str) -> Result<u32, ModelError> {
     optional_u32(metadata, key)?.ok_or(ModelError::MissingMetadata(key))
 }
 
 /// Lê um metadado inteiro opcional convertido para `u32`.
-fn optional_u32(metadata: &Metadata, key: &'static str) -> Result<Option<u32>, ModelError> {
+pub(crate) fn optional_u32(
+    metadata: &Metadata,
+    key: &'static str,
+) -> Result<Option<u32>, ModelError> {
     match metadata.get(key) {
         None => Ok(None),
         Some(MetadataValue::U32(value)) => Ok(Some(*value)),
@@ -264,7 +287,10 @@ fn optional_u32(metadata: &Metadata, key: &'static str) -> Result<Option<u32>, M
 }
 
 /// Lê um metadado de ponto flutuante opcional (`float32` ou `float64`).
-fn optional_f32(metadata: &Metadata, key: &'static str) -> Result<Option<f32>, ModelError> {
+pub(crate) fn optional_f32(
+    metadata: &Metadata,
+    key: &'static str,
+) -> Result<Option<f32>, ModelError> {
     match metadata.get(key) {
         None => Ok(None),
         Some(MetadataValue::F32(value)) => Ok(Some(*value)),

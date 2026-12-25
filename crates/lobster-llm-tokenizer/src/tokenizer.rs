@@ -12,6 +12,7 @@ use lobster_llm_gguf::GgufFile;
 use crate::bpe::Bpe;
 use crate::config::{self, PrependScheme};
 use crate::error::TokenizerError;
+use crate::pretok::PreTokenizer;
 use crate::token_type::TokenType;
 use crate::vocab::Vocab;
 use crate::{decode, encode};
@@ -66,6 +67,7 @@ impl Tokenizer {
         let (bos_default, eos_default, unk_default) = match model {
             "llama" => (Some(1), Some(2), Some(0)),
             "gpt2" => (Some(11), Some(11), None),
+            "gemma4" => (None, None, None),
             other => return Err(TokenizerError::UnsupportedModel(other.to_owned())),
         };
 
@@ -82,6 +84,10 @@ impl Tokenizer {
                     prepend_scheme,
                 };
                 (TokenizerKind::Spm(config), true)
+            }
+            "gemma4" => {
+                let bpe = Bpe::from_gguf(gguf, PreTokenizer::Gemma4, false)?;
+                (TokenizerKind::Bpe(bpe), true)
             }
             _ => {
                 let pre_name = metadata.get_str("tokenizer.ggml.pre").unwrap_or("default");

@@ -5,10 +5,12 @@ use std::path::Path;
 use lobster_core_backend::Backend;
 use lobster_core_tensor::{Shape, Tensor};
 use lobster_llm_gguf::GgufFile;
-use lobster_llm_models::{KvCache, LlamaConfig, LlamaModel, ModelError};
+use lobster_llm_models::{Architecture, LlamaConfig, ModelError};
+use lobster_llm_vision::{Gemma4Vision, LlavaVision};
 
 use crate::backend::{BackendKind, create_backend};
 use crate::error::RuntimeError;
+use crate::model_dispatch::{Cache, Model};
 use crate::sampling::{GenerationConfig, Sampler};
 
 /// Motor de inferência para um modelo carregado e o backend escolhido.
@@ -18,7 +20,7 @@ use crate::sampling::{GenerationConfig, Sampler};
 /// e buffer de logits próprios, de modo que um mesmo runtime pode atender
 /// várias sessões sequencialmente.
 pub struct Runtime {
-    model: LlamaModel,
+    model: Model,
     backend: Box<dyn Backend>,
     backend_kind: BackendKind,
 }
@@ -104,9 +106,9 @@ impl Runtime {
         backend: BackendKind,
         threads: usize,
     ) -> Result<Self, RuntimeError> {
-        let model = LlamaModel::from_gguf(gguf)?;
+        let model = Model::load(gguf)?;
         let selected = create_backend(backend, threads)?;
-        model.preload_weights(selected.as_ref())?;
+        model.preload(selected.as_ref())?;
         // O WGPU compila/aciona pipelines sob demanda no primeiro uso; um
         // forward mínimo na carga move esse custo para fora do primeiro
         // prefill do usuário.
@@ -162,6 +164,85 @@ impl Runtime {
             &mut session.logits,
         )?;
         Ok(())
+    }
+
+    /// Insere embeddings F32 na sequência atual, avançando o cache por linha.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro para dimensões incompatíveis ou falta de espaço no cache.
+    pub fn forward_embeddings(
+        &self,
+        session: &mut Session,
+        embeddings: &Tensor,
+    ) -> Result<(), RuntimeError> {
+        self.model.forward_embeddings(
+            self.backend.as_ref(),
+            embeddings,
+            &mut session.cache,
+            &mut session.logits,
+        )?;
+        Ok(())
+    }
+
+    /// Codifica uma imagem local e insere seus embeddings na sessão.
+    ///
+    /// O chamador deve inserir os tokens de texto anteriores e posteriores
+    /// à imagem conforme o template do modelo.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de imagem, encoder, dimensão ou capacidade do cache.
+    pub fn forward_image(
+        &self,
+        session: &mut Session,
+        vision: &LlavaVision,
+        path: impl AsRef<Path>,
+    ) -> Result<(), RuntimeError> {
+        if vision.output_width() != self.model.config().n_embd {
+            return Err(ModelError::InvalidConfig(
+                "projetor visual incompatível com o modelo de linguagem",
+            )
+            .into());
+        }
+        if session
+            .len()
+            .checked_add(vision.image_tokens())
+            .is_none_or(|n| n > session.capacity())
+        {
+            return Err(ModelError::ContextLengthExceeded {
+                capacity: session.capacity(),
+            }
+            .into());
+        }
+        let embeddings = vision.encode_file(self.backend.as_ref(), path)?;
+        self.forward_embeddings(session, &embeddings)
+    }
+
+    /// Codifica uma imagem com o projetor Gemma 4 e avança a sessão.
+    ///
+    /// Retorna erro para dimensões incompatíveis ou falha no encoder.
+    pub fn forward_gemma4_image(
+        &self,
+        session: &mut Session,
+        vision: &Gemma4Vision,
+        path: impl AsRef<Path>,
+    ) -> Result<(), RuntimeError> {
+        if self.config().architecture != Architecture::Gemma4 {
+            return Err(ModelError::InvalidConfig("projetor Gemma 4 exige modelo Gemma 4").into());
+        }
+        if vision.output_width() != self.config().n_embd {
+            return Err(ModelError::InvalidConfig("projetor visual incompatível").into());
+        }
+        let tokens = vision.image_tokens(&path)?;
+        if tokens > session.capacity() - session.len() {
+            return Err(ModelError::ContextLengthExceeded {
+                capacity: session.capacity(),
+            }
+            .into());
+        }
+        let embeddings = vision.encode_file(self.backend.as_ref(), path)?;
+        self.forward_embeddings(session, &embeddings)
     }
 
     /// Processa os tokens e retorna o token mais provável em seguida (greedy).
@@ -226,7 +307,7 @@ impl Runtime {
         session: &mut Session,
         prompt: &[u32],
         config: &GenerationConfig,
-        mut on_token: F,
+        on_token: F,
     ) -> Result<Vec<u32>, RuntimeError>
     where
         F: FnMut(u32) -> bool,
@@ -234,9 +315,48 @@ impl Runtime {
         if prompt.is_empty() {
             return Err(ModelError::EmptyPrompt.into());
         }
-        let mut sampler = Sampler::new(config.sampling.clone())?;
+        let sampler = Sampler::new(config.sampling.clone())?;
         self.forward(session, prompt)?;
-        let mut context = prompt.to_vec();
+        self.sample_prefilled(session, prompt, config, sampler, on_token)
+    }
+
+    /// Continua uma sessão já preenchida com texto ou embeddings de mídia.
+    ///
+    /// `context` contém os IDs de texto usados nas penalidades de amostragem.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro se a sessão estiver vazia ou a geração falhar.
+    pub fn generate_prefilled<F>(
+        &self,
+        session: &mut Session,
+        context: &[u32],
+        config: &GenerationConfig,
+        on_token: F,
+    ) -> Result<Vec<u32>, RuntimeError>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        if session.is_empty() {
+            return Err(ModelError::EmptyPrompt.into());
+        }
+        let sampler = Sampler::new(config.sampling.clone())?;
+        self.sample_prefilled(session, context, config, sampler, on_token)
+    }
+
+    // A amostragem usa os logits já presentes, inclusive após uma imagem.
+    fn sample_prefilled<F>(
+        &self,
+        session: &mut Session,
+        context: &[u32],
+        config: &GenerationConfig,
+        mut sampler: Sampler,
+        mut on_token: F,
+    ) -> Result<Vec<u32>, RuntimeError>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let mut context = context.to_vec();
         let mut generated = Vec::with_capacity(config.max_new_tokens);
         for _ in 0..config.max_new_tokens {
             let next = sampler.sample(session.logits_values(), &context)?;
@@ -257,7 +377,7 @@ impl Runtime {
 
 /// Sessão de inferência com KV cache e logits próprios.
 pub struct Session {
-    cache: KvCache,
+    cache: Cache,
     logits: Tensor,
 }
 
@@ -271,7 +391,7 @@ impl Session {
     /// Indica se nenhum token foi processado na sessão.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.cache.is_empty()
+        self.cache.len() == 0
     }
 
     /// Capacidade máxima de tokens do KV cache.

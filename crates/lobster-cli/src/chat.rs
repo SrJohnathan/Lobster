@@ -136,7 +136,7 @@ fn run_turn(
     let rendered = template
         .render(history, true)
         .map_err(|err| err.to_string())?;
-    let prompt_ids = match tokenizer.encode(&rendered, true) {
+    let prompt_ids = match tokenizer.encode_with_special(&rendered, true) {
         Ok(ids) => ids,
         Err(err) => {
             history.pop();

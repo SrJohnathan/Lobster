@@ -79,6 +79,16 @@ impl ModelBuilder {
         self
     }
 
+    /// Adiciona um array de booleanos.
+    pub fn meta_bools(mut self, key: &str, values: &[bool]) -> Self {
+        self.push_key(key, 9);
+        push_u32(&mut self.kv, 7);
+        self.kv
+            .extend_from_slice(&(values.len() as u64).to_le_bytes());
+        self.kv.extend(values.iter().map(|&v| u8::from(v)));
+        self
+    }
+
     /// Adiciona um tensor com offset alinhado automático e payload cru.
     pub fn tensor(mut self, name: &str, dims: &[u64], ggml_type: i32, payload: &[u8]) -> Self {
         let alignment = 32usize;

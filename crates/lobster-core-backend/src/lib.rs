@@ -78,6 +78,22 @@ pub trait Backend: Send + Sync {
         output: &mut Tensor,
     ) -> Result<(), BackendError>;
 
+    /// Executa produtos matriz-vetor que compartilham a mesma entrada.
+    ///
+    /// Cada par contém o peso e sua saída, com os contratos de [`Self::mat_vec`].
+    /// A implementação padrão executa os produtos em sequência. Retorna o
+    /// primeiro erro encontrado, podendo ter escrito saídas anteriores.
+    fn mat_vec_group(
+        &self,
+        input: &Tensor,
+        products: &mut [(&Tensor, &mut Tensor)],
+    ) -> Result<(), BackendError> {
+        for (weight, output) in products {
+            self.mat_vec(weight, input, output)?;
+        }
+        Ok(())
+    }
+
     /// RMSNorm: `output[i] = input[i] * weight[i] / sqrt(mean(input^2) + epsilon)`.
     ///
     /// - `input`, `weight`, `output`: rank 1, mesma forma `[n]`;

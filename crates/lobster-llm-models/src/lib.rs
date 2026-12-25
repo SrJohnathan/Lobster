@@ -9,7 +9,9 @@
 mod batch_workspace;
 mod config;
 mod device_forward;
+mod embeddings;
 mod error;
+mod gemma4;
 mod kv_cache;
 mod llama;
 mod prefill;
@@ -18,5 +20,6 @@ mod workspace;
 
 pub use config::{Architecture, LlamaConfig};
 pub use error::ModelError;
+pub use gemma4::{Gemma4Cache, Gemma4Config, Gemma4Model};
 pub use kv_cache::KvCache;
 pub use llama::LlamaModel;

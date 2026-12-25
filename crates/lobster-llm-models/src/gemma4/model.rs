@@ -1,0 +1,254 @@
+//! Caminho de referência do transformer denso Gemma 4.
+
+use lobster_core_backend::Backend;
+use lobster_core_tensor::Tensor;
+use lobster_llm_gguf::GgufFile;
+
+use crate::{ModelError, weights::load_tensor};
+
+use super::{Gemma4Cache, Gemma4Config, per_layer::TokenTable};
+
+mod forward;
+
+struct Layer {
+    norm: Tensor,
+    q: Tensor,
+    k: Option<Tensor>,
+    v: Option<Tensor>,
+    q_norm: Vec<f32>,
+    k_norm: Option<Vec<f32>>,
+    attention_out: Tensor,
+    attention_post: Vec<f32>,
+    ffn_norm: Vec<f32>,
+    gate: Tensor,
+    up: Tensor,
+    down: Tensor,
+    ffn_post: Vec<f32>,
+    input_gate: Tensor,
+    projection: Tensor,
+    post_norm: Vec<f32>,
+    scale: f32,
+}
+
+/// Modelo Gemma 4 denso, com execução causal de referência.
+pub struct Gemma4Model {
+    config: Gemma4Config,
+    embedding: Tensor,
+    output: Option<Tensor>,
+    output_norm: Vec<f32>,
+    per_token: TokenTable,
+    per_projection: Tensor,
+    per_norm: Vec<f32>,
+    rope_factors: Vec<f32>,
+    layers: Vec<Layer>,
+}
+
+impl std::fmt::Debug for Gemma4Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gemma4Model")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Gemma4Model {
+    /// Carrega os pesos densos e quantizados do Gemma 4 de um GGUF.
+    ///
+    /// Retorna erro para tensores ausentes, dimensões incompatíveis ou tipos não suportados.
+    pub fn from_gguf(gguf: &GgufFile) -> Result<Self, ModelError> {
+        let config = Gemma4Config::from_gguf(gguf)?;
+        if gguf.tensor("blk.0.ffn_gate_inp.weight").is_some() {
+            return Err(ModelError::InvalidConfig("Gemma 4 MoE ainda não suportado"));
+        }
+        let s = &config.summary;
+        let ple_width = config
+            .per_layer
+            .checked_mul(s.n_layers)
+            .ok_or(ModelError::InvalidConfig("dimensão PLE excede usize"))?;
+        let embedding = load_tensor(gguf, "token_embd.weight", &[s.n_vocab, s.n_embd])?;
+        let output = if gguf.tensor("output.weight").is_some() {
+            Some(load_tensor(gguf, "output.weight", &[s.n_vocab, s.n_embd])?)
+        } else {
+            None
+        };
+        let output_norm = load_tensor(gguf, "output_norm.weight", &[s.n_embd])?.to_f32();
+        let per_token = TokenTable::load(gguf, s.n_vocab, ple_width)?;
+        let per_projection =
+            load_tensor(gguf, "per_layer_model_proj.weight", &[ple_width, s.n_embd])?;
+        let per_norm =
+            load_tensor(gguf, "per_layer_proj_norm.weight", &[config.per_layer])?.to_f32();
+        let rope_factors = if gguf.tensor("rope_freqs.weight").is_some() {
+            let factors = load_tensor(gguf, "rope_freqs.weight", &[s.head_dim / 2])?.to_f32();
+            if factors.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+                return Err(ModelError::InvalidConfig("fatores RoPE inválidos"));
+            }
+            factors
+        } else {
+            vec![1.0; s.head_dim / 2]
+        };
+        let mut layers = Vec::with_capacity(s.n_layers);
+        for (i, c) in config.layers.iter().enumerate() {
+            let q_dim = s
+                .n_heads
+                .checked_mul(c.head_dim)
+                .ok_or(ModelError::InvalidConfig("dimensão Q excede usize"))?;
+            let kv_dim = s
+                .n_kv_heads
+                .checked_mul(c.head_dim)
+                .ok_or(ModelError::InvalidConfig("dimensão KV excede usize"))?;
+            let load = |name: &str, shape: &[usize]| {
+                load_tensor(gguf, &format!("blk.{i}.{name}.weight"), shape)
+            };
+            let own_kv = c.kv_source == i;
+            let k = if own_kv {
+                Some(load("attn_k", &[kv_dim, s.n_embd])?)
+            } else {
+                None
+            };
+            let v = if own_kv && gguf.tensor(&format!("blk.{i}.attn_v.weight")).is_some() {
+                Some(load("attn_v", &[kv_dim, s.n_embd])?)
+            } else {
+                None
+            };
+            let k_norm = if own_kv {
+                Some(load("attn_k_norm", &[c.head_dim])?.to_f32())
+            } else {
+                None
+            };
+            let scale = if gguf
+                .tensor(&format!("blk.{i}.layer_output_scale.weight"))
+                .is_some()
+            {
+                load("layer_output_scale", &[1])?.to_f32()[0]
+            } else {
+                1.0
+            };
+            layers.push(Layer {
+                norm: load("attn_norm", &[s.n_embd])?,
+                q: load("attn_q", &[q_dim, s.n_embd])?,
+                k,
+                v,
+                k_norm,
+                q_norm: load("attn_q_norm", &[c.head_dim])?.to_f32(),
+                attention_out: load("attn_output", &[s.n_embd, q_dim])?,
+                attention_post: load("post_attention_norm", &[s.n_embd])?.to_f32(),
+                ffn_norm: load("ffn_norm", &[s.n_embd])?.to_f32(),
+                gate: load("ffn_gate", &[c.ffn, s.n_embd])?,
+                up: load("ffn_up", &[c.ffn, s.n_embd])?,
+                down: load("ffn_down", &[s.n_embd, c.ffn])?,
+                ffn_post: load("post_ffw_norm", &[s.n_embd])?.to_f32(),
+                input_gate: load("inp_gate", &[config.per_layer, s.n_embd])?,
+                projection: load("proj", &[s.n_embd, config.per_layer])?,
+                post_norm: load("post_norm", &[s.n_embd])?.to_f32(),
+                scale,
+            });
+        }
+        Ok(Self {
+            config,
+            embedding,
+            output,
+            output_norm,
+            per_token,
+            per_projection,
+            per_norm,
+            rope_factors,
+            layers,
+        })
+    }
+
+    /// Configuração global e por camada do modelo.
+    #[must_use]
+    pub fn config(&self) -> &Gemma4Config {
+        &self.config
+    }
+
+    /// Cria um cache vazio para até `capacity` tokens.
+    pub fn new_cache(&self, capacity: usize) -> Result<Gemma4Cache, ModelError> {
+        Gemma4Cache::new(&self.config, capacity)
+    }
+
+    /// Processa tokens causalmente e grava os logits do último token.
+    ///
+    /// Retorna erro para tokens, cache ou forma de saída incompatíveis.
+    pub fn forward(
+        &self,
+        backend: &dyn Backend,
+        tokens: &[u32],
+        cache: &mut Gemma4Cache,
+        logits: &mut Tensor,
+    ) -> Result<(), ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::EmptyPrompt);
+        }
+        if !cache.matches(&self.config) {
+            return Err(ModelError::CacheMismatch);
+        }
+        if logits.shape().dims() != [self.config.summary.n_vocab] || logits.as_f32().is_none() {
+            return Err(ModelError::InvalidConfig(
+                "logits Gemma 4 devem ser F32 [vocabulário]",
+            ));
+        }
+        if tokens.len() > cache.capacity() - cache.len() {
+            return Err(ModelError::ContextLengthExceeded {
+                capacity: cache.capacity(),
+            });
+        }
+        for &token in tokens {
+            if token as usize >= self.config.summary.n_vocab {
+                return Err(ModelError::TokenOutOfRange {
+                    token,
+                    vocab: self.config.summary.n_vocab,
+                });
+            }
+        }
+        for (index, &token) in tokens.iter().enumerate() {
+            let output = (index + 1 == tokens.len()).then_some(&mut *logits);
+            if let Err(err) = self.forward_token(backend, token as usize, cache, output) {
+                cache.rollback();
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Processa embeddings de mídia sem aplicar a escala dos tokens de texto.
+    ///
+    /// Retorna erro para dimensões ou capacidade incompatíveis.
+    pub fn forward_embeddings(
+        &self,
+        backend: &dyn Backend,
+        embeddings: &Tensor,
+        cache: &mut Gemma4Cache,
+        logits: &mut Tensor,
+    ) -> Result<(), ModelError> {
+        let dims = embeddings.shape().dims();
+        if dims.len() != 2
+            || dims[0] == 0
+            || dims[1] != self.config.summary.n_embd
+            || logits.shape().dims() != [self.config.summary.n_vocab]
+            || logits.as_f32().is_none()
+            || !cache.matches(&self.config)
+        {
+            return Err(ModelError::InvalidConfig(
+                "embeddings ou cache Gemma 4 incompatíveis",
+            ));
+        }
+        let values = embeddings
+            .as_f32()
+            .ok_or(ModelError::InvalidConfig("embeddings devem ser F32"))?;
+        if dims[0] > cache.capacity() - cache.len() {
+            return Err(ModelError::ContextLengthExceeded {
+                capacity: cache.capacity(),
+            });
+        }
+        for (index, row) in values.chunks_exact(dims[1]).enumerate() {
+            let output = (index + 1 == dims[0]).then_some(&mut *logits);
+            // O grafo de referência usa o token de padding 0 na tabela PLE para mídia.
+            if let Err(err) = self.forward_input(backend, 0, row.to_vec(), cache, output) {
+                cache.rollback();
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+}

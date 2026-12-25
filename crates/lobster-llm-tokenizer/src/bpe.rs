@@ -48,6 +48,11 @@ struct Bigram {
 }
 
 impl Bpe {
+    /// Indica se o vocabulário usa espaços escapados e caracteres Unicode diretos.
+    pub(crate) fn is_metaspace(&self) -> bool {
+        self.pre == PreTokenizer::Gemma4
+    }
+
     /// Carrega os merges BPE e a configuração do pré-tokenizador.
     ///
     /// Retorna [`TokenizerError::MissingMetadata`] se `tokenizer.ggml.merges`
@@ -87,6 +92,19 @@ impl Bpe {
 
     /// Tokeniza um fragmento de texto comum, emitindo os ids em `output`.
     pub(crate) fn tokenize(&self, text: &str, vocab: &Vocab, output: &mut Vec<u32>) {
+        if self.is_metaspace() {
+            let escaped = text.replace(' ', "▁");
+            for word in pretok::split(self.pre, &escaped) {
+                if word.chars().all(|c| matches!(c, '\r' | '\n')) {
+                    if let Some(id) = vocab.token_to_id(&word) {
+                        output.push(id);
+                        continue;
+                    }
+                }
+                self.encode_word(&word, vocab, output);
+            }
+            return;
+        }
         for word in pretok::split(self.pre, text) {
             let encoded = bytes::byte_encode(&word);
             self.encode_word(&encoded, vocab, output);
@@ -161,7 +179,11 @@ impl Bpe {
             if let Some(id) = vocab.token_to_id(piece) {
                 output.push(id);
             } else {
-                push_byte_tokens(piece, vocab, output);
+                if self.is_metaspace() {
+                    push_raw_byte_tokens(piece, vocab, output);
+                } else {
+                    push_byte_tokens(piece, vocab, output);
+                }
             }
         }
     }
@@ -214,6 +236,15 @@ fn push_byte_tokens(piece: &str, vocab: &Vocab, output: &mut Vec<u32>) {
         let mut buffer = [0u8; 4];
         let single = bytes::byte_to_char(byte).encode_utf8(&mut buffer);
         if let Some(id) = vocab.token_to_id(single) {
+            output.push(id);
+        }
+    }
+}
+
+// Gemma 4 representa bytes ausentes por tokens no formato <0xXX>.
+fn push_raw_byte_tokens(piece: &str, vocab: &Vocab, output: &mut Vec<u32>) {
+    for byte in piece.bytes() {
+        if let Some(id) = vocab.token_to_id(&format!("<0x{byte:02X}>")) {
             output.push(id);
         }
     }

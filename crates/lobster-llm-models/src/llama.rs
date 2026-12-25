@@ -38,6 +38,9 @@ impl LlamaModel {
     /// ausentes/forma incompatível ou tipos quantizados (ainda não suportados).
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self, ModelError> {
         let config = LlamaConfig::from_gguf(gguf)?;
+        if config.architecture == crate::Architecture::Gemma4 {
+            return Err(ModelError::InvalidConfig("use Gemma4Model para Gemma 4"));
+        }
         let weights = LlamaWeights::load(gguf, &config)?;
         Ok(Self { config, weights })
     }
@@ -244,9 +247,14 @@ impl LlamaModel {
 
         for (index, layer) in self.weights.layers.iter().enumerate() {
             backend.rms_norm(&ws.x, &layer.attn_norm, config.rms_epsilon, &mut ws.norm)?;
-            backend.mat_vec(&layer.attn_q, &ws.norm, &mut ws.q)?;
-            backend.mat_vec(&layer.attn_k, &ws.norm, &mut ws.k)?;
-            backend.mat_vec(&layer.attn_v, &ws.norm, &mut ws.v)?;
+            backend.mat_vec_group(
+                &ws.norm,
+                &mut [
+                    (&layer.attn_q, &mut ws.q),
+                    (&layer.attn_k, &mut ws.k),
+                    (&layer.attn_v, &mut ws.v),
+                ],
+            )?;
             if let Some(bias) = &layer.attn_q_bias {
                 backend.add_bias_in_place(&mut ws.q, bias)?;
             }
@@ -303,8 +311,10 @@ impl LlamaModel {
             std::mem::swap(&mut ws.x, &mut ws.norm);
 
             backend.rms_norm(&ws.x, &layer.ffn_norm, config.rms_epsilon, &mut ws.norm)?;
-            backend.mat_vec(&layer.ffn_gate, &ws.norm, &mut ws.gate)?;
-            backend.mat_vec(&layer.ffn_up, &ws.norm, &mut ws.up)?;
+            backend.mat_vec_group(
+                &ws.norm,
+                &mut [(&layer.ffn_gate, &mut ws.gate), (&layer.ffn_up, &mut ws.up)],
+            )?;
             backend.swiglu(&ws.gate, &ws.up, &mut ws.ffn)?;
             backend.mat_vec(&layer.ffn_down, &ws.ffn, &mut ws.projected)?;
             backend.add(&ws.x, &ws.projected, &mut ws.norm)?;

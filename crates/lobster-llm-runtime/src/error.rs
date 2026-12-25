@@ -6,10 +6,13 @@ use lobster_core_backend::BackendError;
 use lobster_core_tensor::TensorError;
 use lobster_llm_gguf::GgufError;
 use lobster_llm_models::ModelError;
+use lobster_llm_vision::VisionError;
 
 /// Erros retornados pelo runtime.
 #[derive(Debug)]
 pub enum RuntimeError {
+    /// Erro no encoder visual.
+    Vision(VisionError),
     /// Erro ao abrir ou ler o arquivo GGUF.
     Gguf(GgufError),
     /// Erro de modelo (configuração, pesos, KV cache ou execução).
@@ -29,6 +32,7 @@ pub enum RuntimeError {
 impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Vision(err) => write!(f, "{err}"),
             Self::Gguf(err) => write!(f, "erro GGUF: {err}"),
             Self::Model(err) => write!(f, "{err}"),
             Self::Backend(err) => write!(f, "erro de backend: {err}"),
@@ -43,6 +47,12 @@ impl fmt::Display for RuntimeError {
 }
 
 impl std::error::Error for RuntimeError {}
+
+impl From<VisionError> for RuntimeError {
+    fn from(err: VisionError) -> Self {
+        Self::Vision(err)
+    }
+}
 
 impl From<GgufError> for RuntimeError {
     fn from(err: GgufError) -> Self {

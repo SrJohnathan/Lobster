@@ -52,7 +52,8 @@ pub(crate) fn decode_bytes(tokenizer: &Tokenizer, ids: &[u32]) -> Result<Vec<u8>
 fn piece_bytes(kind: &TokenizerKind, id: u32, data: &TokenData) -> Result<Vec<u8>, TokenizerError> {
     match kind {
         TokenizerKind::Spm(_) => Ok(spm_piece_bytes(id, data)?),
-        TokenizerKind::Bpe(_) => Ok(bpe_piece_bytes(id, data)?),
+        TokenizerKind::Bpe(bpe) if bpe.is_metaspace() => spm_piece_bytes(id, data),
+        TokenizerKind::Bpe(_) => bpe_piece_bytes(id, data),
     }
 }
 

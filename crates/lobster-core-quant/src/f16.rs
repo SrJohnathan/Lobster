@@ -7,6 +7,7 @@
 
 /// Valor armazenado em IEEE 754 binary16.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(transparent)]
 pub struct F16(u16);
 
 impl F16 {

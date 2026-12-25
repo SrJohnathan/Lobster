@@ -4,6 +4,7 @@
 //! (licença MIT), adaptada aos tipos do Lobster. Só é compilada em `x86_64`;
 //! o chamador garante AVX2 e FMA via detecção em runtime.
 
+mod legacy;
 mod q4_k;
 mod q4_k_8x8;
 mod q4_k_8x8_common;
@@ -14,6 +15,7 @@ mod q6_k_group4;
 
 use std::arch::x86_64::*;
 
+pub(crate) use legacy::legacy_dot;
 pub(crate) use q4_k::q4_k_q8_k_avx2;
 pub(crate) use q4_k_8x8::q4_k_8x8_q8_k_avx2;
 pub(crate) use q4_k_8x8_gemm::q4_k_8x8_q8_k_gemm4_avx2;

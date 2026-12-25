@@ -9,6 +9,7 @@ members = [
     "crates/lobster-core-wgpu",
     "crates/lobster-llm-gguf",
     "crates/lobster-llm-models",
+    "crates/lobster-llm-vision",
     "crates/lobster-llm-tokenizer",
     "crates/lobster-llm-runtime",
     "crates/lobster-server",
@@ -31,6 +32,7 @@ lobster-core-wgpu = { path = "crates/lobster-core-wgpu" }
 lobster-llm-gguf = { path = "crates/lobster-llm-gguf" }
 lobster-llm-tokenizer = { path = "crates/lobster-llm-tokenizer" }
 lobster-llm-models = { path = "crates/lobster-llm-models" }
+lobster-llm-vision = { path = "crates/lobster-llm-vision" }
 lobster-llm-runtime = { path = "crates/lobster-llm-runtime" }
 lobster-server = { path = "crates/lobster-server" }
 

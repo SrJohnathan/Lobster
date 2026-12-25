@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn renderiza_turnos_gemma4() {
+    let template = ChatTemplate::from_jinja("<|turn> <turn|>", "").unwrap();
+    assert_eq!(template, ChatTemplate::Gemma4);
+    let messages = [ChatMessage::user("Olá"), ChatMessage::assistant("Oi")];
+    assert_eq!(
+        template.render(&messages, true).unwrap(),
+        "<|turn>user\nOlá<turn|>\n<|turn>model\nOi<turn|>\n<|turn>model\n"
+    );
+}
+
+#[test]
 fn renderiza_role_tags_com_eos_e_prompt_de_geracao() {
     let template = ChatTemplate::from_jinja(
         "{% for message in messages %}{% if message['role'] == 'system' %}{{ '<|system|>\\n' + message['content'] + eos_token }}{% elif message['role'] == 'user' %}{{ '<|user|>\\n' + message['content'] + eos_token }}{% elif message['role'] == 'assistant' %}{{ '<|assistant|>\\n' + message['content'] + eos_token }}{% endif %}{% if loop.last and add_generation_prompt %}{{ '<|assistant|>' }}{% endif %}{% endfor %}",

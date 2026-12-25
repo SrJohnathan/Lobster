@@ -15,6 +15,8 @@ pub(crate) enum PreTokenizer {
     Llama3,
     /// Padrão Qwen 2: igual ao LLaMA 3, mas cada dígito é um pedaço separado.
     Qwen2,
+    /// Gemma 4 usa BPE com espaços escapados e separação de quebras de linha.
+    Gemma4,
 }
 
 /// Propriedades de um caractere usadas pelos padrões de pré-tokenização.
@@ -49,9 +51,25 @@ pub(crate) fn split(pre: PreTokenizer, text: &str) -> Vec<String> {
         PreTokenizer::Gpt2 => split_gpt2(&chars),
         PreTokenizer::Llama3 => split_llama_like(&chars, false),
         PreTokenizer::Qwen2 => split_llama_like(&chars, true),
+        PreTokenizer::Gemma4 => split_gemma4(&chars),
     }
 }
 
+// Preserva o texto inteiro entre sequências de CR/LF.
+fn split_gemma4(chars: &[char]) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let newline = matches!(chars[start], '\r' | '\n');
+        let mut end = start + 1;
+        while end < chars.len() && matches!(chars[end], '\r' | '\n') == newline {
+            end += 1;
+        }
+        push_word(&mut words, chars, start, end);
+        start = end;
+    }
+    words
+}
 /// Anexa `chars[start..end]` à lista de pedaços quando o intervalo não é vazio.
 fn push_word(words: &mut Vec<String>, chars: &[char], start: usize, end: usize) {
     if end > start {

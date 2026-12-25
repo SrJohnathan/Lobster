@@ -10,6 +10,7 @@
 mod backend;
 mod chat;
 mod error;
+mod model_dispatch;
 mod rng;
 mod runtime;
 mod sampling;
@@ -18,6 +19,7 @@ mod stop;
 pub use backend::BackendKind;
 pub use chat::{ChatMessage, ChatTemplate, Role};
 pub use error::RuntimeError;
+pub use lobster_llm_vision::{Gemma4Vision, LlavaVision};
 pub use runtime::{Runtime, Session};
 pub use sampling::{GenerationConfig, Sampler, SamplingParams};
 pub use stop::StopSequences;

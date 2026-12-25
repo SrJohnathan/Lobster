@@ -306,6 +306,12 @@ pub(crate) fn dot_row_with(
     dtype: DType,
 ) -> f32 {
     #[cfg(target_arch = "x86_64")]
+    if matches!(dtype, DType::Q4_0 | DType::Q8_0) && crate::simd_avx2::available() {
+        // SAFETY: AVX2/FMA foram detectados e a matriz validada contém blocos
+        // completos, com 32 ativações F32 por bloco.
+        return unsafe { crate::simd_avx2::legacy_dot(row_data, x, dtype) };
+    }
+    #[cfg(target_arch = "x86_64")]
     if let Some(q8) = q8 {
         // SAFETY: `prepare_q8` só devolve blocos quando `use_q8k_kernel`
         // confirmou AVX2+FMA e o formato é Q4_K/Q6_K; `QuantMatrix` garante

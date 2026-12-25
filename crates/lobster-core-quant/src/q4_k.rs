@@ -22,7 +22,7 @@ const FORMAT: &str = "Q4_K";
 /// As quatro primeiras posições guardam os 6 bits baixos em `scales[j]` e
 /// `scales[j+4]`; as quatro últimas usam os 2 bits altos daquelas posições,
 /// exatamente como `get_scale_min_k4` do ggml.
-fn scale_min(scales: &[u8; SCALE_BYTES], j: usize) -> (u8, u8) {
+pub(crate) fn scale_min(scales: &[u8; SCALE_BYTES], j: usize) -> (u8, u8) {
     if j < 4 {
         (scales[j] & 63, scales[j + 4] & 63)
     } else {

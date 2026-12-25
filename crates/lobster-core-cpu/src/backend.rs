@@ -14,6 +14,20 @@ use crate::validate::{
 };
 
 impl Backend for CpuBackend {
+    fn mat_vec_group(
+        &self,
+        input: &Tensor,
+        products: &mut [(&Tensor, &mut Tensor)],
+    ) -> Result<(), BackendError> {
+        if crate::projection_group::eligible(self, input, products) {
+            return crate::projection_group::execute(self, input, products);
+        }
+        for (weight, output) in products {
+            self.mat_vec(weight, input, output)?;
+        }
+        Ok(())
+    }
+
     fn mat_vec(
         &self,
         weight: &Tensor,
