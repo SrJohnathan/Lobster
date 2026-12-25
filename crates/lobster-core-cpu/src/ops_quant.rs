@@ -159,14 +159,10 @@ pub(crate) fn mat_vec_parallel(
     }
     let dtype = matrix.dtype;
     let rows = matrix.rows;
-    let threads = pool.threads();
     if let Some(out) = output.as_f32_mut() {
         let base = SharedPtr::new(out.as_mut_ptr());
-        pool.execute(move |worker| {
-            let chunk = rows.div_ceil(threads);
-            let start = (worker * chunk).min(rows);
-            let end = ((worker + 1) * chunk).min(rows);
-            for row in start..end {
+        pool.for_each_range(rows, move |range| {
+            for row in range {
                 let value = dot_row_with(matrix.row(row), x, q8_slice, dtype);
                 // SAFETY: cada worker escreve apenas em [start, end), faixas disjuntas.
                 unsafe {
@@ -178,11 +174,8 @@ pub(crate) fn mat_vec_parallel(
     }
     let mut temp = vec![0.0f32; rows];
     let base = SharedPtr::new(temp.as_mut_ptr());
-    pool.execute(move |worker| {
-        let chunk = rows.div_ceil(threads);
-        let start = (worker * chunk).min(rows);
-        let end = ((worker + 1) * chunk).min(rows);
-        for row in start..end {
+    pool.for_each_range(rows, move |range| {
+        for row in range {
             let value = dot_row_with(matrix.row(row), x, q8_slice, dtype);
             // SAFETY: cada worker escreve apenas em [start, end), faixas disjuntas.
             unsafe {
@@ -231,14 +224,10 @@ fn mat_vec_repacked_parallel(
     let groups = packed.row_groups();
     let blocks = packed.blocks_per_row();
     let q8 = &q8[..blocks];
-    let threads = pool.threads();
     if let Some(out) = output.as_f32_mut() {
         let base = SharedPtr::new(out.as_mut_ptr());
-        pool.execute(move |worker| {
-            let chunk = groups.div_ceil(threads);
-            let start = (worker * chunk).min(groups);
-            let end = ((worker + 1) * chunk).min(groups);
-            for group in start..end {
+        pool.for_each_range(groups, move |range| {
+            for group in range {
                 let mut out_group = [0.0f32; 8];
                 // SAFETY: cada worker lê o peso inteiro e escreve só no seu grupo.
                 unsafe {
@@ -257,11 +246,8 @@ fn mat_vec_repacked_parallel(
     }
     let mut temp = vec![0.0f32; rows];
     let base = SharedPtr::new(temp.as_mut_ptr());
-    pool.execute(move |worker| {
-        let chunk = groups.div_ceil(threads);
-        let start = (worker * chunk).min(groups);
-        let end = ((worker + 1) * chunk).min(groups);
-        for group in start..end {
+    pool.for_each_range(groups, move |range| {
+        for group in range {
             let mut out = [0.0f32; 8];
             // SAFETY: cada worker lê o peso inteiro e escreve só no seu grupo.
             unsafe {

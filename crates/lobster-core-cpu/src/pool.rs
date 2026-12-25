@@ -3,7 +3,7 @@
 //! No caminho quente de inferência (dezenas de despachos paralelos por token),
 //! o chamador e os workers coordenam via variáveis atômicas (`generation`,
 //! `remaining`), sem adquirir `Mutex` quando os workers estão girando. Os
-//! workers só dormem no `Condvar` após `SPIN_DURATION` de ociosidade, com
+//! workers podem girar antes de dormir no `Condvar`, com
 //! protocolo `SeqCst` livre de *lost wakeup*. `execute` é serializado entre
 //! chamadores concorrentes e propaga pânicos de workers.
 
@@ -18,11 +18,15 @@ use std::time::{Duration, Instant};
 
 use lobster_core_backend::BackendError;
 
-/// Tempo máximo que um worker (ou o chamador) gira antes de dormir no condvar.
-///
-/// Mantido curto (100 µs) para não disputar boost/energia/SMT com a thread
-/// principal durante operações single-thread longas (ex.: atenção em lote).
-const SPIN_DURATION: Duration = Duration::from_micros(100);
+#[path = "pool_profile.rs"]
+mod profile;
+
+#[path = "pool_worker.rs"]
+mod worker;
+use worker::{wait_workers, worker_loop};
+
+/// Tempo máximo de espera ativa do chamador antes de dormir na barreira.
+const CALLER_SPIN_DURATION: Duration = Duration::from_micros(100);
 /// Tempo de espera no condvar antes de reavaliar o estado.
 const PARK_TIMEOUT: Duration = Duration::from_millis(5);
 
@@ -39,6 +43,8 @@ unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
 
 struct Inner {
+    spin_duration: Duration,
+    profile: Option<profile::Profile>,
     generation: AtomicUsize,
     shutdown: AtomicBool,
     remaining: AtomicUsize,
@@ -65,6 +71,9 @@ pub(crate) struct SpinPool {
     inner: Arc<Inner>,
     dispatch: Mutex<()>,
     workers: Vec<JoinHandle<()>>,
+    dynamic: bool,
+    max_chunk: usize,
+    caller_idle: Mutex<Option<Instant>>,
 }
 
 impl fmt::Debug for SpinPool {
@@ -85,6 +94,11 @@ impl SpinPool {
     pub(crate) fn new(threads: usize) -> Result<Self, BackendError> {
         let threads = threads.max(1);
         let inner = Arc::new(Inner {
+            spin_duration: std::env::var("LOBSTER_POOL_SPIN_US")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .map_or(Duration::ZERO, |us| Duration::from_micros(us.min(10_000))),
+            profile: profile::Profile::from_env(threads),
             generation: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             remaining: AtomicUsize::new(0),
@@ -112,12 +126,52 @@ impl SpinPool {
             inner,
             dispatch: Mutex::new(()),
             workers,
+            dynamic: std::env::var_os("LOBSTER_POOL_SCHEDULE").as_deref()
+                != Some(std::ffi::OsStr::new("fixed")),
+            max_chunk: std::env::var("LOBSTER_POOL_CHUNK")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(64)
+                .clamp(1, 4096),
+            caller_idle: Mutex::new(None),
         })
     }
 
     /// Número de threads do pool (incluindo o chamador).
     pub(crate) fn threads(&self) -> usize {
         self.threads
+    }
+
+    /// Distribui intervalos disjuntos. No modo dinâmico, cada worker reserva
+    /// pequenos chunks por contador atômico até esgotar o trabalho.
+    pub(crate) fn for_each_range<F>(&self, total: usize, task: F)
+    where
+        F: Fn(std::ops::Range<usize>) + Sync,
+    {
+        let next = AtomicUsize::new(0);
+        let fixed = total.div_ceil(self.threads);
+        let grain = total
+            .div_ceil(self.threads.saturating_mul(8))
+            .clamp(1, self.max_chunk);
+        self.execute(|worker| {
+            // Reserva espaço para a última tentativa de cada worker sem wraparound.
+            if self.dynamic
+                && total
+                    .checked_add(grain.saturating_mul(self.threads))
+                    .is_some()
+            {
+                loop {
+                    let start = next.fetch_add(grain, Ordering::Relaxed);
+                    if start >= total {
+                        break;
+                    }
+                    task(start..start.saturating_add(grain).min(total));
+                }
+            } else {
+                let start = worker.saturating_mul(fixed).min(total);
+                task(start..start.saturating_add(fixed).min(total));
+            }
+        });
     }
 
     /// Executa `task(worker)` em todos os workers; o worker 0 é o chamador.
@@ -164,8 +218,27 @@ impl SpinPool {
             self.inner.start_cv.notify_all();
         }
 
+        let caller_start = self.inner.profile.as_ref().map(|profile| {
+            let mut idle = self
+                .caller_idle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            profile.start(0, idle.take())
+        });
         let caller_result = catch_unwind(AssertUnwindSafe(|| task(0)));
+        if let (Some(profile), Some(start)) = (&self.inner.profile, caller_start) {
+            profile.finish(0, start);
+        }
+        let barrier_start = self.inner.profile.as_ref().map(|_| Instant::now());
         wait_workers(&self.inner);
+        if let (Some(profile), Some(start)) = (&self.inner.profile, barrier_start) {
+            profile.barrier(start);
+            profile.complete_generation();
+            *self
+                .caller_idle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+        }
 
         // SAFETY: todos os workers já concluíram (`remaining == 0`).
         unsafe {
@@ -190,37 +263,6 @@ impl SpinPool {
     }
 }
 
-/// Espera os workers zerarem `remaining`: gira primeiro e dorme só se atrasar.
-fn wait_workers(inner: &Inner) {
-    if inner.remaining.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let spin_start = Instant::now();
-    let mut spins = 0u32;
-    while inner.remaining.load(Ordering::Acquire) > 0 {
-        std::hint::spin_loop();
-        spins = spins.wrapping_add(1);
-        if spins & 0x3FF == 0 && spin_start.elapsed() >= SPIN_DURATION {
-            break;
-        }
-    }
-    if inner.remaining.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let mut guard = inner
-        .done_mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    inner.caller_waiting.store(true, Ordering::SeqCst);
-    while inner.remaining.load(Ordering::SeqCst) > 0 {
-        guard = inner
-            .done_cv
-            .wait(guard)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-    }
-    inner.caller_waiting.store(false, Ordering::Release);
-}
-
 impl Drop for SpinPool {
     fn drop(&mut self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
@@ -243,88 +285,8 @@ impl Drop for SpinPool {
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
-    }
-}
-
-/// Laço de um worker: gira em atômicos, dorme só após ociosidade e executa o job.
-fn worker_loop(inner: Arc<Inner>, index: usize) {
-    let mut seen = 0usize;
-    loop {
-        if inner.shutdown.load(Ordering::Relaxed) {
-            return;
-        }
-        let mut generation = inner.generation.load(Ordering::Acquire);
-        if generation == seen {
-            let spin_start = Instant::now();
-            let mut spins = 0u32;
-            while generation == seen && !inner.shutdown.load(Ordering::Relaxed) {
-                std::hint::spin_loop();
-                spins = spins.wrapping_add(1);
-                if spins & 0x3FF == 0 && spin_start.elapsed() >= SPIN_DURATION {
-                    break;
-                }
-                generation = inner.generation.load(Ordering::Acquire);
-            }
-        }
-        if generation == seen {
-            let mut guard = inner
-                .park_mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            inner.parked_workers.fetch_add(1, Ordering::SeqCst);
-            while inner.generation.load(Ordering::SeqCst) == seen
-                && !inner.shutdown.load(Ordering::SeqCst)
-            {
-                let (next_guard, timeout) = inner
-                    .start_cv
-                    .wait_timeout(guard, PARK_TIMEOUT)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard = next_guard;
-                if timeout.timed_out() {
-                    break;
-                }
-            }
-            inner.parked_workers.fetch_sub(1, Ordering::Release);
-            drop(guard);
-            if inner.shutdown.load(Ordering::Relaxed) {
-                return;
-            }
-            generation = inner.generation.load(Ordering::Acquire);
-            if generation == seen {
-                continue;
-            }
-        }
-        if inner.shutdown.load(Ordering::Relaxed) {
-            return;
-        }
-        seen = generation;
-        // SAFETY: `generation > seen` (`Acquire`/`SeqCst`) garante que `job`
-        // foi publicado pelo chamador e permanece válido até `remaining` zerar.
-        let Some(job) = (unsafe { *inner.job.get() }) else {
-            continue;
-        };
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            // SAFETY: a closure do chamador está viva até o decremento abaixo.
-            unsafe { (job.call)(job.data, index) }
-        }));
-        if let Err(payload) = result {
-            let mut panic = inner
-                .panic_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if panic.is_none() {
-                *panic = Some(payload);
-                inner.panic_flag.store(true, Ordering::Release);
-            }
-        }
-        if inner.remaining.fetch_sub(1, Ordering::SeqCst) == 1
-            && inner.caller_waiting.load(Ordering::SeqCst)
-        {
-            let _guard = inner
-                .done_mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            inner.done_cv.notify_all();
+        if let Some(profile) = &self.inner.profile {
+            profile.report();
         }
     }
 }

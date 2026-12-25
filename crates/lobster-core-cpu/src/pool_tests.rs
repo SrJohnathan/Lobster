@@ -79,7 +79,7 @@ fn serializa_execucoes_concorrentes() {
 #[test]
 fn acorda_workers_apos_dormirem_e_suporta_muitos_despachos() {
     let pool = SpinPool::new(4).expect("pool");
-    // Aguarda mais que `SPIN_DURATION` para forçar os workers a dormir.
+    // Aguarda além da janela de spin padrão para exercitar a retomada.
     thread::sleep(Duration::from_millis(10));
     let total = AtomicUsize::new(0);
     for _ in 0..200 {
@@ -88,4 +88,25 @@ fn acorda_workers_apos_dormirem_e_suporta_muitos_despachos() {
         });
     }
     assert_eq!(total.load(Ordering::Relaxed), 800);
+}
+
+#[test]
+fn divisao_fixa_e_dinamica_cobrem_cada_indice_uma_vez() {
+    let mut pool = SpinPool::new(6).expect("pool");
+    for dynamic in [false, true] {
+        pool.dynamic = dynamic;
+        for total in [0, 1, 5, 6, 7, 127, 1025] {
+            let counts: Vec<_> = (0..total).map(|_| AtomicUsize::new(0)).collect();
+            pool.for_each_range(total, |range| {
+                for index in range {
+                    counts[index].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            assert!(
+                counts
+                    .iter()
+                    .all(|count| count.load(Ordering::Relaxed) == 1)
+            );
+        }
+    }
 }

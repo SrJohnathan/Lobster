@@ -116,7 +116,6 @@ pub(crate) fn mat_mul_parallel(
     };
     let q8_slice = q8_cached.or(q8_owned.as_deref());
     let rows = matrix.rows;
-    let threads = pool.threads();
     if let (Some(packed), Some(blocks)) = (packed, q8_slice)
         && packed.rows() == rows
         && packed.columns() == matrix.cols
@@ -124,11 +123,8 @@ pub(crate) fn mat_mul_parallel(
         let groups = packed.row_groups();
         if let Some(out) = output.as_f32_mut() {
             let base = SharedPtr::new(out.as_mut_ptr());
-            pool.execute(move |worker| {
-                let chunk = groups.div_ceil(threads);
-                let start = (worker * chunk).min(groups);
-                let end = ((worker + 1) * chunk).min(groups);
-                for group in start..end {
+            pool.for_each_range(groups, move |range| {
+                for group in range {
                     // SAFETY: cada worker escreve apenas em [group*8, group*8+8) por token.
                     unsafe { fill_group_direct_ptr(packed, group, blocks, batch, rows, &base) };
                 }
@@ -137,11 +133,8 @@ pub(crate) fn mat_mul_parallel(
         }
         let mut temp = vec![0.0f32; rows * batch];
         let base = SharedPtr::new(temp.as_mut_ptr());
-        pool.execute(move |worker| {
-            let chunk = groups.div_ceil(threads);
-            let start = (worker * chunk).min(groups);
-            let end = ((worker + 1) * chunk).min(groups);
-            for group in start..end {
+        pool.for_each_range(groups, move |range| {
+            for group in range {
                 // SAFETY: cada worker escreve apenas nas suas linhas.
                 let slots = unsafe { base.slice_mut(group * 8 * batch, 8 * batch) };
                 fill_group_temp(packed, group, blocks, batch, slots);
@@ -154,11 +147,8 @@ pub(crate) fn mat_mul_parallel(
     let dtype = matrix.dtype;
     if let Some(out) = output.as_f32_mut() {
         let base = SharedPtr::new(out.as_mut_ptr());
-        pool.execute(move |worker| {
-            let chunk = rows.div_ceil(threads);
-            let start = (worker * chunk).min(rows);
-            let end = ((worker + 1) * chunk).min(rows);
-            for row in start..end {
+        pool.for_each_range(rows, move |range| {
+            for row in range {
                 // SAFETY: cada worker escreve apenas em `t * rows + row` para [start, end).
                 unsafe {
                     fill_row_direct(
@@ -180,11 +170,8 @@ pub(crate) fn mat_mul_parallel(
     }
     let mut temp = vec![0.0f32; rows * batch];
     let base = SharedPtr::new(temp.as_mut_ptr());
-    pool.execute(move |worker| {
-        let chunk = rows.div_ceil(threads);
-        let start = (worker * chunk).min(rows);
-        let end = ((worker + 1) * chunk).min(rows);
-        for row in start..end {
+    pool.for_each_range(rows, move |range| {
+        for row in range {
             // SAFETY: cada worker escreve apenas nas suas linhas [start, end).
             let slots = unsafe { base.slice_mut(row * batch, batch) };
             fill_row_temp(matrix.row(row), x, q8_slice, per_token, cols, dtype, slots);

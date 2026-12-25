@@ -101,11 +101,8 @@ pub(crate) fn execute(
         });
     }
     let groups: usize = projections.iter().map(|p| p.matrix.rows / GROUP_ROWS).sum();
-    let threads = pool.threads();
-    pool.execute(|worker| {
-        let chunk = groups.div_ceil(threads);
-        let start = (worker * chunk).min(groups);
-        let end = ((worker + 1) * chunk).min(groups);
+    pool.for_each_range(groups, |range| {
+        let (start, end) = (range.start, range.end);
         let mut offset = 0;
         for projection in &projections {
             let count = projection.matrix.rows / GROUP_ROWS;
