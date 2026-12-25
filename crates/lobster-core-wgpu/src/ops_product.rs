@@ -1,0 +1,222 @@
+//! Produto matriz-matriz e matriz-vetor no backend WGPU.
+//!
+//! Pesos densos (F32/F16) são convertidos para F32 no host; pesos quantizados
+//! são enviados crus e consumidos bloco a bloco pelo shader `mat_mul_quant`,
+//! sem expansão da matriz. O shader denso atende `mat_vec` com lote 1.
+
+use lobster_core_backend::BackendError;
+use lobster_core_tensor::{DType, Tensor};
+
+use crate::device::WgpuBackend;
+use crate::host::{dense_to_f32_bytes, quant_format_id, write_dense_from_f32_bytes};
+use crate::metrics::Slot;
+use crate::shader::ShaderKind;
+use crate::validate::{checked_count, expect_dense, expect_rank, expect_shape, f32_bytes, to_u32};
+
+/// Matriz quantizada validada em linhas de blocos completos.
+pub(crate) struct QuantMatrix<'a> {
+    pub(crate) source: &'a Tensor,
+    pub(crate) dtype: DType,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+    pub(crate) row_bytes: usize,
+}
+
+impl<'a> QuantMatrix<'a> {
+    /// Valida forma, alinhamento de colunas e tamanho dos bytes de blocos.
+    pub(crate) fn new(weight: &'a Tensor, op: &'static str) -> Result<Self, BackendError> {
+        let dtype = weight.dtype();
+        let Some(data) = weight.as_bytes() else {
+            return Err(BackendError::UnsupportedDType { op, dtype });
+        };
+        let dims = weight.shape().dims();
+        let (rows, cols) = (dims[0], dims[1]);
+        let block_values = dtype.block_values();
+        if cols % block_values != 0 {
+            return Err(BackendError::ShapeMismatch {
+                op,
+                detail: format!(
+                    "colunas ({cols}) não são múltiplas do bloco de {block_values} valores de {}",
+                    dtype.as_str()
+                ),
+            });
+        }
+        let row_bytes = cols / block_values * dtype.block_bytes();
+        let expected = rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| BackendError::ShapeMismatch {
+                op,
+                detail: "dimensões quantizadas excedem o tamanho representável".to_owned(),
+            })?;
+        if data.len() != expected {
+            return Err(BackendError::ShapeMismatch {
+                op,
+                detail: "dados quantizados inconsistentes com a forma".to_owned(),
+            });
+        }
+        Ok(Self {
+            source: weight,
+            dtype,
+            rows,
+            cols,
+            row_bytes,
+        })
+    }
+}
+
+/// Produto denso `output[lote, linhas] = weight[linhas, colunas] * input[lote, colunas]^T`.
+fn dense_product(
+    backend: &WgpuBackend,
+    op: &'static str,
+    weight: &Tensor,
+    input: &Tensor,
+    output: &mut Tensor,
+    batch: usize,
+) -> Result<(), BackendError> {
+    let dims = weight.shape().dims();
+    let (rows, cols) = (dims[0], dims[1]);
+    let rows_u32 = to_u32(op, rows, "linhas")?;
+    let cols_u32 = to_u32(op, cols, "colunas")?;
+    let batch_u32 = to_u32(op, batch, "lote")?;
+    let input_bytes = dense_to_f32_bytes(input);
+    let mut params = [0u32; 16];
+    params[0] = rows_u32;
+    params[1] = cols_u32;
+    params[2] = batch_u32;
+    let groups = [rows_u32, batch_u32, 1];
+    let output_len = f32_bytes(
+        op,
+        checked_count(op, rows, batch, "tamanho da saída")?,
+        "saída",
+    )?;
+    let outputs = backend.execute(
+        op,
+        ShaderKind::MatMulDense,
+        groups,
+        params,
+        [
+            Slot::Weight(weight),
+            Slot::Read(&input_bytes),
+            Slot::Write(output_len),
+            Slot::Empty,
+        ],
+    )?;
+    write_dense_from_f32_bytes(output, &outputs[2]);
+    Ok(())
+}
+
+/// Produto com peso quantizado `output[lote, linhas] = weight * input^T`.
+fn quantized_product(
+    backend: &WgpuBackend,
+    op: &'static str,
+    matrix: &QuantMatrix<'_>,
+    input: &Tensor,
+    output: &mut Tensor,
+    batch: usize,
+) -> Result<(), BackendError> {
+    let dtype_id = quant_format_id(matrix.dtype).ok_or(BackendError::UnsupportedDType {
+        op,
+        dtype: matrix.dtype,
+    })?;
+    let rows_u32 = to_u32(op, matrix.rows, "linhas")?;
+    let cols_u32 = to_u32(op, matrix.cols, "colunas")?;
+    let batch_u32 = to_u32(op, batch, "lote")?;
+    let row_bytes = to_u32(op, matrix.row_bytes, "bytes por linha")?;
+    let input_bytes = dense_to_f32_bytes(input);
+    let mut params = [0u32; 16];
+    params[0] = dtype_id;
+    params[1] = rows_u32;
+    params[2] = cols_u32;
+    params[3] = batch_u32;
+    params[4] = row_bytes;
+    params[5] = matrix.dtype.block_values() as u32;
+    params[6] = matrix.dtype.block_bytes() as u32;
+    let groups = [rows_u32, batch_u32, 1];
+    let output_len = f32_bytes(
+        op,
+        checked_count(op, matrix.rows, batch, "tamanho da saída")?,
+        "saída",
+    )?;
+    let shader = match matrix.dtype {
+        DType::Q4_K => ShaderKind::MatMulQ4K,
+        DType::Q6_K => ShaderKind::MatMulQ6K,
+        _ => ShaderKind::MatMulQuant,
+    };
+    let outputs = backend.execute(
+        op,
+        shader,
+        groups,
+        params,
+        [
+            Slot::Weight(matrix.source),
+            Slot::Read(&input_bytes),
+            Slot::Write(output_len),
+            Slot::Empty,
+        ],
+    )?;
+    write_dense_from_f32_bytes(output, &outputs[2]);
+    Ok(())
+}
+
+/// Valida e executa `mat_vec` (produto matriz-vetor).
+pub(crate) fn mat_vec(
+    backend: &WgpuBackend,
+    weight: &Tensor,
+    input: &Tensor,
+    output: &mut Tensor,
+) -> Result<(), BackendError> {
+    const OP: &str = "mat_vec";
+    expect_rank(weight, OP, 2, "2 ([linhas, colunas])")?;
+    expect_rank(input, OP, 1, "1 ([colunas])")?;
+    expect_rank(output, OP, 1, "1 ([linhas])")?;
+    let dims = weight.shape().dims();
+    let (rows, cols) = (dims[0], dims[1]);
+    expect_shape(input, OP, &[cols])?;
+    expect_shape(output, OP, &[rows])?;
+    expect_dense(input, OP)?;
+    expect_dense(output, OP)?;
+    if weight.dtype().is_quantized() {
+        let matrix = QuantMatrix::new(weight, OP)?;
+        return quantized_product(backend, OP, &matrix, input, output, 1);
+    }
+    expect_dense(weight, OP)?;
+    dense_product(backend, OP, weight, input, output, 1)
+}
+
+/// Valida e executa `mat_mul` (produto matriz-matriz em lote).
+pub(crate) fn mat_mul(
+    backend: &WgpuBackend,
+    weight: &Tensor,
+    input: &Tensor,
+    output: &mut Tensor,
+) -> Result<(), BackendError> {
+    const OP: &str = "mat_mul";
+    expect_rank(weight, OP, 2, "2 ([linhas, colunas])")?;
+    expect_rank(input, OP, 2, "2 ([lote, colunas])")?;
+    expect_rank(output, OP, 2, "2 ([lote, linhas])")?;
+    let w_dims = weight.shape().dims();
+    let (rows, cols) = (w_dims[0], w_dims[1]);
+    let i_dims = input.shape().dims();
+    let (batch, input_cols) = (i_dims[0], i_dims[1]);
+    if input_cols != cols {
+        return Err(BackendError::ShapeMismatch {
+            op: OP,
+            detail: format!("colunas da entrada ({input_cols}) diferentes das do peso ({cols})"),
+        });
+    }
+    if batch == 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "lote",
+        });
+    }
+    expect_shape(output, OP, &[batch, rows])?;
+    expect_dense(input, OP)?;
+    expect_dense(output, OP)?;
+    if weight.dtype().is_quantized() {
+        let matrix = QuantMatrix::new(weight, OP)?;
+        return quantized_product(backend, OP, &matrix, input, output, batch);
+    }
+    expect_dense(weight, OP)?;
+    dense_product(backend, OP, weight, input, output, batch)
+}

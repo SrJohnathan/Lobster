@@ -1,0 +1,18 @@
+[package]
+name = "lobster-core-wgpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lobster-core-backend.workspace = true
+lobster-core-tensor.workspace = true
+wgpu = { version = "27", default-features = false, features = ["std", "vulkan", "dx12", "wgsl"] }
+
+[dev-dependencies]
+lobster-core-cpu.workspace = true
+lobster-core-quant.workspace = true

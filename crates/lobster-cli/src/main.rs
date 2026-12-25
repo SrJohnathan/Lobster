@@ -21,11 +21,14 @@ Uso:
   lobster [OPÇÕES]
   lobster inspect <arquivo.gguf>
   lobster bench <arquivo.gguf> [--prompt N] [--gen N] [--context N] [--threads N]
+                 [--backend cpu|vulkan|wgpu]
   lobster generate <arquivo.gguf> --prompt TEXTO [--max N] [--context N] [--threads N]
+                   [--backend cpu|vulkan|wgpu]
                    [--temp F] [--top-k N] [--top-p F] [--min-p F]
                    [--repeat-penalty F] [--frequency-penalty F] [--presence-penalty F]
                    [--repeat-last-n N] [--seed N] [--stop TEXTO]
   lobster chat <arquivo.gguf> [--system TEXTO] [--message TEXTO] [--max N] [--context N] [--threads N]
+               [--backend cpu|vulkan|wgpu]
                [--temp F] [--top-k N] [--top-p F] [--min-p F]
                [--repeat-penalty F] [--frequency-penalty F] [--presence-penalty F]
                [--repeat-last-n N] [--seed N] [--stop TEXTO]
@@ -33,6 +36,8 @@ Uso:
 Opções:
   -h, --help       Exibe esta ajuda
   -V, --version    Exibe a versão
+  --backend B      Backend de execução: cpu (padrão), vulkan ou wgpu
+  --threads N      Threads do backend CPU (ignorado por vulkan/wgpu)
 
 Comandos:
   inspect          Exibe versão, alinhamento, metadados e tensores de um arquivo GGUF

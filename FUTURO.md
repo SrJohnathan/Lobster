@@ -1,16 +1,18 @@
 # Features futuras
 
-Roadmap de features e fases candidatas após a Fase 6 (concluída no escopo
-inicial). A Fase 7 (`lobster-core-wgpu`) já está planejada em
-[FASES.md](FASES.md); as seções abaixo registram o que vem depois e extensões
+Roadmap de features e fases candidatas após a Fase 7 (concluída no escopo
+inicial com `lobster-core-vulkan` e `lobster-core-wgpu`, ver
+[FASES.md](FASES.md)). As seções abaixo registram o que vem depois e extensões
 menores das fases já entregues.
 
 ## Status de partida
 
-- Fases 0–4 e 6 entregues (Fase 4 parcial: NEON adiado com Android, repack e
-  ajustes finos pendentes; Fase 6 concluída no escopo inicial).
+- Fases 0–4, 6 e 7 entregues no escopo inicial (Fase 4 parcial: NEON adiado
+  com Android, repack e ajustes finos pendentes).
 - Fase 5 (Android ARM64) adiada por decisão do usuário.
-- Fase 7 (WGPU) é a próxima fase planejada.
+- Pendências da Fase 7: integração opcional dos backends GPU no runtime/CLI
+  (CPU continua padrão/fallback), reutilização de buffers e pesos entre
+  operações, benchmarks de inferência completa e validação em outros hardwares.
 - Modelos suportados hoje: **Llama** e **Qwen2** (texto, GGUF F32/F16/Q8_0/
   Q4_0/Q4_K/Q6_K), com forward incremental, prefill em lote, amostragem,
   streaming, templates de conversa (`RoleTags`/TinyLlama e `ChatMl`), CLI
@@ -166,7 +168,7 @@ Escopo técnico:
 
 ### Fase 4 — CPU/desempenho
 - NEON (aarch64) validado em hardware ARM (junto com a Fase 5 adiada);
-- layouts intercalados/repack (`Q4_K_8`/`Q6_K_8`) e otimizações de decode;
+- repack Q4_K 8×8 concluído; repack `Q6_K_8` e otimizações de decode pendentes;
 - kernels AVX2 dedicados para Q8_0/Q4_0;
 - benchmarks em ambiente ocioso (o emulador Android em segundo plano adiciona
   ~2,4 núcleos de carga e grande variância);
@@ -182,10 +184,15 @@ Escopo técnico:
   `stream_options.include_usage`, `n > 1`, teste e2e automatizado;
 - template Gemma 4 (ferramentas/thinking) quando a Fase 8 existir.
 
-### Fase 7 — WGPU (já planejada)
-- `lobster-core-wgpu` como crate independente, começando por produto de
-  matrizes; medir transferência, dispatch, sincronização e memória; manter CPU
-  como fallback.
+### Fase 7 — Vulkan/WGPU (entregue no escopo inicial)
+- `lobster-core-vulkan` e `lobster-core-wgpu` como crates independentes, com
+  operações completas do contrato, testes contra o CPU e exemplos de benchmark
+  de produto de matrizes; pendências em [FASES.md](FASES.md):
+  - integrar backend GPU como opção explícita no runtime/CLI, mantendo o CPU
+    como padrão e fallback;
+  - reutilizar buffers/pesos e medir prefill/decode completos em GPU;
+  - validar em outra GPU/driver e em hardware limitado;
+  - especialização de shaders quantizados/atenção somente após perfilamento.
 
 ## Recursos locais para validação
 

@@ -1,9 +1,15 @@
 //! KV cache em F32 para atenção autorregressiva com uma query por passo.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use lobster_core_tensor::{Shape, Tensor};
 
 use crate::config::LlamaConfig;
 use crate::error::ModelError;
+use crate::workspace::Workspace;
+
+/// Identificador único de cada cache, usado por backends residentes.
+static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Cache de chaves e valores de todas as camadas.
 ///
@@ -17,6 +23,9 @@ pub struct KvCache {
     capacity: usize,
     n_kv: usize,
     head_dim: usize,
+    device_id: u64,
+    /// Workspace de decode reutilizado entre forwards desta sessão.
+    workspace: Option<Workspace>,
 }
 
 /// Tensores de chave e valor de uma camada.
@@ -63,7 +72,25 @@ impl KvCache {
             capacity,
             n_kv: config.n_kv_heads,
             head_dim: config.head_dim,
+            device_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            workspace: Some(Workspace::new(config)?),
         })
+    }
+
+    /// Retira o workspace de decode para reutilização durante um forward.
+    pub(crate) fn take_workspace(&mut self) -> Option<Workspace> {
+        self.workspace.take()
+    }
+
+    /// Devolve o workspace de decode ao cache após o forward.
+    pub(crate) fn put_workspace(&mut self, workspace: Workspace) {
+        self.workspace = Some(workspace);
+    }
+
+    /// Identificador estável deste cache para backends residentes.
+    #[must_use]
+    pub fn device_id(&self) -> u64 {
+        self.device_id
     }
 
     /// Quantidade de posições já preenchidas.

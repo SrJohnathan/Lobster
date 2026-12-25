@@ -44,12 +44,22 @@ pub(crate) fn mat_mul(
     let work = rows.saturating_mul(cols).saturating_mul(batch);
     let parallel = backend.pool().is_some() && rows >= 2 && work >= PARALLEL_MIN_WORK;
     if weight.dtype().is_quantized() {
+        let q8 = backend.q8_blocks(input, weight.dtype(), batch, cols);
+        let q8_slice = q8.as_deref().map(Vec::as_slice);
+        let packed = if q8_slice.is_some() {
+            backend.repacked_q4k(weight)
+        } else {
+            None
+        };
+        let packed_ref = packed.as_deref();
         if parallel {
             if let Some(pool) = backend.pool() {
-                return ops_quant_batch::mat_mul_parallel(weight, input, output, pool);
+                return ops_quant_batch::mat_mul_parallel(
+                    weight, input, output, pool, q8_slice, packed_ref,
+                );
             }
         }
-        return ops_quant_batch::mat_mul(weight, input, output);
+        return ops_quant_batch::mat_mul(weight, input, output, q8_slice, packed_ref);
     }
     expect_dense(weight, OP)?;
     ops_batch::mat_mul(weight, input, output);

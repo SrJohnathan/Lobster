@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use lobster_llm_runtime::Runtime;
+use lobster_llm_runtime::{BackendKind, Runtime};
+
+use crate::args;
 
 /// Opções do subcomando `lobster bench`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +20,8 @@ pub struct BenchOptions {
     pub context: usize,
     /// Threads do backend CPU.
     pub threads: usize,
+    /// Backend concreto (CPU por padrão).
+    pub backend: BackendKind,
 }
 
 impl BenchOptions {
@@ -32,6 +36,7 @@ impl BenchOptions {
             gen_tokens: 16,
             context: 256,
             threads,
+            backend: BackendKind::Cpu,
         }
     }
 
@@ -74,7 +79,7 @@ fn parse_usize(flag: &str, value: Option<&String>) -> Result<usize, String> {
 pub fn parse(args: &[String]) -> Result<BenchOptions, String> {
     let Some(first) = args.first() else {
         return Err(
-            "uso: lobster bench <arquivo.gguf> [--prompt N] [--gen N] [--context N] [--threads N]"
+            "uso: lobster bench <arquivo.gguf> [--prompt N] [--gen N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu]"
                 .to_owned(),
         );
     };
@@ -91,6 +96,7 @@ pub fn parse(args: &[String]) -> Result<BenchOptions, String> {
             "--gen" => options.gen_tokens = parse_usize(flag, value)?,
             "--context" => options.context = parse_usize(flag, value)?,
             "--threads" => options.threads = parse_usize(flag, value)?,
+            "--backend" => options.backend = args::parse_backend(flag, value)?,
             other => return Err(format!("opção desconhecida em bench: {other}")),
         }
         index += 2;
@@ -127,7 +133,7 @@ fn rate(count: usize, seconds: f64) -> f64 {
 pub fn run(options: &BenchOptions) -> Result<(), String> {
     options.validate()?;
     let load_start = Instant::now();
-    let runtime = Runtime::open_with_threads(&options.path, options.threads)
+    let runtime = Runtime::open_with_backend(&options.path, options.backend, options.threads)
         .map_err(|err| err.to_string())?;
     let load_s = load_start.elapsed().as_secs_f64();
 
@@ -158,6 +164,7 @@ pub fn run(options: &BenchOptions) -> Result<(), String> {
     let decode_s = decode_start.elapsed().as_secs_f64();
 
     println!("arquivo: {}", options.path.display());
+    println!("backend: {}", runtime.backend_kind());
     println!("threads: {}", options.threads);
     println!("contexto: {}", options.context);
     println!("prompt_tokens: {}", options.prompt_tokens);
@@ -193,6 +200,7 @@ mod tests {
         assert_eq!(options.gen_tokens, 16);
         assert_eq!(options.context, 256);
         assert!(options.threads >= 1);
+        assert_eq!(options.backend, BackendKind::Cpu);
 
         let options = parse(&args(&[
             "m.gguf",
@@ -204,12 +212,15 @@ mod tests {
             "8",
             "--threads",
             "3",
+            "--backend",
+            "vulkan",
         ]))
         .expect("opções válidas");
         assert_eq!(options.prompt_tokens, 4);
         assert_eq!(options.gen_tokens, 0);
         assert_eq!(options.context, 8);
         assert_eq!(options.threads, 3);
+        assert_eq!(options.backend, BackendKind::Vulkan);
     }
 
     #[test]
@@ -221,5 +232,6 @@ mod tests {
         assert!(parse(&args(&["m.gguf", "--prompt", "0"])).is_err());
         assert!(parse(&args(&["m.gguf", "--threads", "0"])).is_err());
         assert!(parse(&args(&["m.gguf", "--context", "4"])).is_err());
+        assert!(parse(&args(&["m.gguf", "--backend", "metal"])).is_err());
     }
 }

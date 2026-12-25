@@ -8,6 +8,7 @@
 
 mod batch_workspace;
 mod config;
+mod device_forward;
 mod error;
 mod kv_cache;
 mod llama;

@@ -1,6 +1,15 @@
 //! Tensor contíguo em layout row-major com armazenamento F32, F16 ou quantizado.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Contador global que garante identificadores únicos de conteúdo entre tensores.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Gera um identificador de conteúdo novo, sem reutilizar valores anteriores.
+pub(crate) fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 use crate::DType;
 use crate::F16;
@@ -19,6 +28,9 @@ use crate::storage::Storage;
 pub struct Tensor {
     pub(crate) shape: Shape,
     pub(crate) storage: Storage,
+    /// Identificador de conte�do usado por caches de backend; muda em toda
+    /// constru��o e em todo acesso mut�vel.
+    pub(crate) id: u64,
 }
 
 impl fmt::Debug for Tensor {
@@ -48,6 +60,7 @@ impl Tensor {
         Ok(Self {
             shape,
             storage: Storage::F32(data),
+            id: next_id(),
         })
     }
 
@@ -62,6 +75,7 @@ impl Tensor {
         Ok(Self {
             shape,
             storage: Storage::F16(data),
+            id: next_id(),
         })
     }
 
@@ -79,6 +93,7 @@ impl Tensor {
         Ok(Self {
             shape,
             storage: Storage::F32(data),
+            id: next_id(),
         })
     }
 
@@ -96,7 +111,20 @@ impl Tensor {
         Ok(Self {
             shape,
             storage: Storage::F16(data),
+            id: next_id(),
         })
+    }
+
+    /// Identificador estável do conteúdo atual do tensor.
+    ///
+    /// Caches de backend podem reutilizar derivados (por exemplo, buffers GPU
+    /// de pesos) enquanto o identificador não mudar. Ele muda a cada acesso
+    /// mutável (`as_f32_mut`/`as_f16_mut`) e nunca é reutilizado por outro
+    /// tensor criado depois; clonar preserva o identificador porque, neste
+    /// estágio, clones têm o mesmo conteúdo até um deles ser mutado.
+    #[must_use]
+    pub fn content_id(&self) -> u64 {
+        self.id
     }
 
     /// Forma do tensor.
@@ -143,10 +171,17 @@ impl Tensor {
     }
 
     /// Acesso mutável aos dados como `f32`, quando o tensor é F32.
+    ///
+    /// Qualquer chamada bem-sucedida invalida caches derivados do conteúdo
+    /// anterior ao atualizar o identificador de conteúdo.
     #[must_use]
     pub fn as_f32_mut(&mut self) -> Option<&mut [f32]> {
         match &mut self.storage {
-            Storage::F32(data) => Some(data),
+            Storage::F32(data) => {
+                let id = next_id();
+                self.id = id;
+                Some(data)
+            }
             Storage::F16(_) | Storage::Quantized { .. } => None,
         }
     }
@@ -161,10 +196,17 @@ impl Tensor {
     }
 
     /// Acesso mutável aos dados como `F16`, quando o tensor é F16.
+    ///
+    /// Qualquer chamada bem-sucedida invalida caches derivados do conteúdo
+    /// anterior ao atualizar o identificador de conteúdo.
     #[must_use]
     pub fn as_f16_mut(&mut self) -> Option<&mut [F16]> {
         match &mut self.storage {
-            Storage::F16(data) => Some(data),
+            Storage::F16(data) => {
+                let id = next_id();
+                self.id = id;
+                Some(data)
+            }
             Storage::F32(_) | Storage::Quantized { .. } => None,
         }
     }

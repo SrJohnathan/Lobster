@@ -42,6 +42,14 @@ pub enum BackendError {
         /// Quantidade de threads solicitada.
         threads: usize,
     },
+    /// Falha de execução no dispositivo ou driver, como alocação, sincronização
+    /// ou compilação de shader.
+    ExecutionFailed {
+        /// Nome da operação.
+        op: &'static str,
+        /// Descrição legível da falha.
+        detail: String,
+    },
 }
 
 impl fmt::Display for BackendError {
@@ -68,6 +76,9 @@ impl fmt::Display for BackendError {
             }
             Self::ThreadPoolFailed { threads } => {
                 write!(f, "não foi possível criar pool com {threads} threads")
+            }
+            Self::ExecutionFailed { op, detail } => {
+                write!(f, "{op}: falha de execução: {detail}")
             }
         }
     }

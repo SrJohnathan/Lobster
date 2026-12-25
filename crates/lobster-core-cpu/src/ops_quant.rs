@@ -7,6 +7,7 @@
 
 use crate::pool::SpinPool;
 use crate::q8k::{self, BlockQ8K};
+use crate::repack_cache::RepackedQ4K;
 use crate::shared_ptr::SharedPtr;
 use crate::slice::{Slice, SliceMut};
 use lobster_core_backend::BackendError;
@@ -102,16 +103,29 @@ pub(crate) fn mat_vec(
     weight: &Tensor,
     input: &Tensor,
     output: &mut Tensor,
+    q8_cached: Option<&[BlockQ8K]>,
+    packed: Option<&RepackedQ4K>,
 ) -> Result<(), BackendError> {
     let matrix = QuantMatrix::new(weight)?;
     let (owned, borrowed) = activations(input);
     let x: &[f32] = borrowed.unwrap_or(&owned);
-    let q8_blocks = prepare_q8(x, matrix.dtype);
+    let q8_owned = if q8_cached.is_none() {
+        prepare_q8(x, matrix.dtype)
+    } else {
+        None
+    };
+    let q8_blocks = q8_cached.or(q8_owned.as_deref());
+    if let (Some(packed), Some(blocks)) = (packed, q8_blocks) {
+        if packed.rows() == matrix.rows && packed.columns() == matrix.cols {
+            mat_vec_repacked(packed, blocks, output);
+            return Ok(());
+        }
+    }
     let mut y = SliceMut::new(output);
     for row in 0..matrix.rows {
         y.set(
             row,
-            dot_row_with(matrix.row(row), x, q8_blocks.as_deref(), matrix.dtype),
+            dot_row_with(matrix.row(row), x, q8_blocks, matrix.dtype),
         );
     }
     Ok(())
@@ -125,15 +139,43 @@ pub(crate) fn mat_vec_parallel(
     input: &Tensor,
     output: &mut Tensor,
     pool: &SpinPool,
+    q8_cached: Option<&[BlockQ8K]>,
+    packed: Option<&RepackedQ4K>,
 ) -> Result<(), BackendError> {
     let matrix = QuantMatrix::new(weight)?;
     let (owned, borrowed) = activations(input);
     let x: &[f32] = borrowed.unwrap_or(&owned);
-    let q8_blocks = prepare_q8(x, matrix.dtype);
-    let q8_slice = q8_blocks.as_deref();
+    let q8_owned = if q8_cached.is_none() {
+        prepare_q8(x, matrix.dtype)
+    } else {
+        None
+    };
+    let q8_slice = q8_cached.or(q8_owned.as_deref());
+    if let (Some(packed), Some(blocks)) = (packed, q8_slice) {
+        if packed.rows() == matrix.rows && packed.columns() == matrix.cols {
+            mat_vec_repacked_parallel(packed, blocks, output, pool);
+            return Ok(());
+        }
+    }
     let dtype = matrix.dtype;
     let rows = matrix.rows;
     let threads = pool.threads();
+    if let Some(out) = output.as_f32_mut() {
+        let base = SharedPtr::new(out.as_mut_ptr());
+        pool.execute(move |worker| {
+            let chunk = rows.div_ceil(threads);
+            let start = (worker * chunk).min(rows);
+            let end = ((worker + 1) * chunk).min(rows);
+            for row in start..end {
+                let value = dot_row_with(matrix.row(row), x, q8_slice, dtype);
+                // SAFETY: cada worker escreve apenas em [start, end), faixas disjuntas.
+                unsafe {
+                    base.write(row, value);
+                }
+            }
+        });
+        return Ok(());
+    }
     let mut temp = vec![0.0f32; rows];
     let base = SharedPtr::new(temp.as_mut_ptr());
     pool.execute(move |worker| {
@@ -148,9 +190,7 @@ pub(crate) fn mat_vec_parallel(
             }
         }
     });
-    if let Some(out) = output.as_f32_mut() {
-        out.copy_from_slice(&temp);
-    } else if let Some(out) = output.as_f16_mut() {
+    if let Some(out) = output.as_f16_mut() {
         for (slot, &value) in out.iter_mut().zip(temp.iter()) {
             *slot = F16::from_f32(value);
         }
@@ -158,6 +198,93 @@ pub(crate) fn mat_vec_parallel(
         unreachable!("saída densa validada pelo backend");
     }
     Ok(())
+}
+
+/// Produto matriz-vetor com peso Q4_K repackado em 8×8 (kernels AVX2).
+///
+/// O chamador garante AVX2/FMA (repack só é criado nesse caso), forma
+/// compatível e `q8` com um bloco por bloco de coluna.
+fn mat_vec_repacked(packed: &RepackedQ4K, q8: &[BlockQ8K], output: &mut Tensor) {
+    let blocks = packed.blocks_per_row();
+    let q8 = &q8[..blocks];
+    let mut y = SliceMut::new(output);
+    for group in 0..packed.row_groups() {
+        let mut out = [0.0f32; 8];
+        // SAFETY: o repack exige AVX2+FMA e `group` tem `blocks * 1152` bytes.
+        unsafe {
+            crate::simd_avx2::q4_k_8x8_q8_k_avx2(packed.group(group), blocks, q8, &mut out);
+        }
+        for (row, &value) in out.iter().enumerate() {
+            y.set(group * 8 + row, value);
+        }
+    }
+}
+
+/// Versão paralela: distribui grupos de 8 linhas no pool sem cópia extra em F32.
+fn mat_vec_repacked_parallel(
+    packed: &RepackedQ4K,
+    q8: &[BlockQ8K],
+    output: &mut Tensor,
+    pool: &SpinPool,
+) {
+    let rows = packed.rows();
+    let groups = packed.row_groups();
+    let blocks = packed.blocks_per_row();
+    let q8 = &q8[..blocks];
+    let threads = pool.threads();
+    if let Some(out) = output.as_f32_mut() {
+        let base = SharedPtr::new(out.as_mut_ptr());
+        pool.execute(move |worker| {
+            let chunk = groups.div_ceil(threads);
+            let start = (worker * chunk).min(groups);
+            let end = ((worker + 1) * chunk).min(groups);
+            for group in start..end {
+                let mut out_group = [0.0f32; 8];
+                // SAFETY: cada worker lê o peso inteiro e escreve só no seu grupo.
+                unsafe {
+                    crate::simd_avx2::q4_k_8x8_q8_k_avx2(
+                        packed.group(group),
+                        blocks,
+                        q8,
+                        &mut out_group,
+                    );
+                    let slots = base.slice_mut(group * 8, 8);
+                    slots.copy_from_slice(&out_group);
+                }
+            }
+        });
+        return;
+    }
+    let mut temp = vec![0.0f32; rows];
+    let base = SharedPtr::new(temp.as_mut_ptr());
+    pool.execute(move |worker| {
+        let chunk = groups.div_ceil(threads);
+        let start = (worker * chunk).min(groups);
+        let end = ((worker + 1) * chunk).min(groups);
+        for group in start..end {
+            let mut out = [0.0f32; 8];
+            // SAFETY: cada worker lê o peso inteiro e escreve só no seu grupo.
+            unsafe {
+                crate::simd_avx2::q4_k_8x8_q8_k_avx2(packed.group(group), blocks, q8, &mut out);
+                let slots = base.slice_mut(group * 8, 8);
+                slots.copy_from_slice(&out);
+            }
+        }
+    });
+    write_rows(&temp, output);
+}
+
+/// Copia `values` para uma saída densa F32 ou F16 já validada pelo backend.
+fn write_rows(values: &[f32], output: &mut Tensor) {
+    if let Some(out) = output.as_f32_mut() {
+        out.copy_from_slice(values);
+    } else if let Some(out) = output.as_f16_mut() {
+        for (slot, &value) in out.iter_mut().zip(values.iter()) {
+            *slot = F16::from_f32(value);
+        }
+    } else {
+        unreachable!("saída densa validada pelo backend");
+    }
 }
 
 /// Quantiza as ativações em Q8_K quando o kernel AVX2 vai ser usado.

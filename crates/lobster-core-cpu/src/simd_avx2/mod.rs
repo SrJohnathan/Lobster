@@ -5,6 +5,9 @@
 //! o chamador garante AVX2 e FMA via detecção em runtime.
 
 mod q4_k;
+mod q4_k_8x8;
+mod q4_k_8x8_common;
+mod q4_k_8x8_gemm;
 mod q4_k_group4;
 mod q6_k;
 mod q6_k_group4;
@@ -12,6 +15,8 @@ mod q6_k_group4;
 use std::arch::x86_64::*;
 
 pub(crate) use q4_k::q4_k_q8_k_avx2;
+pub(crate) use q4_k_8x8::q4_k_8x8_q8_k_avx2;
+pub(crate) use q4_k_8x8_gemm::q4_k_8x8_q8_k_gemm4_avx2;
 pub(crate) use q4_k_group4::q4_k_q8_k_group4_avx2;
 pub(crate) use q6_k::q6_k_q8_k_avx2;
 pub(crate) use q6_k_group4::q6_k_q8_k_group4_avx2;
@@ -19,6 +24,24 @@ pub(crate) use q6_k_group4::q6_k_q8_k_group4_avx2;
 /// Indica se a CPU suporta AVX2 e FMA (detecção em runtime).
 pub(crate) fn available() -> bool {
     is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+}
+
+/// Indica se a CPU suporta AVX2, FMA e F16C (detecção em runtime).
+pub(crate) fn f16c_available() -> bool {
+    available() && is_x86_feature_detected!("f16c")
+}
+
+/// Converte um F16 little-endian para F32 usando F16C (uma instrução, sem branch).
+///
+/// # Safety
+/// Requer CPU com F16C e `ptr` válido para leitura de 2 bytes.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(super) unsafe fn read_f16_f16c(ptr: *const u8) -> f32 {
+    // SAFETY: o chamador garante 2 bytes válidos (possivelmente desalinhados).
+    let bits = unsafe { u16::from_le(ptr.cast::<u16>().read_unaligned()) };
+    let v = _mm_cvtsi32_si128(i32::from(bits));
+    _mm_cvtss_f32(_mm_cvtph_ps(v))
 }
 
 /// Soma horizontal dos 8 floats de um vetor AVX.
@@ -55,6 +78,10 @@ pub(super) const K6_SHUFFLE: [u8; 128] = [
     11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14,
     14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15,
 ];
+
+#[cfg(test)]
+#[path = "q4_k_8x8_tests.rs"]
+mod tests_8x8;
 
 #[cfg(test)]
 mod tests {

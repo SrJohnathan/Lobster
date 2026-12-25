@@ -5,6 +5,8 @@ members = [
     "crates/lobster-core-tensor",
     "crates/lobster-core-backend",
     "crates/lobster-core-cpu",
+    "crates/lobster-core-vulkan",
+    "crates/lobster-core-wgpu",
     "crates/lobster-llm-gguf",
     "crates/lobster-llm-models",
     "crates/lobster-llm-tokenizer",
@@ -24,6 +26,8 @@ lobster-core-quant = { path = "crates/lobster-core-quant" }
 lobster-core-tensor = { path = "crates/lobster-core-tensor" }
 lobster-core-backend = { path = "crates/lobster-core-backend" }
 lobster-core-cpu = { path = "crates/lobster-core-cpu" }
+lobster-core-vulkan = { path = "crates/lobster-core-vulkan" }
+lobster-core-wgpu = { path = "crates/lobster-core-wgpu" }
 lobster-llm-gguf = { path = "crates/lobster-llm-gguf" }
 lobster-llm-tokenizer = { path = "crates/lobster-llm-tokenizer" }
 lobster-llm-models = { path = "crates/lobster-llm-models" }

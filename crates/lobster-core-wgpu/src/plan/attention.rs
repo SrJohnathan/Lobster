@@ -1,0 +1,290 @@
+//! KV cache e atenção no plano Vulkan.
+
+use lobster_core_backend::{BackendError, DeviceTensorId};
+
+use crate::memory::exec_error;
+use crate::plan::WgpuPlan;
+use crate::plan::tensor::STORAGE_USAGE;
+use crate::shader::ShaderKind;
+use crate::validate::{checked_count, expect_finite, to_u32};
+
+/// Valida e registra o acréscimo de K/V ao cache residente.
+pub(super) fn append_kv(
+    plan: &mut WgpuPlan<'_>,
+    keys: DeviceTensorId,
+    values: DeviceTensorId,
+    k: DeviceTensorId,
+    v: DeviceTensorId,
+    position: usize,
+    count: usize,
+) -> Result<(), BackendError> {
+    const OP: &str = "append_kv";
+    if count == 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "count",
+        });
+    }
+    let kv_dims = plan.tensor(keys, OP)?.shape.dims().to_vec();
+    if kv_dims.len() != 3 {
+        return Err(BackendError::InvalidRank {
+            op: OP,
+            expected: "3 ([n_kv, capacity, head_dim])",
+            actual: kv_dims.len(),
+        });
+    }
+    let (n_kv, capacity, head_dim) = (kv_dims[0], kv_dims[1], kv_dims[2]);
+    if n_kv == 0 || capacity == 0 || head_dim == 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "keys/values",
+        });
+    }
+    plan.expect_f32_shape(keys, OP, &kv_dims)?;
+    plan.expect_f32_shape(values, OP, &kv_dims)?;
+    let source_dims = if count == 1 {
+        vec![n_kv, head_dim]
+    } else {
+        vec![count, n_kv, head_dim]
+    };
+    plan.expect_f32_shape(k, OP, &source_dims)?;
+    plan.expect_f32_shape(v, OP, &source_dims)?;
+    let Some(end) = position.checked_add(count) else {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "position",
+        });
+    };
+    if end > capacity {
+        return Err(BackendError::ShapeMismatch {
+            op: OP,
+            detail: format!("position + count ({end}) excede a capacidade ({capacity})"),
+        });
+    }
+    let total = checked_count(OP, count, n_kv, "cabeças do KV")?;
+    let total = checked_count(OP, total, head_dim, "elementos do KV")?;
+    let total_u32 = to_u32(OP, total, "elementos do KV")?;
+    let mut params = [0u32; 16];
+    params[0] = to_u32(OP, n_kv, "n_kv")?;
+    params[1] = to_u32(OP, capacity, "capacity")?;
+    params[2] = to_u32(OP, head_dim, "head_dim")?;
+    params[3] = to_u32(OP, position, "position")?;
+    params[4] = to_u32(OP, count, "count")?;
+    let keys_buffer = plan.tensor(keys, OP)?.buffer.clone();
+    let keys_size = plan.tensor(keys, OP)?.size;
+    let values_buffer = plan.tensor(values, OP)?.buffer.clone();
+    let values_size = plan.tensor(values, OP)?.size;
+    let k_buffer = plan.tensor(k, OP)?.buffer.clone();
+    let k_size = plan.tensor(k, OP)?.size;
+    let v_buffer = plan.tensor(v, OP)?.buffer.clone();
+    let v_size = plan.tensor(v, OP)?.size;
+    plan.push_dispatch(
+        OP,
+        ShaderKind::KvAppend,
+        [total_u32.div_ceil(64), 1, 1],
+        params,
+        [keys_buffer, values_buffer, k_buffer, v_buffer],
+        [keys_size, values_size, k_size, v_size],
+    )
+}
+
+/// Aloca ou reutiliza o buffer de pontuações da atenção.
+fn ensure_scores(
+    plan: &mut WgpuPlan<'_>,
+    op: &'static str,
+    count: usize,
+) -> Result<(wgpu::Buffer, u64), BackendError> {
+    let bytes = count
+        .checked_mul(4)
+        .ok_or_else(|| exec_error(op, "pontuações excedem usize".to_owned()))?;
+    if let Some((buffer, size, capacity)) = &plan.scores
+        && *capacity >= count
+    {
+        return Ok((buffer.clone(), *size));
+    }
+    let alloc = plan.context.create_temp(op, bytes as u64, STORAGE_USAGE)?;
+    let buffer = alloc.buffer.clone();
+    let size = alloc.size;
+    plan.scratch_allocs.push(alloc);
+    plan.scores = Some((buffer.clone(), size, count));
+    Ok((buffer, size))
+}
+
+/// Implementação comum de atenção (query única ou lote).
+#[allow(clippy::too_many_arguments)]
+fn attention_impl(
+    plan: &mut WgpuPlan<'_>,
+    op: &'static str,
+    query: DeviceTensorId,
+    keys: DeviceTensorId,
+    values: DeviceTensorId,
+    output: DeviceTensorId,
+    batch: usize,
+    start_position: usize,
+    scale: f32,
+) -> Result<(), BackendError> {
+    let q_dims = plan.tensor(query, op)?.shape.dims().to_vec();
+    let (n_heads, head_dim) = if q_dims.len() == 2 && batch == 1 {
+        (q_dims[0], q_dims[1])
+    } else if q_dims.len() == 3 && q_dims[0] == batch {
+        (q_dims[1], q_dims[2])
+    } else {
+        return Err(BackendError::ShapeMismatch {
+            op,
+            detail: format!("forma de query inválida para atenção: {q_dims:?}"),
+        });
+    };
+    if n_heads == 0 || head_dim == 0 {
+        return Err(BackendError::InvalidParameter {
+            op,
+            name: "n_heads/head_dim",
+        });
+    }
+    let kv_dims = plan.tensor(keys, op)?.shape.dims().to_vec();
+    if kv_dims.len() != 3 {
+        return Err(BackendError::InvalidRank {
+            op,
+            expected: "3 ([n_kv, capacity, head_dim])",
+            actual: kv_dims.len(),
+        });
+    }
+    let (n_kv, capacity, kv_head_dim) = (kv_dims[0], kv_dims[1], kv_dims[2]);
+    if n_kv == 0 || capacity == 0 {
+        return Err(BackendError::InvalidParameter { op, name: "keys" });
+    }
+    if kv_head_dim != head_dim {
+        return Err(BackendError::ShapeMismatch {
+            op,
+            detail: format!(
+                "head_dim das chaves ({kv_head_dim}) diferente do da query ({head_dim})"
+            ),
+        });
+    }
+    if n_heads % n_kv != 0 {
+        return Err(BackendError::ShapeMismatch {
+            op,
+            detail: format!("n_heads ({n_heads}) precisa ser múltiplo de n_kv ({n_kv})"),
+        });
+    }
+    plan.expect_f32_shape(query, op, &q_dims)?;
+    plan.expect_f32_shape(output, op, &q_dims)?;
+    plan.expect_f32_shape(keys, op, &kv_dims)?;
+    plan.expect_f32_shape(values, op, &kv_dims)?;
+    let max_len = start_position
+        .checked_add(batch)
+        .ok_or(BackendError::InvalidParameter {
+            op,
+            name: "start_position",
+        })?;
+    if max_len > capacity {
+        return Err(BackendError::ShapeMismatch {
+            op,
+            detail: format!(
+                "start_position + lote ({max_len}) excede a capacidade do cache ({capacity})"
+            ),
+        });
+    }
+    expect_finite(op, "scale", scale)?;
+    let token_heads = checked_count(op, batch, n_heads, "cabeças do lote")?;
+    let score_count = checked_count(op, token_heads, max_len, "pontuações de atenção")?;
+    let token_heads_u32 = to_u32(op, token_heads, "cabeças do lote")?;
+    let max_len_u32 = to_u32(op, max_len, "comprimento")?;
+    let head_dim_u32 = to_u32(op, head_dim, "head_dim")?;
+    let (scores_buffer, scores_size) = ensure_scores(plan, op, score_count)?;
+    let mut params = [0u32; 16];
+    params[0] = to_u32(op, batch, "lote")?;
+    params[1] = to_u32(op, n_heads, "n_heads")?;
+    params[2] = to_u32(op, n_kv, "n_kv")?;
+    params[3] = head_dim_u32;
+    params[4] = to_u32(op, capacity, "capacity")?;
+    params[5] = to_u32(op, start_position, "start_position")?;
+    params[6] = scale.to_bits();
+    params[7] = max_len_u32;
+    let query_buffer = plan.tensor(query, op)?.buffer.clone();
+    let query_size = plan.tensor(query, op)?.size;
+    let keys_buffer = plan.tensor(keys, op)?.buffer.clone();
+    let keys_size = plan.tensor(keys, op)?.size;
+    let values_buffer = plan.tensor(values, op)?.buffer.clone();
+    let values_size = plan.tensor(values, op)?.size;
+    let output_buffer = plan.tensor(output, op)?.buffer.clone();
+    let output_size = plan.tensor(output, op)?.size;
+    let dummy = plan.context.dummy_buffer.clone();
+    plan.push_dispatch(
+        op,
+        ShaderKind::AttentionScores,
+        [token_heads_u32, max_len_u32, 1],
+        params,
+        [
+            query_buffer,
+            keys_buffer,
+            scores_buffer.clone(),
+            dummy.clone(),
+        ],
+        [query_size, keys_size, scores_size, 4],
+    )?;
+    plan.push_dispatch(
+        op,
+        ShaderKind::AttentionOutput,
+        [token_heads_u32, head_dim_u32, 1],
+        params,
+        [scores_buffer, values_buffer, output_buffer, dummy],
+        [scores_size, values_size, output_size, 4],
+    )
+}
+
+/// Registra atenção de uma query única.
+pub(super) fn attention(
+    plan: &mut WgpuPlan<'_>,
+    query: DeviceTensorId,
+    keys: DeviceTensorId,
+    values: DeviceTensorId,
+    seq_len: usize,
+    scale: f32,
+    output: DeviceTensorId,
+) -> Result<(), BackendError> {
+    const OP: &str = "attention";
+    if seq_len == 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "seq_len",
+        });
+    }
+    attention_impl(plan, OP, query, keys, values, output, 1, seq_len - 1, scale)
+}
+
+/// Registra atenção causal em lote.
+pub(super) fn attention_batch(
+    plan: &mut WgpuPlan<'_>,
+    query: DeviceTensorId,
+    keys: DeviceTensorId,
+    values: DeviceTensorId,
+    start_position: usize,
+    scale: f32,
+    output: DeviceTensorId,
+) -> Result<(), BackendError> {
+    const OP: &str = "attention_batch";
+    let batch = plan
+        .tensor(query, OP)?
+        .shape
+        .dims()
+        .first()
+        .copied()
+        .unwrap_or(0);
+    if batch == 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "lote",
+        });
+    }
+    attention_impl(
+        plan,
+        OP,
+        query,
+        keys,
+        values,
+        output,
+        batch,
+        start_position,
+        scale,
+    )
+}

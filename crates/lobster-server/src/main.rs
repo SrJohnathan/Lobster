@@ -3,13 +3,15 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use lobster_llm_runtime::BackendKind;
 use lobster_server::{ServerConfig, serve};
 
 const HELP: &str = "\
 lobster-server — servidor HTTP local com API compatível com OpenAI
 
 Uso:
-  lobster-server <arquivo.gguf> [--host H] [--port P] [--threads N] [--context N] [--model NOME]
+  lobster-server <arquivo.gguf> [--host H] [--port P] [--threads N]
+                 [--backend cpu|vulkan|wgpu] [--context N] [--model NOME]
 
 Opções:
   -h, --help       Exibe esta ajuda
@@ -17,6 +19,7 @@ Opções:
   --host H         Endereço de escuta (padrão: 127.0.0.1)
   --port P         Porta TCP (padrão: 8080; 0 escolhe uma porta livre)
   --threads N      Threads do backend CPU (padrão: núcleos disponíveis)
+  --backend B      Backend de execução: cpu (padrão), vulkan ou wgpu
   --context N      Capacidade do KV cache por requisição (padrão: 1024)
   --model NOME     Nome exposto em /v1/models (padrão: nome do arquivo)";
 
@@ -25,6 +28,13 @@ fn parse_usize(flag: &str, value: Option<&String>) -> Result<usize, String> {
     value
         .parse::<usize>()
         .map_err(|_| format!("valor inválido para {flag}: {value}"))
+}
+
+fn parse_backend(flag: &str, value: Option<&String>) -> Result<BackendKind, String> {
+    let value = value.ok_or_else(|| format!("{flag} exige cpu, vulkan ou wgpu"))?;
+    value
+        .parse::<BackendKind>()
+        .map_err(|err| format!("valor inválido para {flag}: {err}"))
 }
 
 fn parse_args(args: &[String]) -> Result<ServerConfig, String> {
@@ -54,6 +64,7 @@ fn parse_args(args: &[String]) -> Result<ServerConfig, String> {
                     .map_err(|_| format!("porta fora da faixa 0..=65535: {port}"))?;
             }
             "--threads" | "-t" => config.threads = parse_usize(flag, value)?,
+            "--backend" => config.backend = parse_backend(flag, value)?,
             "--context" => config.context = parse_usize(flag, value)?,
             "--model" => {
                 config.model_name = Some(
@@ -103,5 +114,26 @@ fn main() -> ExitCode {
             eprintln!("erro: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn backend_padrao_e_explicito() {
+        let config = parse_args(&args(&["modelo.gguf"])).expect("padrão");
+        assert_eq!(config.backend, BackendKind::Cpu);
+
+        let config = parse_args(&args(&["modelo.gguf", "--backend", "wgpu"])).expect("wgpu");
+        assert_eq!(config.backend, BackendKind::Wgpu);
+
+        assert!(parse_args(&args(&["modelo.gguf", "--backend", "metal"])).is_err());
+        assert!(parse_args(&args(&["modelo.gguf", "--backend"])).is_err());
     }
 }

@@ -16,15 +16,17 @@ com suporte planejado para Windows, Linux e Android.
 | `crates/lobster-core-tensor` | Tensor contíguo F32/F16 e quantizado, `Shape`, `F16` e erros |
 | `crates/lobster-core-backend` | Contrato neutro de backend e execução de operações |
 | `crates/lobster-core-cpu` | Backend CPU escalar, kernels AVX2/FMA (Q4_K/Q6_K × Q8_K) e pool próprio `SpinPool` |
+| `crates/lobster-core-vulkan` | Backend GPU Vulkan 1.0 via `ash`, com shaders WGSL traduzidos para SPIR-V em tempo de build |
+| `crates/lobster-core-wgpu` | Backend GPU WGPU (`wgpu 27`, Vulkan/DX12), com WGSL compilado pelo próprio WGPU |
 | `crates/lobster-llm-gguf` | Leitura GGUF: cabeçalho, metadados, índices e mmap |
 | `crates/lobster-llm-tokenizer` | Tokenizers SentencePiece e BPE GPT-2 a partir dos metadados GGUF |
 | `crates/lobster-llm-models` | Configuração, pesos, KV cache e forward Llama/Qwen2 (denso/quantizado, incremental e prefill em lote) |
-| `crates/lobster-llm-runtime` | Carregamento, backend CPU, sessões, amostragem, templates de conversa e geração com streaming/cancelamento |
+| `crates/lobster-llm-runtime` | Carregamento, seleção de backend (CPU padrão, Vulkan/WGPU opcionais), sessões, amostragem, templates de conversa e geração com streaming/cancelamento |
 | `crates/lobster-server` | Servidor HTTP local com API OpenAI-compatible (chat/completions, SSE streaming) |
 | `crates/lobster-cli` | CLI `lobster` (`inspect`, `bench`, `generate`, `chat`) |
 
-Crates planejados para fases seguintes (`lobster-core-wgpu`, `lobster-ffi`)
-serão criados quando houver necessidade concreta.
+Crate planejado para fase seguinte (`lobster-ffi`) será criado quando houver
+necessidade concreta.
 
 ## Status
 
@@ -52,8 +54,9 @@ serão criados quando houver necessidade concreta.
   threads: decode ~29,1–29,7 tok/s contra ~31,6–33,8 do llama.cpp; prefill
   ~98,9–110,0 contra ~119–130 tok/s) e carga zero-copy dos pesos quantizados
   via mmap (carga ~0,015–0,04 s, ~630 MB menos de RAM; o primeiro prefill
-  absorve os page faults). Pendentes: NEON (validar em ARM) e layouts
-  intercalados/repack. A Fase 5 (Android) foi adiada por decisão do usuário.
+  absorve os page faults). Pendentes: NEON (validar em ARM) e repack Q6_K_8
+  (o repack Q4_K 8×8 já está implementado e usa ~455 MB de RAM extra no
+  TinyLlama Q4_K_M). A Fase 5 (Android) foi adiada por decisão do usuário.
 - **Fase 6:** concluída no escopo inicial — runtime com amostragem (temperatura,
   top-k, top-p, min-p, penalidades de repetição/frequência/presença, seed),
   `StopSequences`, streaming/cancelamento, EOS, templates de conversa
@@ -63,6 +66,23 @@ serão criados quando houver necessidade concreta.
   `/v1/completions`, SSE, `stop`, `/v1/models`, `/health`). Extensões futuras:
   validação com GGUF Qwen real, `logprobs`, Jinja arbitrário, auth e limites no
   servidor.
+- **Fase 7:** concluída no escopo inicial e integrada como opção explícita —
+  backends GPU independentes `lobster-core-vulkan` (Vulkan 1.0 via `ash`,
+  SPIR-V gerado no build com `naga`, buffers `DEVICE_LOCAL` + staging) e
+  `lobster-core-wgpu` (`wgpu 27` em Vulkan/DX12), com o mesmo catálogo de 11
+  shaders WGSL, operações densas/quantizadas/atenção, validação de limites,
+  métricas por fase, cache LRU de pesos (orçamento padrão de 1 GiB), pool de
+  buffers temporários/staging, upload Vulkan em pipeline, plano de execução
+  residente nos dois backends (um submit por forward), KV cache persistente na
+  GPU e pré-carga em lote de pesos. O shader quantizado usa chunks de 32 valores
+  com leituras de 32 bits e `vec4<f32>`. CLI e servidor aceitam
+  `--backend cpu|vulkan|wgpu` (CPU continua padrão e fallback). Validados contra
+  o CPU e no TinyLlama real no RX 7600: os três backends produzem o mesmo
+  último token greedy; o Vulkan mede ~115/102 tok/s (prefill/decode) contra
+  ~75/33 do CPU em 4 threads, e o WGPU ~153/66 tok/s (a carga ~1,5 s inclui
+  upload dos pesos e warmup de pipelines); há variação conforme a carga do
+  ambiente. Notas em
+  [docs/notas-shaders-gpu.md](docs/notas-shaders-gpu.md).
 
 Detalhes em [FASES.md](FASES.md).
 
@@ -71,11 +91,13 @@ Detalhes em [FASES.md](FASES.md).
 ```sh
 cargo run -p lobster-cli -- inspect caminho/para/modelo.gguf
 cargo run --release -p lobster-cli -- bench caminho/para/modelo.gguf --prompt 16 --gen 8 --context 64 --threads 4
+cargo run --release -p lobster-cli -- bench caminho/para/modelo.gguf --prompt 16 --gen 8 --context 64 --backend vulkan
+cargo run --release -p lobster-cli -- generate caminho/para/modelo.gguf --prompt "The capital of France is" --max 16 --backend wgpu --temp 0
 cargo run --release -p lobster-cli -- generate caminho/para/modelo.gguf --prompt "The capital of France is" --max 16 --threads 4 --temp 0
 cargo run --release -p lobster-cli -- generate caminho/para/modelo.gguf --prompt "The capital of France is" --max 32 --threads 4 --temp 0.8 --top-k 40 --top-p 0.95 --seed 42
 cargo run --release -p lobster-cli -- chat caminho/para/modelo.gguf --system "You are a helpful assistant" --message "What is the capital of France?" --max 24 --threads 4 --temp 0
 cargo run --release -p lobster-cli -- chat caminho/para/modelo.gguf --max 32 --threads 4 --temp 0.8 --seed 42
-cargo run --release -p lobster-server -- caminho/para/modelo.gguf --port 8080 --threads 4 --context 1024 --model meu-modelo
+cargo run --release -p lobster-server -- caminho/para/modelo.gguf --port 8080 --threads 4 --context 1024 --model meu-modelo --backend cpu
 # POST http://127.0.0.1:8080/v1/chat/completions (JSON ou stream SSE) e /v1/completions
 ```
 
@@ -97,6 +119,9 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 cargo check --workspace --target aarch64-linux-android
+# benchmarks de produto de matrizes GPU contra CPU (1024x1024, lote 4)
+cargo run --release -p lobster-core-vulkan --example bench_product_vulkan -- 1024 1024 4 20
+cargo run --release -p lobster-core-wgpu --example bench_product_wgpu -- 1024 1024 4 20
 # testes opt-in com o TinyLlama em vendor/ (requer o arquivo presente)
 cargo test --workspace -- --ignored
 # inferência com o TinyLlama real (mais rápida em release)

@@ -2,11 +2,12 @@
 //!
 //! Este crate consome o leitor GGUF, a camada de modelos e um backend concreto
 //! por meio dos contratos do Core. Ele oferece carregamento de modelos Llama
-//! com backend CPU, sessões com KV cache próprio, geração greedy e geração com
-//! amostragem (temperatura, top-k, top-p, min-p, penalidade de repetição),
-//! streaming por callback, cancelamento e templates de conversa. O servidor
-//! entra na etapa seguinte.
+//! com backend CPU (padrão) ou GPU explícita (Vulkan ou WGPU), sessões com KV
+//! cache próprio, geração greedy e geração com amostragem (temperatura, top-k,
+//! top-p, min-p, penalidade de repetição), streaming por callback, cancelamento
+//! e templates de conversa. O servidor entra na etapa seguinte.
 
+mod backend;
 mod chat;
 mod error;
 mod rng;
@@ -14,6 +15,7 @@ mod runtime;
 mod sampling;
 mod stop;
 
+pub use backend::BackendKind;
 pub use chat::{ChatMessage, ChatTemplate, Role};
 pub use error::RuntimeError;
 pub use runtime::{Runtime, Session};

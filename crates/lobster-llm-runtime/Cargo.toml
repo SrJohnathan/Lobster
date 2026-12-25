@@ -12,6 +12,8 @@ workspace = true
 lobster-core-backend.workspace = true
 lobster-core-cpu.workspace = true
 lobster-core-tensor.workspace = true
+lobster-core-vulkan.workspace = true
+lobster-core-wgpu.workspace = true
 lobster-llm-gguf.workspace = true
 lobster-llm-models.workspace = true
 

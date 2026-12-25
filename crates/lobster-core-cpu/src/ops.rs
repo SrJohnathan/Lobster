@@ -4,6 +4,7 @@
 //! pelo backend; os laços são escritos em `f32` e convertem na leitura/escrita
 //! dos tensores.
 
+use crate::ops_f32;
 use crate::pool::SpinPool;
 use crate::shared_ptr::SharedPtr;
 use crate::slice::{Slice, SliceMut};
@@ -47,6 +48,22 @@ pub(crate) fn mat_vec_parallel(
     let w = Slice::new(weight);
     let x = Slice::new(input);
     let threads = pool.threads();
+    if let Some(out) = output.as_f32_mut() {
+        let base = SharedPtr::new(out.as_mut_ptr());
+        pool.execute(move |worker| {
+            let chunk = rows.div_ceil(threads);
+            let start = (worker * chunk).min(rows);
+            let end = ((worker + 1) * chunk).min(rows);
+            for row in start..end {
+                let value = dot_row(&w, row, cols, &x);
+                // SAFETY: cada worker escreve apenas em [start, end), faixas disjuntas.
+                unsafe {
+                    base.write(row, value);
+                }
+            }
+        });
+        return;
+    }
     let mut temp = vec![0.0f32; rows];
     let base = SharedPtr::new(temp.as_mut_ptr());
     pool.execute(move |worker| {
@@ -61,9 +78,7 @@ pub(crate) fn mat_vec_parallel(
             }
         }
     });
-    if let Some(out) = output.as_f32_mut() {
-        out.copy_from_slice(&temp);
-    } else if let Some(out) = output.as_f16_mut() {
+    if let Some(out) = output.as_f16_mut() {
         for (slot, &value) in out.iter_mut().zip(temp.iter()) {
             *slot = F16::from_f32(value);
         }
@@ -74,6 +89,9 @@ pub(crate) fn mat_vec_parallel(
 
 /// RMSNorm sobre um vetor: `y[i] = x[i] * w[i] / sqrt(mean(x^2) + eps)`.
 pub(crate) fn rms_norm(input: &Tensor, weight: &Tensor, epsilon: f32, output: &mut Tensor) {
+    if ops_f32::rms_norm(input, weight, epsilon, output) {
+        return;
+    }
     let n = input.len();
     let x = Slice::new(input);
     let w = Slice::new(weight);
@@ -106,12 +124,14 @@ pub(crate) fn rope_apply(
     rope_type: RopeType,
 ) {
     let half = rope_dim / 2;
-    for head in 0..n_heads {
-        let base = offset + head * head_dim;
-        for pair in 0..half {
-            let frequency = freq_base.powf(-2.0 * pair as f32 / rope_dim as f32);
-            let angle = position as f32 * frequency;
-            let (sin, cos) = angle.sin_cos();
+    // O ângulo depende só do par; calcular uma vez por par evita repetir
+    // `powf`/`sin_cos` para cada cabeça.
+    for pair in 0..half {
+        let frequency = freq_base.powf(-2.0 * pair as f32 / rope_dim as f32);
+        let angle = position as f32 * frequency;
+        let (sin, cos) = angle.sin_cos();
+        for head in 0..n_heads {
+            let base = offset + head * head_dim;
             let (first_index, second_index) = match rope_type {
                 RopeType::Normal => (base + 2 * pair, base + 2 * pair + 1),
                 RopeType::Neox => (base + pair, base + pair + half),
@@ -154,6 +174,10 @@ pub(crate) fn attention(
     let kv_dims = keys.shape().dims();
     let (n_kv, capacity) = (kv_dims[0], kv_dims[1]);
     let group = n_heads / n_kv;
+
+    if ops_f32::attention(query, keys, values, seq_len, scale, output) {
+        return;
+    }
 
     let q = Slice::new(query);
     let k = Slice::new(keys);
@@ -201,6 +225,9 @@ pub(crate) fn attention(
 
 /// SwiGLU: `y[i] = silu(gate[i]) * up[i]`, com `silu(x) = x / (1 + e^-x)`.
 pub(crate) fn swiglu(gate: &Tensor, up: &Tensor, output: &mut Tensor) {
+    if ops_f32::swiglu(gate, up, output) {
+        return;
+    }
     let g = Slice::new(gate);
     let u = Slice::new(up);
     let mut y = SliceMut::new(output);
@@ -213,6 +240,9 @@ pub(crate) fn swiglu(gate: &Tensor, up: &Tensor, output: &mut Tensor) {
 
 /// Soma elemento a elemento.
 pub(crate) fn add(a: &Tensor, b: &Tensor, output: &mut Tensor) {
+    if ops_f32::add(a, b, output) {
+        return;
+    }
     let left = Slice::new(a);
     let right = Slice::new(b);
     let mut y = SliceMut::new(output);

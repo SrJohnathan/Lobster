@@ -3,22 +3,24 @@
 use std::path::Path;
 
 use lobster_core_backend::Backend;
-use lobster_core_cpu::CpuBackend;
 use lobster_core_tensor::{Shape, Tensor};
 use lobster_llm_gguf::GgufFile;
 use lobster_llm_models::{KvCache, LlamaConfig, LlamaModel, ModelError};
 
+use crate::backend::{BackendKind, create_backend};
 use crate::error::RuntimeError;
 use crate::sampling::{GenerationConfig, Sampler};
 
 /// Motor de inferência para um modelo carregado e o backend escolhido.
 ///
-/// O runtime instancia o backend disponível (CPU nesta fase) e o mantém junto
-/// ao modelo. Cada [`Session`] tem KV cache e buffer de logits próprios, de
-/// modo que um mesmo runtime pode atender várias sessões sequencialmente.
+/// O runtime instancia o backend escolhido (CPU por padrão, ou GPU Vulkan/WGPU
+/// quando solicitado) e o mantém junto ao modelo. Cada [`Session`] tem KV cache
+/// e buffer de logits próprios, de modo que um mesmo runtime pode atender
+/// várias sessões sequencialmente.
 pub struct Runtime {
     model: LlamaModel,
     backend: Box<dyn Backend>,
+    backend_kind: BackendKind,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -51,6 +53,23 @@ impl Runtime {
         Self::from_gguf_with_threads(&gguf, threads)
     }
 
+    /// Abre um arquivo GGUF e seleciona explicitamente o backend.
+    ///
+    /// `threads` só se aplica ao backend CPU; para Vulkan e WGPU é ignorado.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de leitura GGUF, modelo inválido, pool de threads inválido
+    /// ou falha ao inicializar o backend GPU escolhido.
+    pub fn open_with_backend(
+        path: impl AsRef<Path>,
+        backend: BackendKind,
+        threads: usize,
+    ) -> Result<Self, RuntimeError> {
+        let gguf = GgufFile::open(path)?;
+        Self::from_gguf_with_backend(&gguf, backend, threads)
+    }
+
     /// Carrega o modelo a partir de um GGUF já aberto com backend CPU em 1 thread.
     ///
     /// # Errors
@@ -68,11 +87,38 @@ impl Runtime {
     /// Retorna erro para arquitetura não suportada, metadados ou tensores
     /// inválidos, tipos não suportados ou falha ao criar o pool de threads.
     pub fn from_gguf_with_threads(gguf: &GgufFile, threads: usize) -> Result<Self, RuntimeError> {
+        Self::from_gguf_with_backend(gguf, BackendKind::Cpu, threads)
+    }
+
+    /// Carrega o modelo a partir de um GGUF já aberto com backend explícito.
+    ///
+    /// `threads` só se aplica ao backend CPU; para Vulkan e WGPU é ignorado.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro para arquitetura não suportada, metadados ou tensores
+    /// inválidos, tipos não suportados, pool de threads inválido ou falha ao
+    /// inicializar o backend GPU escolhido.
+    pub fn from_gguf_with_backend(
+        gguf: &GgufFile,
+        backend: BackendKind,
+        threads: usize,
+    ) -> Result<Self, RuntimeError> {
         let model = LlamaModel::from_gguf(gguf)?;
-        let backend = CpuBackend::with_threads(threads)?;
+        let selected = create_backend(backend, threads)?;
+        model.preload_weights(selected.as_ref())?;
+        // O WGPU compila/aciona pipelines sob demanda no primeiro uso; um
+        // forward mínimo na carga move esse custo para fora do primeiro
+        // prefill do usuário.
+        if backend == BackendKind::Wgpu && model.config().n_vocab > 0 {
+            let mut warm_cache = model.new_cache(1)?;
+            let mut warm_logits = Tensor::zeros_f32(Shape::new(vec![model.config().n_vocab]))?;
+            model.forward(selected.as_ref(), &[0], &mut warm_cache, &mut warm_logits)?;
+        }
         Ok(Self {
             model,
-            backend: Box::new(backend),
+            backend: selected,
+            backend_kind: backend,
         })
     }
 
@@ -80,6 +126,12 @@ impl Runtime {
     #[must_use]
     pub fn config(&self) -> &LlamaConfig {
         self.model.config()
+    }
+
+    /// Backend concreto em uso pelo runtime.
+    #[must_use]
+    pub fn backend_kind(&self) -> BackendKind {
+        self.backend_kind
     }
 
     /// Cria uma sessão vazia com KV cache de capacidade `capacity`.

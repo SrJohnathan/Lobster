@@ -1,0 +1,228 @@
+//! Tipos do contexto Vulkan e fachada pública do backend.
+//!
+//! A criação do dispositivo e dos pipelines fica em `context.rs` e
+//! `pipeline.rs`; aqui estão o estado compartilhado, a liberação ordenada de
+//! recursos em `Drop` e a API pública [`VulkanBackend`].
+
+use std::sync::Mutex;
+
+use ash::vk::{self, Handle};
+use ash::{Device, Entry, Instance};
+
+use crate::error::VulkanError;
+use crate::metrics::{VulkanDeviceInfo, VulkanMetrics};
+
+/// Estado Vulkan mantido atrás de um mutex para serializar as operações.
+pub(crate) struct Context {
+    /// Loader mantido vivo enquanto a instância existir.
+    pub(crate) _entry: Entry,
+    pub(crate) instance: Instance,
+    pub(crate) device: Device,
+    pub(crate) queue: vk::Queue,
+    pub(crate) command_pool: vk::CommandPool,
+    pub(crate) command_buffer: vk::CommandBuffer,
+    pub(crate) fence: vk::Fence,
+    /// Segundo command buffer usado no pipeline de upload de pesos.
+    pub(crate) copy_command_buffer: vk::CommandBuffer,
+    /// Fence associada a `copy_command_buffer`.
+    pub(crate) copy_fence: vk::Fence,
+    /// Command buffer exclusivo dos planos de execução residentes.
+    pub(crate) plan_command_buffer: vk::CommandBuffer,
+    /// Fence associada a `plan_command_buffer`.
+    pub(crate) plan_fence: vk::Fence,
+    pub(crate) descriptor_pool: vk::DescriptorPool,
+    /// Pool de descritores reutilizado a cada plano (um conjunto por despacho).
+    pub(crate) plan_descriptor_pool: vk::DescriptorPool,
+    pub(crate) descriptor_set_layout: vk::DescriptorSetLayout,
+    /// Conjunto de descritores persistente, reutilizado entre operações.
+    pub(crate) descriptor_set: vk::DescriptorSet,
+    pub(crate) pipeline_layout: vk::PipelineLayout,
+    pub(crate) pipelines: [vk::Pipeline; crate::shader::ShaderKind::COUNT],
+    pub(crate) dummy_buffer: vk::Buffer,
+    pub(crate) dummy_memory: vk::DeviceMemory,
+    pub(crate) weight_cache: crate::cache::WeightCache,
+    /// Buffers de dispositivo livres para reutilização entre operações.
+    pub(crate) temp_pool: Vec<crate::memory::BufferAlloc>,
+    /// Soma dos bytes dos buffers em `temp_pool`.
+    pub(crate) temp_pool_bytes: u64,
+    /// Stagings host-visíveis livres para reutilização entre operações.
+    pub(crate) staging_pool: Vec<crate::transfer::StagingAlloc>,
+    /// Soma dos bytes dos stagings em `staging_pool`.
+    pub(crate) staging_pool_bytes: u64,
+    /// Caches K/V persistentes por identificador de sessão do modelo.
+    pub(crate) device_kv_caches: std::collections::HashMap<u64, crate::plan::DeviceKvCache>,
+    /// Soma dos bytes dos caches K/V persistentes.
+    pub(crate) device_kv_cache_bytes: u64,
+    /// Relógio lógico para evicção LRU dos caches K/V.
+    pub(crate) device_kv_clock: u64,
+    pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
+    pub(crate) memory_flags: vk::MemoryPropertyFlags,
+    pub(crate) max_storage_buffer_range: u64,
+    /// Limites de grupos de trabalho por eixo (`maxComputeWorkGroupCount`).
+    pub(crate) max_work_group_counts: [u32; 3],
+    pub(crate) live_bytes: u64,
+    pub(crate) metrics: VulkanMetrics,
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        // SAFETY: o contexto só é construído depois de dispositivo e instância
+        // válidos; sub-handles nulos (inicialização interrompida por erro) são
+        // ignorados e os demais são destruídos na ordem inversa de criação,
+        // antes do dispositivo e da instância. Buffers em pool não estão em uso
+        // porque cada operação aguarda o fence antes de retornar.
+        unsafe {
+            self.weight_cache.destroy_all(&self.device);
+            for staging in self.staging_pool.drain(..) {
+                self.device.unmap_memory(staging.memory);
+                self.device.destroy_buffer(staging.buffer, None);
+                self.device.free_memory(staging.memory, None);
+            }
+            for alloc in self.temp_pool.drain(..) {
+                crate::memory::release_alloc(&self.device, alloc);
+            }
+            for (_, cache) in self.device_kv_caches.drain() {
+                for (_, layer) in cache.layers {
+                    crate::memory::release_alloc(&self.device, layer.keys);
+                    crate::memory::release_alloc(&self.device, layer.values);
+                }
+            }
+            if self.dummy_buffer.as_raw() != 0 {
+                self.device.destroy_buffer(self.dummy_buffer, None);
+            }
+            if self.dummy_memory.as_raw() != 0 {
+                self.device.free_memory(self.dummy_memory, None);
+            }
+            for pipeline in self.pipelines {
+                if pipeline.as_raw() != 0 {
+                    self.device.destroy_pipeline(pipeline, None);
+                }
+            }
+            if self.pipeline_layout.as_raw() != 0 {
+                self.device
+                    .destroy_pipeline_layout(self.pipeline_layout, None);
+            }
+            if self.descriptor_set_layout.as_raw() != 0 {
+                self.device
+                    .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
+            }
+            if self.descriptor_pool.as_raw() != 0 {
+                self.device
+                    .destroy_descriptor_pool(self.descriptor_pool, None);
+            }
+            if self.plan_descriptor_pool.as_raw() != 0 {
+                self.device
+                    .destroy_descriptor_pool(self.plan_descriptor_pool, None);
+            }
+            if self.fence.as_raw() != 0 {
+                self.device.destroy_fence(self.fence, None);
+            }
+            if self.copy_fence.as_raw() != 0 {
+                self.device.destroy_fence(self.copy_fence, None);
+            }
+            if self.plan_fence.as_raw() != 0 {
+                self.device.destroy_fence(self.plan_fence, None);
+            }
+            if self.command_pool.as_raw() != 0 {
+                self.device.destroy_command_pool(self.command_pool, None);
+            }
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+/// Backend de computação Vulkan.
+///
+/// Cada operação usa o mesmo dispositivo lógico e a mesma fila de computação,
+/// serializados por um `Mutex` interno para permitir `&self` concorrente. A
+/// execução é síncrona: os operandos são enviados, o comando é submetido, o
+/// fence é aguardado e as saídas são lidas antes do retorno.
+pub struct VulkanBackend {
+    info: VulkanDeviceInfo,
+    pub(crate) state: Mutex<Context>,
+}
+
+impl std::fmt::Debug for VulkanBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VulkanBackend")
+            .field("device_name", &self.info.device_name)
+            .field("device_type", &self.info.device_type)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VulkanBackend {
+    /// Inicializa o loader, escolhe o dispositivo com fila de computação e
+    /// compila os shaders embutidos para pipelines Vulkan.
+    ///
+    /// Prefere GPUs discretas, depois integradas, virtuais e, por último,
+    /// dispositivos de CPU. Não há dependência de extensões ou de validação.
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`VulkanError::Unavailable`] se não houver loader Vulkan ou
+    /// dispositivo com fila de computação e memória host-visível,
+    /// [`VulkanError::Device`] para falhas de criação Vulkan e
+    /// [`VulkanError::Shader`] para falhas de criação de pipelines a partir do
+    /// SPIR-V gerado em tempo de build.
+    pub fn new() -> Result<Self, VulkanError> {
+        Self::new_with_weight_budget(crate::cache::WEIGHT_CACHE_BUDGET_BYTES)
+    }
+
+    /// Inicializa o backend com um orçamento explícito de cache de pesos.
+    ///
+    /// O orçamento limita a soma dos buffers de pesos mantidos no dispositivo;
+    /// pesos são removidos em ordem LRU quando um novo peso excede o limite.
+    /// Um único peso maior que o orçamento ainda pode ser usado, mas ocupa o
+    /// cache sozinho até ser substituído.
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`new`](Self::new).
+    pub fn new_with_weight_budget(weight_cache_budget: u64) -> Result<Self, VulkanError> {
+        let data = Context::create(weight_cache_budget)?;
+        Ok(Self {
+            info: data.info,
+            state: Mutex::new(data.context),
+        })
+    }
+
+    /// Informações do dispositivo Vulkan escolhido.
+    #[must_use]
+    pub fn device_info(&self) -> &VulkanDeviceInfo {
+        &self.info
+    }
+
+    /// Retorna uma cópia dos contadores acumulados desde a criação ou do
+    /// último [`reset_metrics`](Self::reset_metrics).
+    #[must_use]
+    pub fn metrics(&self) -> VulkanMetrics {
+        match self.state.lock() {
+            Ok(context) => context.metrics,
+            Err(poisoned) => poisoned.into_inner().metrics,
+        }
+    }
+
+    /// Zera os contadores de transferência, tempo e alocação, preservando o
+    /// total atual de bytes no cache de pesos.
+    pub fn reset_metrics(&self) {
+        match self.state.lock() {
+            Ok(mut context) => {
+                let cache_bytes = context.weight_cache.bytes();
+                context.metrics = VulkanMetrics {
+                    weight_cache_bytes: cache_bytes,
+                    ..VulkanMetrics::default()
+                };
+            }
+            Err(poisoned) => {
+                let mut context = poisoned.into_inner();
+                let cache_bytes = context.weight_cache.bytes();
+                context.metrics = VulkanMetrics {
+                    weight_cache_bytes: cache_bytes,
+                    ..VulkanMetrics::default()
+                };
+            }
+        }
+    }
+}

@@ -1,80 +1,183 @@
 //! Produto matriz-matriz em lote para pesos quantizados.
 
-use crate::ops_quant::{QuantMatrix, activations, dot_row_with, use_q8k_kernel};
+use crate::ops_quant::{QuantMatrix, activations, use_q8k_kernel};
+use crate::ops_quant_batch_fill::{
+    fill_group_direct, fill_group_direct_ptr, fill_group_temp, fill_row_direct, fill_row_temp,
+    write_transposed_f16,
+};
 use crate::pool::SpinPool;
 use crate::q8k::{self, BlockQ8K};
+use crate::repack_cache::RepackedQ4K;
 use crate::shared_ptr::SharedPtr;
 use lobster_core_backend::BackendError;
-use lobster_core_tensor::{DType, F16, Tensor};
+use lobster_core_tensor::{DType, Tensor};
 
 /// Produto matriz-matriz `Y[t] = W * X[t]` com peso quantizado (escalar).
 ///
-/// O laço externo percorre as linhas do peso e o interno os tokens, para que
-/// os bytes da linha permaneçam em cache enquanto atende todos os tokens.
+/// Quando a saída é F32, escreve diretamente em `[batch, rows]` sem alocar nem
+/// transpor um buffer intermediário; saídas F16 mantêm o buffer temporário.
 pub(crate) fn mat_mul(
     weight: &Tensor,
     input: &Tensor,
     output: &mut Tensor,
+    q8_cached: Option<&[BlockQ8K]>,
+    packed: Option<&RepackedQ4K>,
 ) -> Result<(), BackendError> {
     let matrix = QuantMatrix::new(weight)?;
-    let dims = input.shape().dims();
-    let (batch, cols) = (dims[0], dims[1]);
-    if cols != matrix.cols {
-        return Err(BackendError::ShapeMismatch {
-            op: "mat_mul",
-            detail: format!("colunas ({cols}) diferentes das do peso ({})", matrix.cols),
-        });
-    }
+    let (batch, cols) = validate_batch_input(input, matrix.cols)?;
     if batch == 0 {
         return Ok(());
     }
     let (owned, borrowed) = activations(input);
     let x: &[f32] = borrowed.unwrap_or(&owned);
-    let q8 = prepare_q8_batch(x, batch, cols, matrix.dtype);
+    let q8_owned = if q8_cached.is_none() {
+        prepare_q8_batch(x, batch, cols, matrix.dtype)
+    } else {
+        None
+    };
+    let q8 = q8_cached.or(q8_owned.as_deref());
+    let rows = matrix.rows;
+    if let (Some(packed), Some(blocks)) = (packed, q8)
+        && packed.rows() == rows
+        && packed.columns() == matrix.cols
+    {
+        if let Some(out) = output.as_f32_mut() {
+            for group in 0..packed.row_groups() {
+                fill_group_direct(packed, group, blocks, batch, rows, out);
+            }
+            return Ok(());
+        }
+        let mut temp = vec![0.0f32; rows * batch];
+        for group in 0..packed.row_groups() {
+            let slots = &mut temp[group * 8 * batch..(group + 1) * 8 * batch];
+            fill_group_temp(packed, group, blocks, batch, slots);
+        }
+        write_transposed_f16(&temp, output, rows, batch);
+        return Ok(());
+    }
     let per_token = blocks_per_token(cols, matrix.dtype);
-    let mut temp = vec![0.0f32; matrix.rows * batch];
-    for row in 0..matrix.rows {
-        fill_row(
+    if let Some(out) = output.as_f32_mut() {
+        let base = SharedPtr::new(out.as_mut_ptr());
+        for row in 0..rows {
+            // SAFETY: acesso exclusivo na mesma thread dentro de `batch * rows`.
+            unsafe {
+                fill_row_direct(
+                    matrix.row(row),
+                    x,
+                    q8,
+                    per_token,
+                    cols,
+                    matrix.dtype,
+                    &base,
+                    row,
+                    rows,
+                    batch,
+                );
+            }
+        }
+        return Ok(());
+    }
+    let mut temp = vec![0.0f32; rows * batch];
+    for row in 0..rows {
+        fill_row_temp(
             matrix.row(row),
             x,
-            q8.as_deref(),
+            q8,
             per_token,
             cols,
             matrix.dtype,
             &mut temp[row * batch..(row + 1) * batch],
         );
     }
-    write_transposed(&temp, output, matrix.rows, batch);
+    write_transposed_f16(&temp, output, rows, batch);
     Ok(())
 }
 
-/// Versão paralela de `mat_mul` quantizado: distribui linhas no pool.
+/// Versão paralela de `mat_mul` quantizado: distribui grupos/linhas no pool.
 pub(crate) fn mat_mul_parallel(
     weight: &Tensor,
     input: &Tensor,
     output: &mut Tensor,
     pool: &SpinPool,
+    q8_cached: Option<&[BlockQ8K]>,
+    packed: Option<&RepackedQ4K>,
 ) -> Result<(), BackendError> {
     let matrix = QuantMatrix::new(weight)?;
-    let dims = input.shape().dims();
-    let (batch, cols) = (dims[0], dims[1]);
-    if cols != matrix.cols {
-        return Err(BackendError::ShapeMismatch {
-            op: "mat_mul",
-            detail: format!("colunas ({cols}) diferentes das do peso ({})", matrix.cols),
-        });
-    }
+    let (batch, cols) = validate_batch_input(input, matrix.cols)?;
     if batch == 0 {
         return Ok(());
     }
     let (owned, borrowed) = activations(input);
     let x: &[f32] = borrowed.unwrap_or(&owned);
-    let q8 = prepare_q8_batch(x, batch, cols, matrix.dtype);
-    let per_token = blocks_per_token(cols, matrix.dtype);
-    let dtype = matrix.dtype;
+    let q8_owned = if q8_cached.is_none() {
+        prepare_q8_batch(x, batch, cols, matrix.dtype)
+    } else {
+        None
+    };
+    let q8_slice = q8_cached.or(q8_owned.as_deref());
     let rows = matrix.rows;
     let threads = pool.threads();
-    let q8_slice = q8.as_deref();
+    if let (Some(packed), Some(blocks)) = (packed, q8_slice)
+        && packed.rows() == rows
+        && packed.columns() == matrix.cols
+    {
+        let groups = packed.row_groups();
+        if let Some(out) = output.as_f32_mut() {
+            let base = SharedPtr::new(out.as_mut_ptr());
+            pool.execute(move |worker| {
+                let chunk = groups.div_ceil(threads);
+                let start = (worker * chunk).min(groups);
+                let end = ((worker + 1) * chunk).min(groups);
+                for group in start..end {
+                    // SAFETY: cada worker escreve apenas em [group*8, group*8+8) por token.
+                    unsafe { fill_group_direct_ptr(packed, group, blocks, batch, rows, &base) };
+                }
+            });
+            return Ok(());
+        }
+        let mut temp = vec![0.0f32; rows * batch];
+        let base = SharedPtr::new(temp.as_mut_ptr());
+        pool.execute(move |worker| {
+            let chunk = groups.div_ceil(threads);
+            let start = (worker * chunk).min(groups);
+            let end = ((worker + 1) * chunk).min(groups);
+            for group in start..end {
+                // SAFETY: cada worker escreve apenas nas suas linhas.
+                let slots = unsafe { base.slice_mut(group * 8 * batch, 8 * batch) };
+                fill_group_temp(packed, group, blocks, batch, slots);
+            }
+        });
+        write_transposed_f16(&temp, output, rows, batch);
+        return Ok(());
+    }
+    let per_token = blocks_per_token(cols, matrix.dtype);
+    let dtype = matrix.dtype;
+    if let Some(out) = output.as_f32_mut() {
+        let base = SharedPtr::new(out.as_mut_ptr());
+        pool.execute(move |worker| {
+            let chunk = rows.div_ceil(threads);
+            let start = (worker * chunk).min(rows);
+            let end = ((worker + 1) * chunk).min(rows);
+            for row in start..end {
+                // SAFETY: cada worker escreve apenas em `t * rows + row` para [start, end).
+                unsafe {
+                    fill_row_direct(
+                        matrix.row(row),
+                        x,
+                        q8_slice,
+                        per_token,
+                        cols,
+                        dtype,
+                        &base,
+                        row,
+                        rows,
+                        batch,
+                    );
+                }
+            }
+        });
+        return Ok(());
+    }
     let mut temp = vec![0.0f32; rows * batch];
     let base = SharedPtr::new(temp.as_mut_ptr());
     pool.execute(move |worker| {
@@ -84,61 +187,27 @@ pub(crate) fn mat_mul_parallel(
         for row in start..end {
             // SAFETY: cada worker escreve apenas nas suas linhas [start, end).
             let slots = unsafe { base.slice_mut(row * batch, batch) };
-            fill_row(matrix.row(row), x, q8_slice, per_token, cols, dtype, slots);
+            fill_row_temp(matrix.row(row), x, q8_slice, per_token, cols, dtype, slots);
         }
     });
-    write_transposed(&temp, output, rows, batch);
+    write_transposed_f16(&temp, output, rows, batch);
     Ok(())
 }
 
-/// Preenche `slots[t]` com o produto da linha `row_data` para cada token.
-///
-/// Em `x86_64` com AVX2+FMA, grupos de 4 tokens usam o kernel bloqueado que
-/// decodifica o bloco de peso uma única vez; os tokens restantes usam o kernel
-/// de um token.
-fn fill_row(
-    row_data: &[u8],
-    x: &[f32],
-    q8: Option<&[BlockQ8K]>,
-    per_token: usize,
-    cols: usize,
-    dtype: DType,
-    slots: &mut [f32],
-) {
-    let batch = slots.len();
-    let mut t = 0usize;
-    #[cfg(target_arch = "x86_64")]
-    if let Some(blocks) = q8 {
-        while t + 4 <= batch {
-            let q8_refs = [
-                &blocks[t * per_token..(t + 1) * per_token],
-                &blocks[(t + 1) * per_token..(t + 2) * per_token],
-                &blocks[(t + 2) * per_token..(t + 3) * per_token],
-                &blocks[(t + 3) * per_token..(t + 4) * per_token],
-            ];
-            let mut out = [0.0f32; 4];
-            // SAFETY: `q8` só é preparado quando `use_q8k_kernel` confirmou
-            // AVX2+FMA e o formato é Q4_K/Q6_K; os blocos estão completos.
-            unsafe {
-                match dtype {
-                    DType::Q4_K => {
-                        crate::simd_avx2::q4_k_q8_k_group4_avx2(row_data, &q8_refs, &mut out);
-                    }
-                    DType::Q6_K => {
-                        crate::simd_avx2::q6_k_q8_k_group4_avx2(row_data, &q8_refs, &mut out);
-                    }
-                    _ => unreachable!("q8 só é preparado para Q4_K/Q6_K"),
-                }
-            }
-            slots[t..t + 4].copy_from_slice(&out);
-            t += 4;
-        }
+/// Valida as dimensões `[batch, cols]` da entrada contra o peso.
+fn validate_batch_input(
+    input: &Tensor,
+    weight_cols: usize,
+) -> Result<(usize, usize), BackendError> {
+    let dims = input.shape().dims();
+    let (batch, cols) = (dims[0], dims[1]);
+    if cols != weight_cols {
+        return Err(BackendError::ShapeMismatch {
+            op: "mat_mul",
+            detail: format!("colunas ({cols}) diferentes das do peso ({weight_cols})"),
+        });
     }
-    while t < batch {
-        let q8_t = q8.map(|all| &all[t * per_token..(t + 1) * per_token]);
-        slots[t] = dot_row_with(row_data, &x[t * cols..(t + 1) * cols], q8_t, dtype);
-        t += 1;
-    }
+    Ok((batch, cols))
 }
 
 /// Quantiza cada linha de ativações em Q8_K quando o kernel AVX2 vai atuar.
@@ -157,23 +226,4 @@ fn prepare_q8_batch(x: &[f32], batch: usize, cols: usize, dtype: DType) -> Optio
 /// Quantidade de blocos Q8_K por token (0 quando o kernel não usa Q8_K).
 fn blocks_per_token(cols: usize, dtype: DType) -> usize {
     if use_q8k_kernel(dtype) { cols / 256 } else { 0 }
-}
-
-/// Transpõe `temp` `[linhas, batch]` para a saída `[batch, linhas]`.
-fn write_transposed(temp: &[f32], output: &mut Tensor, rows: usize, batch: usize) {
-    if let Some(out) = output.as_f32_mut() {
-        for row in 0..rows {
-            for t in 0..batch {
-                out[t * rows + row] = temp[row * batch + t];
-            }
-        }
-    } else if let Some(out) = output.as_f16_mut() {
-        for row in 0..rows {
-            for t in 0..batch {
-                out[t * rows + row] = F16::from_f32(temp[row * batch + t]);
-            }
-        }
-    } else {
-        unreachable!("saída densa validada pelo backend");
-    }
 }

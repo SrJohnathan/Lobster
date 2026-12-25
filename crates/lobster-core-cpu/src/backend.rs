@@ -31,12 +31,22 @@ impl Backend for CpuBackend {
         expect_dense(input, OP)?;
         expect_dense(output, OP)?;
         if weight.dtype().is_quantized() {
+            let q8 = self.q8_blocks(input, weight.dtype(), 1, cols);
+            let q8_slice = q8.as_deref().map(Vec::as_slice);
+            let packed = if q8_slice.is_some() {
+                self.repacked_q4k(weight)
+            } else {
+                None
+            };
+            let packed_ref = packed.as_deref();
             if let Some(pool) = self.pool() {
                 if parallel_worth(rows, cols) {
-                    return ops_quant::mat_vec_parallel(weight, input, output, pool);
+                    return ops_quant::mat_vec_parallel(
+                        weight, input, output, pool, q8_slice, packed_ref,
+                    );
                 }
             }
-            return ops_quant::mat_vec(weight, input, output);
+            return ops_quant::mat_vec(weight, input, output, q8_slice, packed_ref);
         }
         expect_dense(weight, OP)?;
         if let Some(pool) = self.pool() {
@@ -246,6 +256,15 @@ impl Backend for CpuBackend {
         expect_dense(input, OP)?;
         expect_dense(bias, OP)?;
         ops::add_bias_in_place(input, bias);
+        Ok(())
+    }
+
+    fn preload_linear_weights(&self, weights: &[&Tensor]) -> Result<(), BackendError> {
+        for weight in weights {
+            // O repack é opcional: formas inelegíveis continuam no caminho
+            // original sem erro.
+            let _ = self.repacked_q4k(weight);
+        }
         Ok(())
     }
 

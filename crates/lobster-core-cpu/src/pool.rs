@@ -1,12 +1,14 @@
-//! Pool de threads persistente com espera ativa curta para baixa latência.
+//! Pool de threads persistente com barreira atômica e espera ativa curta.
 //!
-//! O Rayon tem custo de sincronização de ~70 µs por chamada neste ambiente;
-//! como o forward faz ~100 chamadas paralelas por token, este pool mantém os
-//! workers girando por um curto período antes de dormir, reduzindo o custo de
-//! acordar threads a poucos microssegundos. `execute` é serializado entre
-//! chamadores concorrentes (um job por vez) e propaga pânicos de workers.
+//! No caminho quente de inferência (dezenas de despachos paralelos por token),
+//! o chamador e os workers coordenam via variáveis atômicas (`generation`,
+//! `remaining`), sem adquirir `Mutex` quando os workers estão girando. Os
+//! workers só dormem no `Condvar` após `SPIN_DURATION` de ociosidade, com
+//! protocolo `SeqCst` livre de *lost wakeup*. `execute` é serializado entre
+//! chamadores concorrentes e propaga pânicos de workers.
 
 use std::any::Any;
+use std::cell::UnsafeCell;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,9 +18,12 @@ use std::time::{Duration, Instant};
 
 use lobster_core_backend::BackendError;
 
-/// Tempo máximo que um worker fica em espera ativa antes de dormir.
+/// Tempo máximo que um worker (ou o chamador) gira antes de dormir no condvar.
+///
+/// Mantido curto (100 µs) para não disputar boost/energia/SMT com a thread
+/// principal durante operações single-thread longas (ex.: atenção em lote).
 const SPIN_DURATION: Duration = Duration::from_micros(100);
-/// Tempo de espera no condvar antes de voltar a girar (acorda por notificação).
+/// Tempo de espera no condvar antes de reavaliar o estado.
 const PARK_TIMEOUT: Duration = Duration::from_millis(5);
 
 /// Tarefa copiável com ponteiro opaco para a closure do chamador.
@@ -28,25 +33,31 @@ struct Job {
     call: unsafe fn(*const (), usize),
 }
 
-// SAFETY: a closure fica viva até `remaining` zerar; os dados são lidos de
-// forma compartilhada (a closure exige `Sync`).
+// SAFETY: a closure permanece viva até `remaining` zerar; os dados são lidos
+// de forma compartilhada (a closure exige `Sync`).
 unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
-
-/// Estado compartilhado do job corrente.
-struct State {
-    job: Option<Job>,
-    remaining: usize,
-    panic: Option<Box<dyn Any + Send + 'static>>,
-}
 
 struct Inner {
     generation: AtomicUsize,
     shutdown: AtomicBool,
-    state: Mutex<State>,
+    remaining: AtomicUsize,
+    parked_workers: AtomicUsize,
+    caller_waiting: AtomicBool,
+    panic_flag: AtomicBool,
+    job: UnsafeCell<Option<Job>>,
+    panic_state: Mutex<Option<Box<dyn Any + Send + 'static>>>,
+    park_mutex: Mutex<()>,
+    done_mutex: Mutex<()>,
     start_cv: Condvar,
     done_cv: Condvar,
 }
+
+// SAFETY: `job` só é escrito pelo chamador sob `dispatch` com `remaining == 0`
+// antes de `generation.fetch_add(1, SeqCst)`. Os workers só leem `job` após
+// observar o novo `generation` (`Acquire`/`SeqCst`) e concluem a leitura antes
+// de decrementar `remaining` (`SeqCst`). Não há corrida de dados possível.
+unsafe impl Sync for Inner {}
 
 /// Pool persistente com `threads` trabalhadores contando o chamador.
 pub(crate) struct SpinPool {
@@ -76,11 +87,14 @@ impl SpinPool {
         let inner = Arc::new(Inner {
             generation: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
-            state: Mutex::new(State {
-                job: None,
-                remaining: 0,
-                panic: None,
-            }),
+            remaining: AtomicUsize::new(0),
+            parked_workers: AtomicUsize::new(0),
+            caller_waiting: AtomicBool::new(false),
+            panic_flag: AtomicBool::new(false),
+            job: UnsafeCell::new(None),
+            panic_state: Mutex::new(None),
+            park_mutex: Mutex::new(()),
+            done_mutex: Mutex::new(()),
             start_cv: Condvar::new(),
             done_cv: Condvar::new(),
         });
@@ -125,44 +139,47 @@ impl SpinPool {
         let workers = self.threads - 1;
 
         unsafe fn call_task<F: Fn(usize) + Sync>(data: *const (), index: usize) {
-            // SAFETY: `data` aponta para a closure viva durante o job.
+            // SAFETY: `data` aponta para a closure viva durante todo o job.
             let task = unsafe { &*data.cast::<F>() };
             task(index);
         }
 
-        {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            debug_assert!(state.job.is_none() && state.remaining == 0);
-            state.job = Some(Job {
+        // SAFETY: `dispatch` garante exclusividade e `remaining` é 0 ao iniciar.
+        unsafe {
+            *self.inner.job.get() = Some(Job {
                 data: (&raw const task).cast::<()>(),
                 call: call_task::<F>,
             });
-            state.remaining = workers;
-            state.panic = None;
-            self.inner.generation.fetch_add(1, Ordering::Release);
+        }
+        self.inner.panic_flag.store(false, Ordering::Release);
+        self.inner.remaining.store(workers, Ordering::Release);
+        // `SeqCst` pareado com o lado do worker impede *lost wakeup*.
+        self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        if self.inner.parked_workers.load(Ordering::SeqCst) > 0 {
+            let _guard = self
+                .inner
+                .park_mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.inner.start_cv.notify_all();
         }
 
         let caller_result = catch_unwind(AssertUnwindSafe(|| task(0)));
-        let worker_panic = {
-            let mut state = self
+        wait_workers(&self.inner);
+
+        // SAFETY: todos os workers já concluíram (`remaining == 0`).
+        unsafe {
+            *self.inner.job.get() = None;
+        }
+        let worker_panic = if self.inner.panic_flag.load(Ordering::Acquire) {
+            let mut panic = self
                 .inner
-                .state
+                .panic_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while state.remaining > 0 {
-                state = self
-                    .inner
-                    .done_cv
-                    .wait(state)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-            state.job = None;
-            state.panic.take()
+            panic.take()
+        } else {
+            None
         };
         if let Err(payload) = caller_result {
             resume_unwind(payload);
@@ -173,18 +190,63 @@ impl SpinPool {
     }
 }
 
+/// Espera os workers zerarem `remaining`: gira primeiro e dorme só se atrasar.
+fn wait_workers(inner: &Inner) {
+    if inner.remaining.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let spin_start = Instant::now();
+    let mut spins = 0u32;
+    while inner.remaining.load(Ordering::Acquire) > 0 {
+        std::hint::spin_loop();
+        spins = spins.wrapping_add(1);
+        if spins & 0x3FF == 0 && spin_start.elapsed() >= SPIN_DURATION {
+            break;
+        }
+    }
+    if inner.remaining.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut guard = inner
+        .done_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    inner.caller_waiting.store(true, Ordering::SeqCst);
+    while inner.remaining.load(Ordering::SeqCst) > 0 {
+        guard = inner
+            .done_cv
+            .wait(guard)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    inner.caller_waiting.store(false, Ordering::Release);
+}
+
 impl Drop for SpinPool {
     fn drop(&mut self) {
-        self.inner.shutdown.store(true, Ordering::Release);
-        self.inner.start_cv.notify_all();
-        self.inner.done_cv.notify_all();
+        self.inner.shutdown.store(true, Ordering::SeqCst);
+        {
+            let _guard = self
+                .inner
+                .park_mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.inner.start_cv.notify_all();
+        }
+        {
+            let _guard = self
+                .inner
+                .done_mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.inner.done_cv.notify_all();
+        }
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
     }
 }
 
-/// Laço de um worker: gira brevemente, dorme no condvar e executa o job.
+/// Laço de um worker: gira em atômicos, dorme só após ociosidade e executa o job.
 fn worker_loop(inner: Arc<Inner>, index: usize) {
     let mut seen = 0usize;
     loop {
@@ -205,23 +267,25 @@ fn worker_loop(inner: Arc<Inner>, index: usize) {
             }
         }
         if generation == seen {
-            let mut state = inner
-                .state
+            let mut guard = inner
+                .park_mutex
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while inner.generation.load(Ordering::Acquire) == seen
-                && !inner.shutdown.load(Ordering::Relaxed)
+            inner.parked_workers.fetch_add(1, Ordering::SeqCst);
+            while inner.generation.load(Ordering::SeqCst) == seen
+                && !inner.shutdown.load(Ordering::SeqCst)
             {
-                let (guard, timeout) = inner
+                let (next_guard, timeout) = inner
                     .start_cv
-                    .wait_timeout(state, PARK_TIMEOUT)
+                    .wait_timeout(guard, PARK_TIMEOUT)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state = guard;
+                guard = next_guard;
                 if timeout.timed_out() {
                     break;
                 }
             }
-            drop(state);
+            inner.parked_workers.fetch_sub(1, Ordering::Release);
+            drop(guard);
             if inner.shutdown.load(Ordering::Relaxed) {
                 return;
             }
@@ -234,32 +298,32 @@ fn worker_loop(inner: Arc<Inner>, index: usize) {
             return;
         }
         seen = generation;
-        let job = {
-            let state = inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match state.job {
-                Some(job) => job,
-                None => continue,
-            }
+        // SAFETY: `generation > seen` (`Acquire`/`SeqCst`) garante que `job`
+        // foi publicado pelo chamador e permanece válido até `remaining` zerar.
+        let Some(job) = (unsafe { *inner.job.get() }) else {
+            continue;
         };
         let result = catch_unwind(AssertUnwindSafe(|| {
-            // SAFETY: o job aponta para a closure do chamador, viva até o
-            // decremento de `remaining` abaixo.
+            // SAFETY: a closure do chamador está viva até o decremento abaixo.
             unsafe { (job.call)(job.data, index) }
         }));
-        let mut state = inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Err(payload) = result {
-            if state.panic.is_none() {
-                state.panic = Some(payload);
+            let mut panic = inner
+                .panic_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if panic.is_none() {
+                *panic = Some(payload);
+                inner.panic_flag.store(true, Ordering::Release);
             }
         }
-        state.remaining -= 1;
-        if state.remaining == 0 {
+        if inner.remaining.fetch_sub(1, Ordering::SeqCst) == 1
+            && inner.caller_waiting.load(Ordering::SeqCst)
+        {
+            let _guard = inner
+                .done_mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             inner.done_cv.notify_all();
         }
     }

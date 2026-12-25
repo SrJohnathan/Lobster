@@ -7,6 +7,7 @@ use lobster_core_backend::RopeParams;
 use lobster_core_tensor::Tensor;
 
 use crate::ops;
+use crate::ops_f32;
 use crate::slice::{Slice, SliceMut};
 
 /// Produto matriz-matriz denso `Y[t] = W * X[t]` para `T` tokens.
@@ -33,6 +34,9 @@ pub(crate) fn mat_mul(weight: &Tensor, input: &Tensor, output: &mut Tensor) {
 
 /// RMSNorm linha a linha para `T` tokens: `input` e `output` têm forma `[T, n]`.
 pub(crate) fn rms_norm_batch(input: &Tensor, weight: &Tensor, epsilon: f32, output: &mut Tensor) {
+    if ops_f32::rms_norm_batch(input, weight, epsilon, output) {
+        return;
+    }
     let dims = input.shape().dims();
     let (batch, n) = (dims[0], dims[1]);
     let x = Slice::new(input);
@@ -55,6 +59,9 @@ pub(crate) fn rms_norm_batch(input: &Tensor, weight: &Tensor, epsilon: f32, outp
 /// RoPE para `T` tokens: `input` tem forma `[T, n_heads, head_dim]` e o token
 /// `t` usa a posição `params.position + t`.
 pub(crate) fn rope_batch(input: &mut Tensor, params: RopeParams) {
+    if ops_f32::rope_batch(input, params) {
+        return;
+    }
     let batch = input.shape().dims()[0];
     let token_len = params.n_heads * params.head_dim;
     let mut data = SliceMut::new(input);
@@ -82,6 +89,9 @@ pub(crate) fn attention_batch(
     scale: f32,
     output: &mut Tensor,
 ) {
+    if ops_f32::attention_batch(query, keys, values, start_position, scale, output) {
+        return;
+    }
     let q_dims = query.shape().dims();
     let (batch, n_heads, head_dim) = (q_dims[0], q_dims[1], q_dims[2]);
     let kv_dims = keys.shape().dims();

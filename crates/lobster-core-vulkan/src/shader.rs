@@ -1,0 +1,142 @@
+//! Catálogo de shaders e acesso ao SPIR-V 1.0 gerado em tempo de build.
+//!
+//! Os shaders WGSL vivem em `shaders/*.wgsl` e são traduzidos para SPIR-V por
+//! `build.rs` com `naga` (Rust puro, sem compilador externo). Em tempo de
+//! execução o backend apenas referencia os arrays `[u32]` gerados; não há
+//! tradução nem alocação de shaders na criação do backend.
+
+/// Pipeline de computação usado pelo backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ShaderKind {
+    MatMulDense,
+    MatMulQuant,
+    RmsNorm,
+    Rope,
+    Swiglu,
+    Add,
+    AddBias,
+    EmbeddingDense,
+    EmbeddingQuant,
+    AttentionScores,
+    AttentionOutput,
+    MatMulQ4K,
+    MatMulQ6K,
+}
+
+impl ShaderKind {
+    /// Quantidade total de pipelines compilados na criação do backend.
+    pub(crate) const COUNT: usize = 13;
+
+    /// Todas as variantes na ordem dos índices usados pelo cache de pipelines.
+    pub(crate) const ALL: [Self; Self::COUNT] = [
+        Self::MatMulDense,
+        Self::MatMulQuant,
+        Self::RmsNorm,
+        Self::Rope,
+        Self::Swiglu,
+        Self::Add,
+        Self::AddBias,
+        Self::EmbeddingDense,
+        Self::EmbeddingQuant,
+        Self::AttentionScores,
+        Self::AttentionOutput,
+        Self::MatMulQ4K,
+        Self::MatMulQ6K,
+    ];
+
+    /// Índice estável no array de pipelines e de módulos SPIR-V.
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::MatMulDense => 0,
+            Self::MatMulQuant => 1,
+            Self::RmsNorm => 2,
+            Self::Rope => 3,
+            Self::Swiglu => 4,
+            Self::Add => 5,
+            Self::AddBias => 6,
+            Self::EmbeddingDense => 7,
+            Self::EmbeddingQuant => 8,
+            Self::AttentionScores => 9,
+            Self::AttentionOutput => 10,
+            Self::MatMulQ4K => 11,
+            Self::MatMulQ6K => 12,
+        }
+    }
+
+    /// Nome curto do shader para diagnóstico.
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::MatMulDense => "mat_mul_dense",
+            Self::MatMulQuant => "mat_mul_quant",
+            Self::RmsNorm => "rms_norm",
+            Self::Rope => "rope",
+            Self::Swiglu => "swiglu",
+            Self::Add => "add",
+            Self::AddBias => "add_bias",
+            Self::EmbeddingDense => "embedding_dense",
+            Self::EmbeddingQuant => "embedding_quant",
+            Self::AttentionScores => "attention_scores",
+            Self::AttentionOutput => "attention_output",
+            Self::MatMulQ4K => "mat_mul_q4_k",
+            Self::MatMulQ6K => "mat_mul_q6_k",
+        }
+    }
+}
+
+// Gerado por build.rs a partir de `shaders/*.wgsl` na mesma ordem de `ALL`.
+include!(concat!(env!("OUT_DIR"), "/spirv_shaders.rs"));
+
+/// Retorna as palavras SPIR-V 1.0 (alinhadas em 4 bytes) do shader pedido.
+pub(crate) fn spirv_words(kind: ShaderKind) -> &'static [u32] {
+    SPIRV[kind.index()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ShaderKind, spirv_words};
+
+    #[test]
+    fn todos_os_shaders_tem_spirv_1_0_valido() {
+        for kind in ShaderKind::ALL {
+            let words = spirv_words(kind);
+            assert!(
+                words.len() >= 5,
+                "{}: módulo SPIR-V curto demais",
+                kind.label()
+            );
+            // Cabeçalho SPIR-V: magic, versão 1.0, schema reservado zero e id
+            // bound positivo.
+            assert_eq!(
+                words[0],
+                0x0723_0203,
+                "{}: magic SPIR-V inválido",
+                kind.label()
+            );
+            assert_eq!(
+                words[1],
+                0x0001_0000,
+                "{}: versão SPIR-V deveria ser 1.0",
+                kind.label()
+            );
+            assert_eq!(words[4], 0, "{}: schema SPIR-V inválido", kind.label());
+            assert!(
+                words[3] > 0,
+                "{}: id bound SPIR-V deve ser positivo",
+                kind.label()
+            );
+        }
+    }
+
+    #[test]
+    fn catalogo_tem_rotulos_e_indices_unicos() {
+        let mut seen = [false; ShaderKind::COUNT];
+        for kind in ShaderKind::ALL {
+            let index = kind.index();
+            assert!(index < ShaderKind::COUNT);
+            assert!(!seen[index], "índice duplicado para {}", kind.label());
+            seen[index] = true;
+            assert!(!spirv_words(kind).is_empty());
+        }
+        assert!(seen.iter().all(|&value| value));
+    }
+}

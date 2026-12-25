@@ -75,3 +75,17 @@ fn serializa_execucoes_concorrentes() {
         handle.join().expect("thread de teste");
     }
 }
+
+#[test]
+fn acorda_workers_apos_dormirem_e_suporta_muitos_despachos() {
+    let pool = SpinPool::new(4).expect("pool");
+    // Aguarda mais que `SPIN_DURATION` para forçar os workers a dormir.
+    thread::sleep(Duration::from_millis(10));
+    let total = AtomicUsize::new(0);
+    for _ in 0..200 {
+        pool.execute(|_| {
+            total.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+    assert_eq!(total.load(Ordering::Relaxed), 800);
+}

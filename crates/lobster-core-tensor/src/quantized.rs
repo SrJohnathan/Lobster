@@ -5,7 +5,7 @@ use crate::SharedBytes;
 use crate::error::TensorError;
 use crate::shape::Shape;
 use crate::storage::{QuantizedData, Storage};
-use crate::tensor::Tensor;
+use crate::tensor::{Tensor, next_id};
 
 impl Tensor {
     /// Cria um tensor quantizado a partir dos bytes de blocos.
@@ -49,6 +49,7 @@ impl Tensor {
                 dtype,
                 data: QuantizedData::Owned(data),
             },
+            id: next_id(),
         })
     }
 
@@ -110,6 +111,7 @@ impl Tensor {
                     len,
                 },
             },
+            id: next_id(),
         })
     }
 }

@@ -1,0 +1,178 @@
+//! Testes do repack Q4_K 8×8 integrado ao backend CPU.
+//!
+//! O repack depende de AVX2+FMA; em CPUs sem esses recursos os testes cobrem
+//! apenas o caminho original (sem repack), conferindo que as estatísticas
+//! ficam zeradas.
+
+use lobster_core_backend::Backend;
+use lobster_core_cpu::CpuBackend;
+use lobster_core_quant::q4_k;
+use lobster_core_tensor::{DType, Shape, Tensor};
+
+/// Valores pseudoaleatórios determinísticos em `[-0.5, 0.5]`.
+fn values(seed: u64, count: usize) -> Vec<f32> {
+    let mut state = seed;
+    (0..count)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let unit = ((state >> 40) as u32) as f32 / (1u32 << 24) as f32;
+            (unit * 2.0 - 1.0) * 0.5
+        })
+        .collect()
+}
+
+/// Cria um peso Q4_K `[rows, cols]` quantizando cada linha.
+fn q4_k_weight(seed: u64, rows: usize, cols: usize) -> Tensor {
+    let raw = values(seed, rows * cols);
+    let blocks = cols / q4_k::BLOCK_VALUES;
+    let mut bytes = vec![0u8; rows * blocks * q4_k::BLOCK_BYTES];
+    let row_bytes = blocks * q4_k::BLOCK_BYTES;
+    for row in 0..rows {
+        let start = row * cols;
+        let out_start = row * row_bytes;
+        q4_k::quantize_row(
+            &raw[start..start + cols],
+            &mut bytes[out_start..out_start + row_bytes],
+        )
+        .expect("quantizar Q4_K");
+    }
+    Tensor::from_quantized(DType::Q4_K, Shape::new(vec![rows, cols]), bytes).expect("peso")
+}
+
+/// Indica se o repack 8×8 pode atuar neste processo.
+fn repack_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
+    assert_eq!(actual.len(), expected.len());
+    for (index, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+        let limit = tolerance * (1.0 + e.abs());
+        assert!(
+            (a - e).abs() <= limit,
+            "saída {index}: obtido {a}, esperado {e} (tolerância {limit})"
+        );
+    }
+}
+
+#[test]
+fn mat_vec_e_mat_mul_usam_repack_e_concordam() {
+    let backend = CpuBackend::default();
+    let (rows, cols, batch) = (24, 512, 6);
+    let weight = q4_k_weight(0x7101, rows, cols);
+    let input_data = values(0x7202, batch * cols);
+    let input =
+        Tensor::from_f32(Shape::new(vec![batch, cols]), input_data.clone()).expect("entrada");
+    let mut batch_out = Tensor::zeros_f32(Shape::new(vec![batch, rows])).expect("saída");
+    backend
+        .mat_mul(&weight, &input, &mut batch_out)
+        .expect("mat_mul");
+    let out = batch_out.as_f32().expect("F32").to_vec();
+    for t in 0..batch {
+        let row_input = Tensor::from_f32(
+            Shape::new(vec![cols]),
+            input_data[t * cols..(t + 1) * cols].to_vec(),
+        )
+        .expect("entrada por token");
+        let mut single = Tensor::zeros_f32(Shape::new(vec![rows])).expect("saída");
+        backend
+            .mat_vec(&weight, &row_input, &mut single)
+            .expect("mat_vec");
+        assert_close(
+            &out[t * rows..(t + 1) * rows],
+            single.as_f32().expect("F32"),
+            1e-5,
+        );
+    }
+    // Segunda chamada não repacka de novo nem duplica a cópia.
+    backend
+        .mat_mul(&weight, &input, &mut batch_out)
+        .expect("mat_mul 2");
+    let stats = backend.repack_stats();
+    if repack_available() {
+        assert_eq!(stats.weights, 1);
+        assert_eq!(stats.bytes, rows * cols / 256 * 144);
+    } else {
+        assert_eq!(stats.weights, 0);
+        assert_eq!(stats.bytes, 0);
+    }
+}
+
+#[test]
+fn linhas_nao_multiplas_de_oito_ficam_sem_repack() {
+    let backend = CpuBackend::default();
+    let (rows, cols) = (12, 512);
+    let weight = q4_k_weight(0x7303, rows, cols);
+    let input = Tensor::from_f32(Shape::new(vec![cols]), values(0x7404, cols)).expect("entrada");
+    let mut out = Tensor::zeros_f32(Shape::new(vec![rows])).expect("saída");
+    backend.mat_vec(&weight, &input, &mut out).expect("mat_vec");
+    assert!(
+        out.as_f32()
+            .expect("F32")
+            .iter()
+            .all(|value| value.is_finite())
+    );
+    let stats = backend.repack_stats();
+    assert_eq!(stats.weights, 0);
+    assert_eq!(stats.bytes, 0);
+}
+
+#[test]
+fn repack_paralelo_concorda_com_serial_e_conta_um_peso() {
+    let serial = CpuBackend::default();
+    let parallel = CpuBackend::with_threads(3).expect("pool");
+    let (rows, cols, batch) = (64, 512, 5);
+    let weight = q4_k_weight(0x7505, rows, cols);
+    let input_data = values(0x7606, batch * cols);
+    let input =
+        Tensor::from_f32(Shape::new(vec![batch, cols]), input_data.clone()).expect("entrada");
+    let mut out_serial = Tensor::zeros_f32(Shape::new(vec![batch, rows])).expect("saída");
+    let mut out_parallel = Tensor::zeros_f32(Shape::new(vec![batch, rows])).expect("saída");
+    serial
+        .mat_mul(&weight, &input, &mut out_serial)
+        .expect("mat_mul serial");
+    parallel
+        .mat_mul(&weight, &input, &mut out_parallel)
+        .expect("mat_mul paralelo");
+    assert_close(
+        out_parallel.as_f32().expect("F32"),
+        out_serial.as_f32().expect("F32"),
+        1e-6,
+    );
+    assert_eq!(parallel.repack_stats().weights, 1);
+}
+
+#[test]
+fn preload_linear_prepara_pesos_e_saida_f16_funciona() {
+    let backend = CpuBackend::default();
+    let (rows, cols) = (16, 256);
+    let weight = q4_k_weight(0x7707, rows, cols);
+    let input = Tensor::from_f32(Shape::new(vec![cols]), values(0x7808, cols)).expect("entrada");
+    backend
+        .preload_linear_weights(&[&weight])
+        .expect("preload linear");
+    let mut out_f32 = Tensor::zeros_f32(Shape::new(vec![rows])).expect("saída F32");
+    let mut out_f16 = Tensor::zeros_f16(Shape::new(vec![rows])).expect("saída F16");
+    backend
+        .mat_vec(&weight, &input, &mut out_f32)
+        .expect("mat_vec F32");
+    backend
+        .mat_vec(&weight, &input, &mut out_f16)
+        .expect("mat_vec F16");
+    let converted: Vec<f32> = out_f16
+        .as_f16()
+        .expect("F16")
+        .iter()
+        .map(|value| value.to_f32())
+        .collect();
+    assert_close(&converted, out_f32.as_f32().expect("F32"), 1e-2);
+}

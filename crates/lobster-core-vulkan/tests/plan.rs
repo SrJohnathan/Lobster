@@ -1,0 +1,192 @@
+//! Testes do plano residente e da pré-carga de pesos no backend Vulkan.
+
+mod common;
+
+use common::{assert_close, backend_or_skip, cpu, t32, values};
+use lobster_core_backend::Backend;
+use lobster_core_tensor::{DType, Shape, Tensor};
+
+#[test]
+fn plano_executa_cadeia_e_bate_com_cpu() {
+    let Some(vulkan) = backend_or_skip() else {
+        return;
+    };
+    let reference = cpu();
+    let input = t32(&[4], &values(0x1010, 4));
+    let residual = t32(&[4], &values(0x2020, 4));
+    let bias = t32(&[4], &values(0x3030, 4));
+
+    let mut expected_input = input.clone();
+    reference
+        .add_bias_in_place(&mut expected_input, &bias)
+        .expect("cpu bias");
+    let mut expected_full = Tensor::zeros_f32(Shape::new(vec![4])).expect("saída cpu");
+    reference
+        .add(&expected_input, &residual, &mut expected_full)
+        .expect("cpu add");
+    let expected = &expected_full.as_f32().expect("F32")[1..3];
+
+    let mut plan = vulkan
+        .begin_device_plan()
+        .expect("plano")
+        .expect("vulkan oferece plano");
+    let input_id = plan
+        .alloc(Shape::new(vec![4]), DType::F32)
+        .expect("alloc input");
+    plan.upload(input_id, &input).expect("upload input");
+    let residual_id = plan
+        .alloc(Shape::new(vec![4]), DType::F32)
+        .expect("alloc residual");
+    plan.upload(residual_id, &residual)
+        .expect("upload residual");
+    let sum_id = plan
+        .alloc(Shape::new(vec![4]), DType::F32)
+        .expect("alloc soma");
+    let copied_id = plan
+        .alloc(Shape::new(vec![2]), DType::F32)
+        .expect("alloc cópia");
+    plan.add_bias_in_place(input_id, &bias)
+        .expect("bias no plano");
+    plan.add(input_id, residual_id, sum_id)
+        .expect("add no plano");
+    plan.copy_region(sum_id, 4, copied_id, 0, 8)
+        .expect("cópia de região");
+    plan.request_readback(copied_id).expect("readback");
+    plan.commit().expect("commit");
+    let mut actual = Tensor::zeros_f32(Shape::new(vec![2])).expect("saída");
+    plan.read_output(copied_id, &mut actual).expect("ler saída");
+    drop(plan);
+    assert_close(actual.as_f32().expect("F32"), expected, 1e-6);
+    let metrics = vulkan.metrics();
+    assert!(metrics.dispatches >= 2);
+    assert!(metrics.download_bytes >= 8);
+}
+
+#[test]
+fn plano_rejeita_estados_invalidos() {
+    let Some(vulkan) = backend_or_skip() else {
+        return;
+    };
+    let mut plan = vulkan
+        .begin_device_plan()
+        .expect("plano")
+        .expect("vulkan oferece plano");
+    let id = plan.alloc(Shape::new(vec![4]), DType::F32).expect("alloc");
+    assert!(
+        plan.alloc(Shape::new(vec![4]), DType::F16).is_err(),
+        "plano deste estágio aceita apenas F32"
+    );
+    assert!(
+        plan.reshape(id, Shape::new(vec![3])).is_err(),
+        "reshape precisa preservar elementos"
+    );
+    plan.request_readback(id).expect("readback");
+    let mut out = Tensor::zeros_f32(Shape::new(vec![4])).expect("saída");
+    assert!(
+        plan.read_output(id, &mut out).is_err(),
+        "leitura exige commit"
+    );
+    plan.commit().expect("commit vazio");
+    assert!(plan.commit().is_err(), "commit duplicado deve falhar");
+}
+
+#[test]
+fn preload_envia_peso_uma_vez_e_plano_reutiliza_cache() {
+    let Some(vulkan) = backend_or_skip() else {
+        return;
+    };
+    let reference = cpu();
+    let rows = 2;
+    let cols = 4;
+    let weight = t32(&[rows, cols], &values(0x4040, rows * cols));
+    let input = t32(&[cols], &values(0x5050, cols));
+    let mut expected = Tensor::zeros_f32(Shape::new(vec![rows])).expect("saída cpu");
+    reference
+        .mat_vec(&weight, &input, &mut expected)
+        .expect("cpu");
+
+    vulkan.preload_weights(&[&weight]).expect("preload");
+    let after_first = vulkan.metrics();
+    assert_eq!(after_first.weight_cache_misses, 1);
+    assert!(after_first.upload_bytes >= (rows * cols * 4) as u64);
+    vulkan
+        .preload_weights(&[&weight])
+        .expect("preload repetido");
+    let after_second = vulkan.metrics();
+    assert_eq!(after_second.weight_cache_misses, 1);
+    assert_eq!(after_second.weight_cache_hits, 1);
+
+    let mut plan = vulkan
+        .begin_device_plan()
+        .expect("plano")
+        .expect("vulkan oferece plano");
+    let input_id = plan
+        .alloc(Shape::new(vec![cols]), DType::F32)
+        .expect("alloc input");
+    plan.upload(input_id, &input).expect("upload input");
+    let out_id = plan
+        .alloc(Shape::new(vec![rows]), DType::F32)
+        .expect("alloc saída");
+    plan.mat_vec(&weight, input_id, out_id).expect("mat_vec");
+    plan.request_readback(out_id).expect("readback");
+    plan.commit().expect("commit");
+    let mut actual = Tensor::zeros_f32(Shape::new(vec![rows])).expect("saída");
+    plan.read_output(out_id, &mut actual).expect("ler saída");
+    assert_close(
+        actual.as_f32().expect("F32"),
+        expected.as_f32().expect("F32"),
+        1e-5,
+    );
+}
+
+#[test]
+fn attach_kv_cache_envia_uma_vez_e_reutiliza_buffers() {
+    let Some(vulkan) = backend_or_skip() else {
+        return;
+    };
+    let keys = t32(&[1, 4, 4], &values(0x6060, 16));
+    let values_t = t32(&[1, 4, 4], &values(0x7070, 16));
+    let mut plan = vulkan
+        .begin_device_plan()
+        .expect("plano")
+        .expect("vulkan oferece plano");
+    let (keys_id, values_id) = plan
+        .attach_kv_cache(0xCAFE, 0, &keys, &values_t, 2)
+        .expect("attach inicial");
+    plan.request_readback(keys_id).expect("readback keys");
+    plan.request_readback(values_id).expect("readback values");
+    plan.commit().expect("commit");
+    let mut keys_out = Tensor::zeros_f32(Shape::new(vec![1, 4, 4])).expect("saída");
+    let mut values_out = Tensor::zeros_f32(Shape::new(vec![1, 4, 4])).expect("saída");
+    plan.read_output(keys_id, &mut keys_out).expect("ler keys");
+    plan.read_output(values_id, &mut values_out)
+        .expect("ler values");
+    assert_close(
+        keys_out.as_f32().expect("F32"),
+        keys.as_f32().expect("F32"),
+        1e-6,
+    );
+    assert_close(
+        values_out.as_f32().expect("F32"),
+        values_t.as_f32().expect("F32"),
+        1e-6,
+    );
+    drop(plan);
+
+    let mut plan = vulkan
+        .begin_device_plan()
+        .expect("plano")
+        .expect("vulkan oferece plano");
+    let (keys_id, _) = plan
+        .attach_kv_cache(0xCAFE, 0, &keys, &values_t, 0)
+        .expect("attach reutilizado");
+    plan.request_readback(keys_id).expect("readback keys");
+    plan.commit().expect("commit");
+    let mut reused = Tensor::zeros_f32(Shape::new(vec![1, 4, 4])).expect("saída");
+    plan.read_output(keys_id, &mut reused).expect("ler keys");
+    assert_close(
+        reused.as_f32().expect("F32"),
+        keys.as_f32().expect("F32"),
+        1e-6,
+    );
+}

@@ -79,6 +79,7 @@ impl F16 {
 
     /// Converte o valor para `f32` (conversão exata).
     #[must_use]
+    #[inline]
     pub fn to_f32(self) -> f32 {
         let sign = u32::from(self.0 & 0x8000) << 16;
         let exponent = u32::from((self.0 >> 10) & 0x1F);

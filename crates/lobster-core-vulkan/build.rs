@@ -1,0 +1,93 @@
+//! Gera em tempo de build as palavras SPIR-V dos shaders WGSL do backend
+//! Vulkan.
+//!
+//! A tradução usa apenas `naga` (Rust puro), sem `glslc`/`glslang` nem
+//! compilador C/C++. O resultado é escrito em `OUT_DIR/spirv_shaders.rs` como
+//! arrays `[u32]` alinhados, na mesma ordem de [`ShaderKind`](../src/shader.rs).
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+
+/// Shaders na ordem dos índices de `ShaderKind` (sem a extensão `.wgsl`).
+const SHADERS: [&str; 13] = [
+    "mat_mul_dense",
+    "mat_mul_quant",
+    "rms_norm",
+    "rope",
+    "swiglu",
+    "add",
+    "add_bias",
+    "embedding_dense",
+    "embedding_quant",
+    "attention_scores",
+    "attention_output",
+    "mat_mul_q4_k",
+    "mat_mul_q6_k",
+];
+
+fn main() {
+    if let Err(err) = generate() {
+        panic!("falha ao gerar SPIR-V dos shaders Vulkan: {err}");
+    }
+}
+
+/// Compila cada WGSL embutido para SPIR-V 1.0 e gera o módulo Rust estático.
+fn generate() -> Result<(), String> {
+    let manifest_dir =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR ausente")?);
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("OUT_DIR ausente")?);
+    let shader_dir = manifest_dir.join("shaders");
+
+    let mut generated = String::new();
+    generated.push_str("// Gerado por build.rs; não editar.\n");
+    generated.push_str("pub(crate) static SPIRV: [&[u32]; ");
+    let _ = writeln!(generated, "{}] = [", SHADERS.len());
+
+    for name in SHADERS {
+        let path = shader_dir.join(format!("{name}.wgsl"));
+        println!("cargo:rerun-if-changed={}", path.display());
+        let source = fs::read_to_string(&path)
+            .map_err(|err| format!("{}: leitura falhou: {err}", path.display()))?;
+        let words = compile(name, &source)?;
+        generated.push_str("    &[\n");
+        for chunk in words.chunks(16) {
+            generated.push_str("        ");
+            for word in chunk {
+                let _ = write!(generated, "0x{word:08x}, ");
+            }
+            generated.push('\n');
+        }
+        generated.push_str("    ],\n");
+    }
+    generated.push_str("];\n");
+
+    let output = out_dir.join("spirv_shaders.rs");
+    fs::write(&output, generated)
+        .map_err(|err| format!("{}: escrita falhou: {err}", output.display()))?;
+    Ok(())
+}
+
+/// Traduz um shader WGSL para palavras SPIR-V 1.0 com entrada `main`.
+fn compile(name: &str, source: &str) -> Result<Vec<u32>, String> {
+    let module = naga::front::wgsl::parse_str(source)
+        .map_err(|err| format!("{name}: WGSL inválido: {err:?}"))?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .map_err(|err| format!("{name}: validação WGSL falhou: {err:?}"))?;
+    let options = naga::back::spv::Options {
+        lang_version: (1, 0),
+        flags: naga::back::spv::WriterFlags::empty(),
+        fake_missing_bindings: true,
+        ..naga::back::spv::Options::default()
+    };
+    let pipeline_options = naga::back::spv::PipelineOptions {
+        shader_stage: naga::ShaderStage::Compute,
+        entry_point: "main".to_owned(),
+    };
+    naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline_options))
+        .map_err(|err| format!("{name}: geração de SPIR-V falhou: {err:?}"))
+}

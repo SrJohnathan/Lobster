@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use lobster_llm_gguf::GgufFile;
 use lobster_llm_runtime::{
-    ChatMessage, ChatTemplate, GenerationConfig, Runtime, SamplingParams, Session, StopSequences,
+    BackendKind, ChatMessage, ChatTemplate, GenerationConfig, Runtime, SamplingParams, Session,
+    StopSequences,
 };
 use lobster_llm_tokenizer::Tokenizer;
 
@@ -26,6 +27,8 @@ pub struct ChatOptions {
     pub context: usize,
     /// Threads do backend CPU.
     pub threads: usize,
+    /// Backend concreto (CPU por padrão).
+    pub backend: BackendKind,
     /// Parâmetros de amostragem.
     pub sampling: SamplingParams,
     /// Sequências de parada opcionais.
@@ -44,6 +47,7 @@ impl ChatOptions {
             max_tokens: 32,
             context: 512,
             threads,
+            backend: BackendKind::Cpu,
             sampling: SamplingParams::default(),
             stop: Vec::new(),
         }
@@ -72,7 +76,7 @@ impl ChatOptions {
 /// Retorna mensagem de uso ou validação para argumentos inválidos.
 pub fn parse(args: &[String]) -> Result<ChatOptions, String> {
     let Some(first) = args.first() else {
-        return Err("uso: lobster chat <arquivo.gguf> [--system TEXTO] [--message TEXTO] [--max N] [--context N] [--threads N] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed N]".to_owned());
+        return Err("uso: lobster chat <arquivo.gguf> [--system TEXTO] [--message TEXTO] [--max N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed N]".to_owned());
     };
     if first.starts_with('-') {
         return Err("informe o arquivo GGUF antes das opções".to_owned());
@@ -104,6 +108,7 @@ pub fn parse(args: &[String]) -> Result<ChatOptions, String> {
             "--max" | "-n" => options.max_tokens = args::parse_usize(flag, value)?,
             "--context" => options.context = args::parse_usize(flag, value)?,
             "--threads" | "-t" => options.threads = args::parse_usize(flag, value)?,
+            "--backend" => options.backend = args::parse_backend(flag, value)?,
             "--stop" => options.stop.push(
                 value
                     .cloned()
@@ -210,8 +215,8 @@ pub fn run(options: &ChatOptions) -> Result<(), String> {
     options.validate()?;
     let gguf = GgufFile::open(&options.path).map_err(|err| err.to_string())?;
     let tokenizer = Tokenizer::from_gguf(&gguf).map_err(|err| err.to_string())?;
-    let runtime =
-        Runtime::from_gguf_with_threads(&gguf, options.threads).map_err(|err| err.to_string())?;
+    let runtime = Runtime::from_gguf_with_backend(&gguf, options.backend, options.threads)
+        .map_err(|err| err.to_string())?;
     let eos_text = tokenizer
         .eos_token_id()
         .and_then(|id| tokenizer.token_text(id))

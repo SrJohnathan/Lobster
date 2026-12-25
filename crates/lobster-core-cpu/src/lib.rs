@@ -11,17 +11,22 @@ mod batch;
 mod cpu;
 mod ops;
 mod ops_batch;
+mod ops_f32;
 mod ops_quant;
 mod ops_quant_batch;
+mod ops_quant_batch_fill;
 mod ops_quant_embed;
 mod pool;
+mod q4_k_8x8;
+mod q8_cache;
 mod q8k;
 #[cfg(test)]
 mod q8k_ref;
+mod repack_cache;
 mod shared_ptr;
 #[cfg(target_arch = "x86_64")]
 mod simd_avx2;
 mod slice;
 mod validate;
 
-pub use cpu::CpuBackend;
+pub use cpu::{CpuBackend, RepackStats};

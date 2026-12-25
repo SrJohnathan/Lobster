@@ -79,6 +79,25 @@ fn forma_escalar_tem_um_elemento() {
 }
 
 #[test]
+fn identificador_de_conteudo_muda_em_mutacao_e_reshape() {
+    let mut tensor = Tensor::from_f32(Shape::new(vec![4]), vec![1.0, 2.0, 3.0, 4.0]).expect("t");
+    let other = Tensor::from_f32(Shape::new(vec![4]), vec![1.0, 2.0, 3.0, 4.0]).expect("outro");
+    assert_ne!(tensor.content_id(), other.content_id());
+
+    let original = tensor.content_id();
+    tensor.reshape(Shape::new(vec![2, 2])).expect("reshape");
+    assert_eq!(tensor.content_id(), original, "reshape não muda o conteúdo");
+
+    let clone = tensor.clone();
+    assert_eq!(clone.content_id(), original, "clone compartilha o conteúdo");
+    tensor.as_f32_mut().expect("F32")[0] = 9.0;
+    assert_ne!(tensor.content_id(), original);
+    assert_eq!(clone.content_id(), original, "mutação não invalida o clone");
+    assert_eq!(tensor.as_f32().expect("F32")[0], 9.0);
+    assert_eq!(clone.as_f32().expect("F32")[0], 1.0);
+}
+
+#[test]
 fn reshape_mantem_dados_e_valida_tamanho() {
     let mut tensor = Tensor::from_f32(Shape::new(vec![4]), vec![1.0, 2.0, 3.0, 4.0]).expect("t");
     tensor

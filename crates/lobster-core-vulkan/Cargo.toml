@@ -1,0 +1,21 @@
+[package]
+name = "lobster-core-vulkan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ash = "0.38"
+lobster-core-backend.workspace = true
+lobster-core-tensor.workspace = true
+
+[build-dependencies]
+naga = { version = "27", features = ["wgsl-in", "spv-out"] }
+
+[dev-dependencies]
+lobster-core-cpu.workspace = true
+lobster-core-quant.workspace = true

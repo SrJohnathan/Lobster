@@ -8,10 +8,12 @@
 //! em lote).
 
 mod error;
+mod plan;
 
 use lobster_core_tensor::Tensor;
 
 pub use error::BackendError;
+pub use plan::{DevicePlan, DeviceTensorId};
 
 /// Convenção de pareamento do RoPE.
 ///
@@ -266,4 +268,47 @@ pub trait Backend: Send + Sync {
         scale: f32,
         output: &mut Tensor,
     ) -> Result<(), BackendError>;
+
+    /// Inicia um plano de execução com tensores residentes no dispositivo.
+    ///
+    /// Backends que ainda não implementam execução em lote retornam `Ok(None)`
+    /// e o chamador deve usar os métodos síncronos deste contrato. Quando o
+    /// plano é retornado, as operações do modelo são registradas e executadas
+    /// com uma única sincronização em [`DevicePlan::commit`]. Enquanto o plano
+    /// existir, o backend pode mantê-lo exclusivo; o chamador deve destruir o
+    /// plano antes de chamar outras operações do backend.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de inicialização do backend ou de recursos do dispositivo.
+    fn begin_device_plan(&self) -> Result<Option<Box<dyn DevicePlan + '_>>, BackendError> {
+        Ok(None)
+    }
+
+    /// Pré-carrega pesos somente leitura no backend, quando suportado.
+    ///
+    /// Backends com cache de pesos podem usar esta chamada para enviar os
+    /// pesos em lote durante a carga do modelo, evitando uploads individuais
+    /// no primeiro forward. A implementação padrão não faz nada.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de alocação, transferência ou limite do dispositivo.
+    fn preload_weights(&self, _weights: &[&Tensor]) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    /// Prepara matrizes usadas por [`mat_vec`](Self::mat_vec) e
+    /// [`mat_mul`](Self::mat_mul) durante a carga do modelo, quando suportado.
+    ///
+    /// A implementação padrão não faz nada. O backend CPU usa esta chamada
+    /// para repackar pesos Q4_K em um layout interno; o chamador não deve
+    /// assumir que a forma dos tensores foi alterada.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de alocação ou limite do backend ao preparar os pesos.
+    fn preload_linear_weights(&self, _weights: &[&Tensor]) -> Result<(), BackendError> {
+        Ok(())
+    }
 }

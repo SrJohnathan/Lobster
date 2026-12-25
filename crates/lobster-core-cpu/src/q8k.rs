@@ -8,6 +8,7 @@
 use lobster_core_tensor::F16;
 
 /// Lê um escalar F16 little-endian de um par de bytes.
+#[inline]
 pub(crate) fn read_f16(bytes: &[u8]) -> f32 {
     F16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])).to_f32()
 }
@@ -60,8 +61,15 @@ fn quantize_block(chunk: &[f32]) -> BlockQ8K {
     let iscale = -127.0 / max;
     for (slot, &raw) in block.qs.iter_mut().zip(chunk.iter()) {
         let value = if raw.is_finite() { raw } else { 0.0 };
-        let quant = (iscale * value).round_ties_even().clamp(-127.0, 127.0) as i8;
-        *slot = quant;
+        let scaled = iscale * value;
+        // Arredonda para o inteiro mais próximo com conversão direta,
+        // evitando uma chamada de biblioteca por elemento.
+        let rounded = if scaled >= 0.0 {
+            (scaled + 0.5) as i32
+        } else {
+            (scaled - 0.5) as i32
+        };
+        *slot = rounded.clamp(-127, 127) as i8;
     }
     for (group, bsum) in block.bsums.iter_mut().enumerate() {
         let mut sum = 0i32;

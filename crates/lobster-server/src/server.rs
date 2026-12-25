@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicU64;
 use std::thread;
 
 use lobster_llm_gguf::{GgufError, GgufFile};
-use lobster_llm_runtime::{ChatTemplate, Runtime, RuntimeError};
+use lobster_llm_runtime::{BackendKind, ChatTemplate, Runtime, RuntimeError};
 use lobster_llm_tokenizer::{Tokenizer, TokenizerError};
 use serde_json::json;
 
@@ -28,6 +28,8 @@ pub struct ServerConfig {
     pub port: u16,
     /// Threads do backend CPU.
     pub threads: usize,
+    /// Backend concreto (CPU por padrão).
+    pub backend: BackendKind,
     /// Capacidade do KV cache por requisição.
     pub context: usize,
     /// Nome do modelo exposto na API (padrão: nome do arquivo).
@@ -46,6 +48,7 @@ impl ServerConfig {
             host: "127.0.0.1".to_owned(),
             port: 8080,
             threads,
+            backend: BackendKind::Cpu,
             context: 1024,
             model_name: None,
         }
@@ -134,7 +137,7 @@ pub fn serve(config: ServerConfig) -> Result<(), ServerError> {
     }
     let gguf = GgufFile::open(&config.path)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
-    let runtime = Runtime::from_gguf_with_threads(&gguf, config.threads)?;
+    let runtime = Runtime::from_gguf_with_backend(&gguf, config.backend, config.threads)?;
     let eos_text = tokenizer
         .eos_token_id()
         .and_then(|id| tokenizer.token_text(id))

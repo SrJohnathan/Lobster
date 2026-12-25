@@ -48,6 +48,64 @@ impl LlamaModel {
         &self.config
     }
 
+    /// Pré-carrega todos os pesos do modelo no backend, quando suportado.
+    ///
+    /// Backends sem cache ou sem transferência em lote ignoram a chamada; nos
+    /// demais, os pesos ficam prontos para o primeiro `forward`.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de backend ao alocar ou transferir os pesos.
+    pub fn preload_weights(&self, backend: &dyn Backend) -> Result<(), ModelError> {
+        let mut weights: Vec<&Tensor> = Vec::new();
+        weights.push(&self.weights.token_embd);
+        weights.push(&self.weights.output_norm);
+        if let Some(output) = &self.weights.output {
+            weights.push(output);
+        }
+        for layer in &self.weights.layers {
+            weights.push(&layer.attn_norm);
+            weights.push(&layer.attn_q);
+            weights.push(&layer.attn_k);
+            weights.push(&layer.attn_v);
+            if let Some(bias) = &layer.attn_q_bias {
+                weights.push(bias);
+            }
+            if let Some(bias) = &layer.attn_k_bias {
+                weights.push(bias);
+            }
+            if let Some(bias) = &layer.attn_v_bias {
+                weights.push(bias);
+            }
+            weights.push(&layer.attn_output);
+            weights.push(&layer.ffn_norm);
+            weights.push(&layer.ffn_gate);
+            weights.push(&layer.ffn_up);
+            weights.push(&layer.ffn_down);
+        }
+        backend.preload_weights(&weights)?;
+        // Matrizes consumidas por mat_vec/mat_mul: o backend pode prepará-las
+        // na carga (o CPU repacka Q4_K em 8×8, por exemplo).
+        let mut linear: Vec<&Tensor> = Vec::with_capacity(self.weights.layers.len() * 7 + 1);
+        linear.push(
+            self.weights
+                .output
+                .as_ref()
+                .unwrap_or(&self.weights.token_embd),
+        );
+        for layer in &self.weights.layers {
+            linear.push(&layer.attn_q);
+            linear.push(&layer.attn_k);
+            linear.push(&layer.attn_v);
+            linear.push(&layer.attn_output);
+            linear.push(&layer.ffn_gate);
+            linear.push(&layer.ffn_up);
+            linear.push(&layer.ffn_down);
+        }
+        backend.preload_linear_weights(&linear)?;
+        Ok(())
+    }
+
     /// Cria um KV cache vazio com a capacidade informada para este modelo.
     ///
     /// # Errors
@@ -110,19 +168,43 @@ impl LlamaModel {
             .as_ref()
             .unwrap_or(&self.weights.token_embd);
         if tokens.len() == 1 {
-            let mut workspace = Workspace::new(&self.config)?;
-            self.forward_token(
+            if crate::device_forward::forward_token_plan(
+                self,
+                backend,
+                tokens[0] as usize,
+                cache,
+                output_weight,
+                logits,
+            )? {
+                return Ok(());
+            }
+            let mut workspace = match cache.take_workspace() {
+                Some(workspace) => workspace,
+                None => Workspace::new(&self.config)?,
+            };
+            let result = self.forward_token(
                 backend,
                 tokens[0] as usize,
                 cache,
                 &mut workspace,
                 output_weight,
                 logits,
-            )?;
+            );
+            cache.put_workspace(workspace);
+            result?;
             return Ok(());
         }
         for chunk in tokens.chunks(PREFILL_CHUNK) {
-            self.forward_batch(backend, chunk, cache, output_weight, logits)?;
+            if !crate::device_forward::forward_batch_plan(
+                self,
+                backend,
+                chunk,
+                cache,
+                output_weight,
+                logits,
+            )? {
+                self.forward_batch(backend, chunk, cache, output_weight, logits)?;
+            }
         }
         Ok(())
     }

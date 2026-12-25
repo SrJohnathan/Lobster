@@ -1,6 +1,14 @@
 //! Helpers compartilhados de parsing de opções numéricas e de amostragem.
 
-use lobster_llm_runtime::SamplingParams;
+use lobster_llm_runtime::{BackendKind, SamplingParams};
+
+/// Lê o backend concreto da opção atual (`cpu`, `vulkan` ou `wgpu`).
+pub(crate) fn parse_backend(flag: &str, value: Option<&String>) -> Result<BackendKind, String> {
+    let value = value.ok_or_else(|| format!("{flag} exige cpu, vulkan ou wgpu"))?;
+    value
+        .parse::<BackendKind>()
+        .map_err(|err| format!("valor inválido para {flag}: {err}"))
+}
 
 /// Lê um inteiro sem sinal da opção atual.
 pub(crate) fn parse_usize(flag: &str, value: Option<&String>) -> Result<usize, String> {
