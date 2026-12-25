@@ -7,6 +7,7 @@
 //! RoPE, atenção com KV cache, SwiGLU, soma residual e embedding (individual e
 //! em lote).
 
+mod attention;
 mod error;
 mod plan;
 
@@ -150,6 +151,31 @@ pub trait Backend: Send + Sync {
         output: &mut Tensor,
     ) -> Result<(), BackendError>;
 
+    /// Atenção causal com query única e janela deslizante opcional.
+    ///
+    /// Mesmo contrato de [`attention`](Self::attention), mas somente as
+    /// `window` posições mais recentes (ou todas, quando `None`) participam do
+    /// softmax. `window == Some(0)` é inválido. A implementação padrão é
+    /// escalar sobre tensores densos no host; backends podem sobrescrever com
+    /// kernels próprios.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de rank, forma, parâmetro ou tipo conforme a validação.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_windowed(
+        &self,
+        query: &Tensor,
+        keys: &Tensor,
+        values: &Tensor,
+        seq_len: usize,
+        window: Option<usize>,
+        scale: f32,
+        output: &mut Tensor,
+    ) -> Result<(), BackendError> {
+        attention::attention_windowed(query, keys, values, seq_len, window, scale, output)
+    }
+
     /// SwiGLU elemento a elemento: `output[i] = silu(gate[i]) * up[i]`.
     ///
     /// `silu(x) = x / (1 + exp(-x))`. Os três tensores têm a mesma forma.
@@ -284,6 +310,38 @@ pub trait Backend: Send + Sync {
         scale: f32,
         output: &mut Tensor,
     ) -> Result<(), BackendError>;
+
+    /// Atenção causal em lote com janela deslizante opcional.
+    ///
+    /// Mesmo contrato de [`attention_batch`](Self::attention_batch): o token
+    /// `t` atende às posições `0..start_position + t + 1`, limitadas às
+    /// `window` mais recentes quando informada (`Some(0)` é inválido). A
+    /// implementação padrão é escalar no host; backends podem sobrescrever.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de rank, forma, parâmetro ou tipo conforme a validação.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_batch_windowed(
+        &self,
+        query: &Tensor,
+        keys: &Tensor,
+        values: &Tensor,
+        start_position: usize,
+        window: Option<usize>,
+        scale: f32,
+        output: &mut Tensor,
+    ) -> Result<(), BackendError> {
+        attention::attention_batch_windowed(
+            query,
+            keys,
+            values,
+            start_position,
+            window,
+            scale,
+            output,
+        )
+    }
 
     /// Inicia um plano de execução com tensores residentes no dispositivo.
     ///

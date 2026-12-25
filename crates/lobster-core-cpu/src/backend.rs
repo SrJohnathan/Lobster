@@ -4,6 +4,8 @@ use lobster_core_backend::{Backend, BackendError, RopeParams};
 use lobster_core_tensor::Tensor;
 
 use crate::batch;
+#[cfg(target_arch = "x86_64")]
+use crate::cpu::dense_parallel_worth;
 use crate::cpu::{CpuBackend, attention_parallel_worth, parallel_worth};
 use crate::ops;
 use crate::ops_quant;
@@ -97,6 +99,20 @@ impl Backend for CpuBackend {
             return ops_quant::mat_vec(weight, input, output, q8_slice, packed_ref);
         }
         expect_dense(weight, OP)?;
+        // Caminho denso AVX2/FMA (F32 ou F16): em série ou distribuído por
+        // linhas no pool quando o trabalho compensa o despacho.
+        #[cfg(target_arch = "x86_64")]
+        {
+            if dense_parallel_worth(rows, cols)
+                && let Some(pool) = self.pool()
+                && crate::dense_vec::mat_vec_parallel(weight, input, output, pool)
+            {
+                return Ok(());
+            }
+            if crate::dense_vec::mat_vec(weight, input, output) {
+                return Ok(());
+            }
+        }
         if let Some(pool) = self.pool() {
             if parallel_worth(rows, cols) {
                 ops::mat_vec_parallel(weight, input, output, pool);
@@ -148,7 +164,41 @@ impl Backend for CpuBackend {
         scale: f32,
         output: &mut Tensor,
     ) -> Result<(), BackendError> {
-        batch::attention_batch(self, query, keys, values, start_position, scale, output)
+        batch::attention_batch(
+            self,
+            "attention_batch",
+            query,
+            keys,
+            values,
+            start_position,
+            None,
+            scale,
+            output,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_batch_windowed(
+        &self,
+        query: &Tensor,
+        keys: &Tensor,
+        values: &Tensor,
+        start_position: usize,
+        window: Option<usize>,
+        scale: f32,
+        output: &mut Tensor,
+    ) -> Result<(), BackendError> {
+        batch::attention_batch(
+            self,
+            "attention_batch_windowed",
+            query,
+            keys,
+            values,
+            start_position,
+            window,
+            scale,
+            output,
+        )
     }
 
     fn rms_norm(
@@ -214,52 +264,41 @@ impl Backend for CpuBackend {
         scale: f32,
         output: &mut Tensor,
     ) -> Result<(), BackendError> {
-        const OP: &str = "attention";
-        expect_rank(query, OP, 2, "2 ([n_heads, head_dim])")?;
-        expect_rank(keys, OP, 3, "3 ([n_kv, capacity, head_dim])")?;
-        expect_rank(values, OP, 3, "3 ([n_kv, capacity, head_dim])")?;
-        expect_rank(output, OP, 2, "2 ([n_heads, head_dim])")?;
+        run_attention(
+            self,
+            "attention",
+            query,
+            keys,
+            values,
+            seq_len,
+            None,
+            scale,
+            output,
+        )
+    }
 
-        let q_dims = query.shape().dims();
-        let (n_heads, head_dim) = (q_dims[0], q_dims[1]);
-        if n_heads == 0 || head_dim == 0 {
-            return Err(BackendError::InvalidParameter {
-                op: OP,
-                name: "n_heads/head_dim",
-            });
-        }
-        let kv_dims = keys.shape().dims();
-        let (n_kv, capacity) = (kv_dims[0], kv_dims[1]);
-        if n_kv == 0 || capacity == 0 {
-            return Err(BackendError::InvalidParameter {
-                op: OP,
-                name: "keys",
-            });
-        }
-        expect_shape(values, OP, kv_dims)?;
-        if n_heads % n_kv != 0 {
-            return Err(BackendError::ShapeMismatch {
-                op: OP,
-                detail: format!("n_heads ({n_heads}) precisa ser múltiplo de n_kv ({n_kv})"),
-            });
-        }
-        expect_output_shape(output, OP, q_dims)?;
-        if seq_len == 0 || seq_len > capacity {
-            return Err(BackendError::InvalidParameter {
-                op: OP,
-                name: "seq_len",
-            });
-        }
-        expect_finite(OP, "scale", scale)?;
-        expect_dense(query, OP)?;
-        expect_dense(keys, OP)?;
-        expect_dense(values, OP)?;
-        expect_dense(output, OP)?;
-        let pool = self
-            .pool()
-            .filter(|_| attention_parallel_worth(n_heads, head_dim, seq_len));
-        ops::attention(query, keys, values, seq_len, scale, output, pool);
-        Ok(())
+    #[allow(clippy::too_many_arguments)]
+    fn attention_windowed(
+        &self,
+        query: &Tensor,
+        keys: &Tensor,
+        values: &Tensor,
+        seq_len: usize,
+        window: Option<usize>,
+        scale: f32,
+        output: &mut Tensor,
+    ) -> Result<(), BackendError> {
+        run_attention(
+            self,
+            "attention_windowed",
+            query,
+            keys,
+            values,
+            seq_len,
+            window,
+            scale,
+            output,
+        )
     }
 
     fn swiglu(&self, gate: &Tensor, up: &Tensor, output: &mut Tensor) -> Result<(), BackendError> {
@@ -405,4 +444,65 @@ impl Backend for CpuBackend {
         ops::embedding(table, token, output);
         Ok(())
     }
+}
+
+// Valida e executa a atenção de query única (com ou sem janela).
+#[allow(clippy::too_many_arguments)]
+fn run_attention(
+    cpu: &CpuBackend,
+    op: &'static str,
+    query: &Tensor,
+    keys: &Tensor,
+    values: &Tensor,
+    seq_len: usize,
+    window: Option<usize>,
+    scale: f32,
+    output: &mut Tensor,
+) -> Result<(), BackendError> {
+    expect_rank(query, op, 2, "2 ([n_heads, head_dim])")?;
+    expect_rank(keys, op, 3, "3 ([n_kv, capacity, head_dim])")?;
+    expect_rank(values, op, 3, "3 ([n_kv, capacity, head_dim])")?;
+    expect_rank(output, op, 2, "2 ([n_heads, head_dim])")?;
+
+    let q_dims = query.shape().dims();
+    let (n_heads, head_dim) = (q_dims[0], q_dims[1]);
+    if n_heads == 0 || head_dim == 0 {
+        return Err(BackendError::InvalidParameter {
+            op,
+            name: "n_heads/head_dim",
+        });
+    }
+    let kv_dims = keys.shape().dims();
+    let (n_kv, capacity) = (kv_dims[0], kv_dims[1]);
+    if n_kv == 0 || capacity == 0 {
+        return Err(BackendError::InvalidParameter { op, name: "keys" });
+    }
+    expect_shape(values, op, kv_dims)?;
+    if n_heads % n_kv != 0 {
+        return Err(BackendError::ShapeMismatch {
+            op,
+            detail: format!("n_heads ({n_heads}) precisa ser múltiplo de n_kv ({n_kv})"),
+        });
+    }
+    expect_output_shape(output, op, q_dims)?;
+    if seq_len == 0 || seq_len > capacity {
+        return Err(BackendError::InvalidParameter {
+            op,
+            name: "seq_len",
+        });
+    }
+    if window == Some(0) {
+        return Err(BackendError::InvalidParameter { op, name: "window" });
+    }
+    expect_finite(op, "scale", scale)?;
+    expect_dense(query, op)?;
+    expect_dense(keys, op)?;
+    expect_dense(values, op)?;
+    expect_dense(output, op)?;
+    let positions = window.map_or(seq_len, |limit| limit.min(seq_len));
+    let pool = cpu
+        .pool()
+        .filter(|_| attention_parallel_worth(n_heads, head_dim, positions));
+    ops::attention(query, keys, values, seq_len, window, scale, output, pool);
+    Ok(())
 }

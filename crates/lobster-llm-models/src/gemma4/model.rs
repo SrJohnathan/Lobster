@@ -6,12 +6,16 @@ use lobster_llm_gguf::GgufFile;
 
 use crate::{ModelError, weights::load_tensor};
 
-use super::{Gemma4Cache, Gemma4Config, per_layer::TokenTable};
+use super::{Gemma4Cache, Gemma4Config, math, per_layer::TokenTable};
 
+mod batch;
 mod forward;
+mod scratch;
+
+pub(super) use scratch::{LinearWorkspace, TokenScratch};
 
 struct Layer {
-    norm: Tensor,
+    norm: Vec<f32>,
     q: Tensor,
     k: Option<Tensor>,
     v: Option<Tensor>,
@@ -39,7 +43,8 @@ pub struct Gemma4Model {
     per_token: TokenTable,
     per_projection: Tensor,
     per_norm: Vec<f32>,
-    rope_factors: Vec<f32>,
+    rope_local: Vec<f32>,
+    rope_global: Vec<f32>,
     layers: Vec<Layer>,
 }
 
@@ -86,6 +91,24 @@ impl Gemma4Model {
         } else {
             vec![1.0; s.head_dim / 2]
         };
+        // Tabelas de frequência por tipo de camada (local/global), calculadas
+        // uma vez; o forward só avalia posição × frequência e sin/cos.
+        let local_dim = config
+            .layers
+            .iter()
+            .find(|layer| layer.local)
+            .map(|layer| layer.head_dim);
+        let global_dim = config
+            .layers
+            .iter()
+            .find(|layer| !layer.local)
+            .map(|layer| layer.head_dim);
+        let rope_local = local_dim
+            .map(|dim| math::rope_frequencies(config.local_theta, dim, None))
+            .unwrap_or_default();
+        let rope_global = global_dim
+            .map(|dim| math::rope_frequencies(s.rope_theta, dim, Some(&rope_factors[..dim / 2])))
+            .unwrap_or_default();
         let mut layers = Vec::with_capacity(s.n_layers);
         for (i, c) in config.layers.iter().enumerate() {
             let q_dim = s
@@ -124,7 +147,7 @@ impl Gemma4Model {
                 1.0
             };
             layers.push(Layer {
-                norm: load("attn_norm", &[s.n_embd])?,
+                norm: load("attn_norm", &[s.n_embd])?.to_f32(),
                 q: load("attn_q", &[q_dim, s.n_embd])?,
                 k,
                 v,
@@ -151,7 +174,8 @@ impl Gemma4Model {
             per_token,
             per_projection,
             per_norm,
-            rope_factors,
+            rope_local,
+            rope_global,
             layers,
         })
     }
@@ -183,7 +207,6 @@ impl Gemma4Model {
         }
         weights.push(&self.per_projection);
         for layer in &self.layers {
-            weights.push(&layer.norm);
             weights.push(&layer.q);
             if let Some(k) = &layer.k {
                 weights.push(k);
@@ -256,12 +279,23 @@ impl Gemma4Model {
                 });
             }
         }
-        for (index, &token) in tokens.iter().enumerate() {
-            let output = (index + 1 == tokens.len()).then_some(&mut *logits);
-            if let Err(err) = self.forward_token(backend, token as usize, cache, output) {
+        if tokens.len() == 1 {
+            if let Err(err) = self.forward_token(backend, tokens[0] as usize, cache, Some(logits)) {
                 cache.rollback();
                 return Err(err);
             }
+            return Ok(());
+        }
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let end = (offset + batch::GEMMA4_PREFILL_CHUNK).min(tokens.len());
+            let chunk = &tokens[offset..end];
+            let output = (end == tokens.len()).then_some(&mut *logits);
+            if let Err(err) = self.forward_batch(backend, chunk, cache, output) {
+                cache.rollback();
+                return Err(err);
+            }
+            offset = end;
         }
         Ok(())
     }
@@ -299,7 +333,7 @@ impl Gemma4Model {
         for (index, row) in values.chunks_exact(dims[1]).enumerate() {
             let output = (index + 1 == dims[0]).then_some(&mut *logits);
             // O grafo de referência usa o token de padding 0 na tabela PLE para mídia.
-            if let Err(err) = self.forward_input(backend, 0, row.to_vec(), cache, output) {
+            if let Err(err) = self.forward_input(backend, 0, row, cache, output) {
                 cache.rollback();
                 return Err(err);
             }

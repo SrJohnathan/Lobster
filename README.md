@@ -12,10 +12,10 @@ de GPU. A validação de cada plataforma ainda está em andamento.
 ## Recursos
 
 - Leitura de GGUF por mmap e tokenização SentencePiece/BPE.
-- Inferência Llama e Qwen2, com suporte inicial ao Gemma 4 E2B denso.
+- Inferência Llama e Qwen2, com suporte ao Gemma 4 E2B denso (prefill em lote, atenção e GELU/RoPE vetorizados no CPU).
 - Geração de texto, chat, amostragem e streaming.
 - Entrada visual inicial para Gemma 4 E2B e LLaVA 1.5 com mmproj compatível.
-- CPU com caminhos escalares e SIMD (AVX2/FMA/F16C e AVX-VNNI opcional): Q8_0 inteiro com repack 8×8 e GEMM de 4 tokens, K-quants com Q8_K, atenção e SwiGLU vetorizados e pool próprio.
+- CPU com caminhos escalares e SIMD (AVX2/FMA/F16C e AVX-VNNI opcional): Q8_0 inteiro com repack 8×8 e GEMM de 4 tokens, K-quants com Q8_K, atenção com janela (AVX2 + paralela por cabeças), SwiGLU/GELU/RoPE vetorizados, `mat_vec` denso AVX2 e pool próprio.
 - Backends opcionais Vulkan e WGPU, CLI e servidor HTTP compatível com a API OpenAI.
 
 Os formatos, arquiteturas e backends têm níveis diferentes de validação.

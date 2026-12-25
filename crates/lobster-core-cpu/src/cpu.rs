@@ -232,6 +232,15 @@ pub(crate) fn parallel_worth(rows: usize, cols: usize) -> bool {
     rows >= 2 && rows.saturating_mul(cols) >= PARALLEL_MIN_WORK
 }
 
+/// Indica se o `mat_vec` denso tem trabalho suficiente para o pool.
+///
+/// O limiar é menor que o de pesos quantizados porque o kernel denso SIMD é
+/// mais rápido por operação e o despacho domina em matrizes pequenas.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn dense_parallel_worth(rows: usize, cols: usize) -> bool {
+    rows >= 2 && rows.saturating_mul(cols) >= crate::dense_vec::DENSE_PARALLEL_MIN_WORK
+}
+
 /// Trabalho mínimo (cabeças × dimensão × posições) para paralelizar atenção.
 ///
 /// Abaixo disso o custo de despacho do pool supera o ganho; com contexto

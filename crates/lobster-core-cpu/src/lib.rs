@@ -13,6 +13,8 @@ mod cpu;
 mod dense_batch;
 #[cfg(target_arch = "x86_64")]
 mod dense_simd;
+#[cfg(target_arch = "x86_64")]
+mod dense_vec;
 mod memory;
 mod ops;
 mod ops_batch;

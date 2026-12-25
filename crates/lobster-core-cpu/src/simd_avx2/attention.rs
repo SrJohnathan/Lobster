@@ -13,8 +13,9 @@ use crate::shared_ptr::SharedPtr;
 
 /// Atenção causal em lote `[lote, n_heads, head_dim]` sobre o KV cache.
 ///
-/// O token `t` atende às posições `0..start_position + t + 1`. Requer
-/// `n_heads` múltiplo de `n_kv` e dimensões já validadas pelo backend.
+/// O token `t` atende às posições `0..start_position + t + 1`, limitadas às
+/// `window` mais recentes quando informada. Requer `n_heads` múltiplo de
+/// `n_kv` e dimensões já validadas pelo backend.
 ///
 /// # Safety
 ///
@@ -32,6 +33,7 @@ pub(crate) unsafe fn attention_batch_f32(
     head_dim: usize,
     capacity: usize,
     start_position: usize,
+    window: Option<usize>,
     scale: f32,
 ) {
     let tasks = batch * n_heads;
@@ -54,6 +56,7 @@ pub(crate) unsafe fn attention_batch_f32(
                 head_dim,
                 capacity,
                 start_position,
+                window,
                 scale,
                 score_ptr,
             );
@@ -80,6 +83,7 @@ pub(crate) unsafe fn attention_batch_pool_f32(
     head_dim: usize,
     capacity: usize,
     start_position: usize,
+    window: Option<usize>,
     scale: f32,
     pool: &SpinPool,
 ) {
@@ -109,6 +113,7 @@ pub(crate) unsafe fn attention_batch_pool_f32(
                     head_dim,
                     capacity,
                     start_position,
+                    window,
                     scale,
                     worker_scores,
                 );
@@ -134,6 +139,7 @@ pub(crate) unsafe fn attention_f32(
     head_dim: usize,
     capacity: usize,
     seq_len: usize,
+    window: Option<usize>,
     scale: f32,
 ) {
     // SAFETY: os mesmos contratos de `attention_batch_f32` com lote unitário.
@@ -150,6 +156,7 @@ pub(crate) unsafe fn attention_f32(
             head_dim,
             capacity,
             seq_len - 1,
+            window,
             scale,
         );
     }
@@ -172,6 +179,7 @@ pub(crate) unsafe fn attention_pool_f32(
     head_dim: usize,
     capacity: usize,
     seq_len: usize,
+    window: Option<usize>,
     scale: f32,
     pool: &SpinPool,
 ) {
@@ -188,6 +196,7 @@ pub(crate) unsafe fn attention_pool_f32(
             head_dim,
             capacity,
             seq_len - 1,
+            window,
             scale,
             pool,
         );

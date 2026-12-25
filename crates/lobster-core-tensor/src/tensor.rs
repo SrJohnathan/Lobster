@@ -238,6 +238,15 @@ impl Tensor {
         }
     }
 
+    /// Move os dados F32 para um `Vec`, sem cópia; retorna `None` para outros tipos.
+    #[must_use]
+    pub fn into_f32(self) -> Option<Vec<f32>> {
+        match self.storage {
+            Storage::F32(data) => Some(data),
+            _ => None,
+        }
+    }
+
     /// Muda a forma sem mover os dados, exigindo a mesma quantidade de elementos.
     ///
     /// Útil para alternar entre a visão 1D (usada por `mat_vec`) e a visão 2D

@@ -93,6 +93,7 @@ fn atencao_vetorizada_concorda_com_referencia() {
                 head_dim,
                 capacity,
                 start,
+                None,
                 0.37,
             );
         }
@@ -140,6 +141,7 @@ fn query_unica_usa_seq_len_completo() {
             head_dim,
             capacity,
             seq_len,
+            None,
             0.125,
         );
     }

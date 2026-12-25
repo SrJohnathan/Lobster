@@ -20,7 +20,7 @@ pub(crate) fn mat_mul(
     let dims = weight.shape().dims();
     let (rows, cols) = (dims[0], dims[1]);
     let batch = input.shape().dims()[0];
-    if !simd_avx2::available() || rows.saturating_mul(cols).saturating_mul(batch) < 1_000_000 {
+    if !simd_avx2::available() {
         return false;
     }
     let weights = if let Some(w) = weight.as_f32() {

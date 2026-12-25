@@ -1,12 +1,12 @@
-//! Passo causal de referência do Gemma 4.
+//! Passo causal de referência do Gemma 4 (caminho de um token).
 
 use lobster_core_backend::Backend;
 use lobster_core_tensor::{Shape, Tensor};
 
 use crate::ModelError;
 
-use super::super::{Gemma4Cache, cache::Entry, math, profile};
-use super::Gemma4Model;
+use super::super::{Gemma4Cache, math, profile};
+use super::{Gemma4Model, LinearWorkspace, TokenScratch};
 
 impl Gemma4Model {
     // Calcula um token e só avança o cache após concluir todas as camadas.
@@ -20,12 +20,14 @@ impl Gemma4Model {
         let s = &self.config.summary;
         let mut embedding = Tensor::zeros_f32(Shape::new(vec![s.n_embd]))?;
         backend.embedding(&self.embedding, token, &mut embedding)?;
-        let mut x = embedding.to_f32();
+        let mut x = embedding
+            .into_f32()
+            .ok_or(ModelError::InvalidConfig("embedding deve ser F32"))?;
         let emb_scale = (s.n_embd as f32).sqrt();
         for v in &mut x {
             *v *= emb_scale;
         }
-        self.forward_input(backend, token, x, cache, logits)
+        self.forward_input(backend, token, &x, cache, logits)
     }
 
     // Processa uma ativação de entrada já na escala esperada pelo transformer.
@@ -33,110 +35,217 @@ impl Gemma4Model {
         &self,
         backend: &dyn Backend,
         token: usize,
-        mut x: Vec<f32>,
+        input: &[f32],
         cache: &mut Gemma4Cache,
         logits: Option<&mut Tensor>,
+    ) -> Result<(), ModelError> {
+        let mut scratch = cache.take_scratch();
+        let result = self.forward_input_with(backend, token, input, cache, logits, &mut scratch);
+        cache.put_scratch(scratch);
+        result
+    }
+
+    // Corpo do passo de um token, reaproveitando os buffers do workspace.
+    fn forward_input_with(
+        &self,
+        backend: &dyn Backend,
+        token: usize,
+        input: &[f32],
+        cache: &mut Gemma4Cache,
+        logits: Option<&mut Tensor>,
+        scratch: &mut TokenScratch,
     ) -> Result<(), ModelError> {
         let c = &self.config;
         let s = &c.summary;
         let position = cache.len();
-        let ple = self.per_layer_inputs(backend, token, &x)?;
+        let embd = s.n_embd;
+        scratch.x.clear();
+        scratch.x.extend_from_slice(input);
+        math::rope_sin_cos_into(
+            position,
+            &self.rope_local,
+            &mut scratch.sin_local,
+            &mut scratch.cos_local,
+        );
+        math::rope_sin_cos_into(
+            position,
+            &self.rope_global,
+            &mut scratch.sin_global,
+            &mut scratch.cos_global,
+        );
+        self.per_layer_inputs(
+            backend,
+            token,
+            &scratch.x,
+            &mut scratch.linear,
+            &mut scratch.ple,
+        )?;
 
         for (i, (layer, spec)) in self.layers.iter().zip(&c.layers).enumerate() {
             let dim = spec.head_dim;
-            let mut norm = x.clone();
-            math::rms(&mut norm, Some(&layer.norm.to_f32()), s.rms_epsilon);
-            let mut q = math::linear(backend, &layer.q, &norm)?;
-            for head in q.chunks_exact_mut(dim) {
+            scratch.norm.clear();
+            scratch.norm.extend_from_slice(&scratch.x);
+            math::rms(&mut scratch.norm, Some(&layer.norm), s.rms_epsilon);
+            math::linear_into(
+                &mut scratch.linear,
+                backend,
+                &layer.q,
+                &scratch.norm,
+                &mut scratch.q,
+            )?;
+            for head in scratch.q.chunks_exact_mut(dim) {
                 math::rms(head, Some(&layer.q_norm), s.rms_epsilon);
             }
-            let theta = if spec.local {
-                c.local_theta
+            let (sin, cos) = if spec.local {
+                (&scratch.sin_local[..], &scratch.cos_local[..])
             } else {
-                s.rope_theta
+                (&scratch.sin_global[..], &scratch.cos_global[..])
             };
-            let factors = if spec.local {
-                None
-            } else {
-                Some(self.rope_factors.as_slice())
-            };
-            math::rope(&mut q, dim, position, theta, factors);
+            math::rope(&mut scratch.q, dim, sin, cos);
             if spec.kv_source == i {
                 let k_weight = layer
                     .k
                     .as_ref()
                     .ok_or(ModelError::InvalidConfig("K ausente"))?;
-                let mut k = math::linear(backend, k_weight, &norm)?;
-                let mut v = match &layer.v {
-                    Some(weight) => math::linear(backend, weight, &norm)?,
-                    None => k.clone(),
-                };
+                math::linear_into(
+                    &mut scratch.linear,
+                    backend,
+                    k_weight,
+                    &scratch.norm,
+                    &mut scratch.k,
+                )?;
+                if let Some(weight) = &layer.v {
+                    math::linear_into(
+                        &mut scratch.linear,
+                        backend,
+                        weight,
+                        &scratch.norm,
+                        &mut scratch.v,
+                    )?;
+                } else {
+                    scratch.v.clear();
+                    scratch.v.extend_from_slice(&scratch.k);
+                }
                 let k_norm = layer
                     .k_norm
                     .as_ref()
                     .ok_or(ModelError::InvalidConfig("K norm ausente"))?;
-                for head in k.chunks_exact_mut(dim) {
+                for head in scratch.k.chunks_exact_mut(dim) {
                     math::rms(head, Some(k_norm), s.rms_epsilon);
                 }
-                for head in v.chunks_exact_mut(dim) {
+                for head in scratch.v.chunks_exact_mut(dim) {
                     math::rms(head, None, s.rms_epsilon);
                 }
-                math::rope(&mut k, dim, position, theta, factors);
-                cache.layers[i].push(Entry { keys: k, values: v });
+                math::rope(&mut scratch.k, dim, sin, cos);
+                cache.write(i, position, &scratch.k, &scratch.v, s.n_kv_heads, dim)?;
             }
-            let window = if spec.local { Some(c.window) } else { None };
-            let attn = math::attention(
-                &q,
-                &cache.layers[spec.kv_source],
-                s.n_heads,
-                s.n_kv_heads,
-                dim,
+            let window = spec.local.then_some(c.window);
+            let query = Tensor::from_f32(
+                Shape::new(vec![s.n_heads, dim]),
+                std::mem::take(&mut scratch.q),
+            )?;
+            let mut attn_tensor = Tensor::zeros_f32(Shape::new(vec![s.n_heads, dim]))?;
+            backend.attention_windowed(
+                &query,
+                cache.keys(spec.kv_source)?,
+                cache.values(spec.kv_source)?,
+                position + 1,
                 window,
+                1.0,
+                &mut attn_tensor,
+            )?;
+            scratch.q = query.into_f32().unwrap_or_default();
+            scratch.attn = attn_tensor
+                .into_f32()
+                .ok_or(ModelError::InvalidConfig("atenção deve produzir F32"))?;
+            math::linear_into(
+                &mut scratch.linear,
+                backend,
+                &layer.attention_out,
+                &scratch.attn,
+                &mut scratch.projected,
+            )?;
+            math::rms(
+                &mut scratch.projected,
+                Some(&layer.attention_post),
+                s.rms_epsilon,
             );
-            let mut projected = math::linear(backend, &layer.attention_out, &attn)?;
-            math::rms(&mut projected, Some(&layer.attention_post), s.rms_epsilon);
-            for (a, b) in x.iter_mut().zip(projected) {
-                *a += b;
+            for (a, b) in scratch.x.iter_mut().zip(&scratch.projected) {
+                *a += *b;
             }
 
-            let mut norm = x.clone();
-            math::rms(&mut norm, Some(&layer.ffn_norm), s.rms_epsilon);
-            let gate = math::linear(backend, &layer.gate, &norm)?;
-            let up = math::linear(backend, &layer.up, &norm)?;
-            let activated: Vec<f32> = profile::gelu(|| {
-                gate.iter()
-                    .zip(up)
-                    .map(|(g, u)| math::gelu(*g) * u)
-                    .collect()
-            });
-            let mut down = math::linear(backend, &layer.down, &activated)?;
-            math::rms(&mut down, Some(&layer.ffn_post), s.rms_epsilon);
-            for (a, b) in x.iter_mut().zip(down) {
-                *a += b;
+            scratch.norm.clear();
+            scratch.norm.extend_from_slice(&scratch.x);
+            math::rms(&mut scratch.norm, Some(&layer.ffn_norm), s.rms_epsilon);
+            math::linear_into(
+                &mut scratch.linear,
+                backend,
+                &layer.gate,
+                &scratch.norm,
+                &mut scratch.gate,
+            )?;
+            math::linear_into(
+                &mut scratch.linear,
+                backend,
+                &layer.up,
+                &scratch.norm,
+                &mut scratch.up,
+            )?;
+            scratch.activated.resize(scratch.gate.len(), 0.0);
+            profile::gelu(|| math::gelu_mul(&scratch.gate, &scratch.up, &mut scratch.activated));
+            math::linear_into(
+                &mut scratch.linear,
+                backend,
+                &layer.down,
+                &scratch.activated,
+                &mut scratch.projected,
+            )?;
+            math::rms(&mut scratch.projected, Some(&layer.ffn_post), s.rms_epsilon);
+            for (a, b) in scratch.x.iter_mut().zip(&scratch.projected) {
+                *a += *b;
             }
 
-            let gate = math::linear(backend, &layer.input_gate, &x)?;
+            math::linear_into(
+                &mut scratch.linear,
+                backend,
+                &layer.input_gate,
+                &scratch.x,
+                &mut scratch.gate_ple,
+            )?;
             let start = i * c.per_layer;
-            let gated: Vec<f32> = profile::gelu(|| {
-                gate.iter()
-                    .zip(&ple[start..start + c.per_layer])
-                    .map(|(g, p)| math::gelu(*g) * p)
-                    .collect()
+            scratch.gated.resize(scratch.gate_ple.len(), 0.0);
+            profile::gelu(|| {
+                math::gelu_mul(
+                    &scratch.gate_ple,
+                    &scratch.ple[start..start + c.per_layer],
+                    &mut scratch.gated,
+                );
             });
-            let mut projected = math::linear(backend, &layer.projection, &gated)?;
-            math::rms(&mut projected, Some(&layer.post_norm), s.rms_epsilon);
-            for (a, b) in x.iter_mut().zip(projected) {
-                *a = (*a + b) * layer.scale;
+            math::linear_into(
+                &mut scratch.linear,
+                backend,
+                &layer.projection,
+                &scratch.gated,
+                &mut scratch.projected,
+            )?;
+            math::rms(
+                &mut scratch.projected,
+                Some(&layer.post_norm),
+                s.rms_epsilon,
+            );
+            for (a, b) in scratch.x.iter_mut().zip(&scratch.projected) {
+                *a = (*a + *b) * layer.scale;
             }
         }
         if let Some(logits) = logits {
-            math::rms(&mut x, Some(&self.output_norm), s.rms_epsilon);
-            let input = Tensor::from_f32(Shape::new(vec![s.n_embd]), x)?;
+            math::rms(&mut scratch.x, Some(&self.output_norm), s.rms_epsilon);
+            let input = Tensor::from_f32(Shape::new(vec![embd]), std::mem::take(&mut scratch.x))?;
             backend.mat_vec(
                 self.output.as_ref().unwrap_or(&self.embedding),
                 &input,
                 logits,
             )?;
+            scratch.x = input.into_f32().unwrap_or_default();
             if c.softcap > 0.0 {
                 let values = logits
                     .as_f32_mut()
@@ -156,14 +265,16 @@ impl Gemma4Model {
         backend: &dyn Backend,
         token: usize,
         x: &[f32],
-    ) -> Result<Vec<f32>, ModelError> {
+        workspace: &mut LinearWorkspace,
+        out: &mut Vec<f32>,
+    ) -> Result<(), ModelError> {
         let c = &self.config;
         let mut table = self.per_token.row(backend, token)?;
-        let mut projected = math::linear(backend, &self.per_projection, x)?;
+        math::linear_into(workspace, backend, &self.per_projection, x, out)?;
         let scale = (c.summary.n_embd as f32).sqrt().recip();
         let inv_sqrt_two = std::f32::consts::FRAC_1_SQRT_2;
         let table_scale = (c.per_layer as f32).sqrt() * inv_sqrt_two;
-        for (chunk, row) in projected
+        for (chunk, row) in out
             .chunks_exact_mut(c.per_layer)
             .zip(table.chunks_exact_mut(c.per_layer))
         {
@@ -175,6 +286,6 @@ impl Gemma4Model {
                 *p = *p * inv_sqrt_two + *t * table_scale;
             }
         }
-        Ok(projected)
+        Ok(())
     }
 }

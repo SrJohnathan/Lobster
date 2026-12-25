@@ -10,6 +10,8 @@ mod math;
 mod model;
 mod per_layer;
 mod profile;
+#[cfg(target_arch = "x86_64")]
+mod simd;
 
 pub use cache::Gemma4Cache;
 pub use model::Gemma4Model;

@@ -161,11 +161,13 @@ pub(crate) fn rope(input: &mut Tensor, params: RopeParams) {
 }
 
 /// Atenção de query única sobre um KV cache `[n_kv, capacity, head_dim]`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn attention(
     query: &Tensor,
     keys: &Tensor,
     values: &Tensor,
     seq_len: usize,
+    window: Option<usize>,
     scale: f32,
     output: &mut Tensor,
     pool: Option<&SpinPool>,
@@ -176,7 +178,7 @@ pub(crate) fn attention(
     let (n_kv, capacity) = (kv_dims[0], kv_dims[1]);
     let group = n_heads / n_kv;
 
-    if ops_f32::attention(query, keys, values, seq_len, scale, output, pool) {
+    if ops_f32::attention(query, keys, values, seq_len, window, scale, output, pool) {
         return;
     }
 
@@ -184,7 +186,9 @@ pub(crate) fn attention(
     let k = Slice::new(keys);
     let v = Slice::new(values);
     let mut out = SliceMut::new(output);
-    let mut scores = vec![0.0f32; seq_len];
+    let first = window.map_or(0, |limit| seq_len.saturating_sub(limit));
+    let count = seq_len - first;
+    let mut scores = vec![0.0f32; count];
 
     for head in 0..n_heads {
         let kv_head = head / group;
@@ -192,14 +196,14 @@ pub(crate) fn attention(
         let kv_base = kv_head * capacity * head_dim;
 
         let mut max_score = f32::NEG_INFINITY;
-        for (position, score_slot) in scores.iter_mut().enumerate() {
+        for (slot, position) in (first..seq_len).enumerate() {
             let k_base = kv_base + position * head_dim;
             let mut dot = 0.0f32;
             for dim in 0..head_dim {
                 dot += q.get(q_base + dim) * k.get(k_base + dim);
             }
             let score = dot * scale;
-            *score_slot = score;
+            scores[slot] = score;
             if score > max_score {
                 max_score = score;
             }
@@ -216,8 +220,8 @@ pub(crate) fn attention(
 
         for dim in 0..head_dim {
             let mut acc = 0.0f32;
-            for (position, &weight) in scores.iter().enumerate() {
-                acc += weight * v.get(kv_base + position * head_dim + dim);
+            for (slot, position) in (first..seq_len).enumerate() {
+                acc += scores[slot] * v.get(kv_base + position * head_dim + dim);
             }
             out.set(q_base + dim, acc);
         }

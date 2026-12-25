@@ -6,22 +6,22 @@ use lobster_llm_gguf::GgufFile;
 use lobster_llm_models::{Gemma4Cache, Gemma4Model, KvCache, LlamaConfig, LlamaModel, ModelError};
 
 pub(crate) enum Model {
-    Llama(LlamaModel),
-    Gemma4(Gemma4Model),
+    Llama(Box<LlamaModel>),
+    Gemma4(Box<Gemma4Model>),
 }
 
 pub(crate) enum Cache {
     Llama(Box<KvCache>),
-    Gemma4(Gemma4Cache),
+    Gemma4(Box<Gemma4Cache>),
 }
 
 impl Model {
     // A arquitetura declarada no GGUF determina o carregador.
     pub(crate) fn load(gguf: &GgufFile) -> Result<Self, ModelError> {
         if gguf.metadata().get_str("general.architecture") == Some("gemma4") {
-            Ok(Self::Gemma4(Gemma4Model::from_gguf(gguf)?))
+            Ok(Self::Gemma4(Box::new(Gemma4Model::from_gguf(gguf)?)))
         } else {
-            Ok(Self::Llama(LlamaModel::from_gguf(gguf)?))
+            Ok(Self::Llama(Box::new(LlamaModel::from_gguf(gguf)?)))
         }
     }
 
@@ -43,7 +43,7 @@ impl Model {
     pub(crate) fn new_cache(&self, capacity: usize) -> Result<Cache, ModelError> {
         match self {
             Self::Llama(model) => Ok(Cache::Llama(Box::new(model.new_cache(capacity)?))),
-            Self::Gemma4(model) => Ok(Cache::Gemma4(model.new_cache(capacity)?)),
+            Self::Gemma4(model) => Ok(Cache::Gemma4(Box::new(model.new_cache(capacity)?))),
         }
     }
 

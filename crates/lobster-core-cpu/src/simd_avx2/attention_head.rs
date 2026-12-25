@@ -196,6 +196,7 @@ pub(super) unsafe fn compute_task(
     head_dim: usize,
     capacity: usize,
     start_position: usize,
+    window: Option<usize>,
     scale: f32,
     scores: *mut f32,
 ) {
@@ -203,10 +204,13 @@ pub(super) unsafe fn compute_task(
     let head_index = task % n_heads;
     let group = n_heads / n_kv;
     let seq_len = start_position + token + 1;
+    // A janela limita a atenção às posições `first..seq_len` mais recentes.
+    let first = window.map_or(0, |limit| seq_len.saturating_sub(limit));
+    let count = seq_len - first;
     let offset = (token * n_heads + head_index) * head_dim;
-    let kv_base = (head_index / group) * capacity * head_dim;
-    // SAFETY: `out` pertence apenas a esta tarefa; as cabeças KV e a query
-    // estão dentro dos buffers garantidos pelo chamador.
+    let kv_base = ((head_index / group) * capacity + first) * head_dim;
+    // SAFETY: `out` pertence apenas a esta tarefa; as cabeças KV (deslocadas
+    // por `first`) e a query estão dentro dos buffers garantidos pelo chamador.
     unsafe {
         let out_slice = out.slice_mut(offset, head_dim);
         head(
@@ -214,7 +218,7 @@ pub(super) unsafe fn compute_task(
             k_ptr.add(kv_base),
             v_ptr.add(kv_base),
             head_dim,
-            seq_len,
+            count,
             scale,
             scores,
             out_slice.as_mut_ptr(),

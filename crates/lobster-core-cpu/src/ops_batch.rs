@@ -82,16 +82,27 @@ pub(crate) fn rope_batch(input: &mut Tensor, params: RopeParams) {
 
 /// Atenção causal em lote: `query`/`output` têm forma `[T, n_heads, head_dim]`
 /// e o token `t` atende às posições `0..start_position + t + 1` do cache.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_batch(
     query: &Tensor,
     keys: &Tensor,
     values: &Tensor,
     start_position: usize,
+    window: Option<usize>,
     scale: f32,
     output: &mut Tensor,
     pool: Option<&SpinPool>,
 ) {
-    if ops_f32::attention_batch(query, keys, values, start_position, scale, output, pool) {
+    if ops_f32::attention_batch(
+        query,
+        keys,
+        values,
+        start_position,
+        window,
+        scale,
+        output,
+        pool,
+    ) {
         return;
     }
     let q_dims = query.shape().dims();
@@ -107,6 +118,8 @@ pub(crate) fn attention_batch(
 
     for t in 0..batch {
         let seq_len = start_position + t + 1;
+        let first = window.map_or(0, |limit| seq_len.saturating_sub(limit));
+        let count = seq_len - first;
         let token_offset = t * n_heads * head_dim;
         for head in 0..n_heads {
             let kv_head = head / group;
@@ -114,32 +127,32 @@ pub(crate) fn attention_batch(
             let kv_base = kv_head * capacity * head_dim;
 
             let mut max_score = f32::NEG_INFINITY;
-            for (position, score_slot) in scores[..seq_len].iter_mut().enumerate() {
+            for (slot, position) in (first..seq_len).enumerate() {
                 let k_base = kv_base + position * head_dim;
                 let mut dot = 0.0f32;
                 for dim in 0..head_dim {
                     dot += q.get(q_base + dim) * k.get(k_base + dim);
                 }
                 let score = dot * scale;
-                *score_slot = score;
+                scores[slot] = score;
                 if score > max_score {
                     max_score = score;
                 }
             }
 
             let mut sum = 0.0f32;
-            for score in &mut scores[..seq_len] {
+            for score in &mut scores[..count] {
                 *score = (*score - max_score).exp();
                 sum += *score;
             }
-            for score in &mut scores[..seq_len] {
+            for score in &mut scores[..count] {
                 *score /= sum;
             }
 
             for dim in 0..head_dim {
                 let mut acc = 0.0f32;
-                for (position, &weight) in scores[..seq_len].iter().enumerate() {
-                    acc += weight * v.get(kv_base + position * head_dim + dim);
+                for (slot, position) in (first..seq_len).enumerate() {
+                    acc += scores[slot] * v.get(kv_base + position * head_dim + dim);
                 }
                 out.set(q_base + dim, acc);
             }

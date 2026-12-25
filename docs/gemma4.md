@@ -46,58 +46,75 @@ compilado com AVX-VNNI; 3 rodadas, contexto 1024). O llama-bench usa tokens
 sintéticos próprios (seed fixo) e o `lobster bench` usa IDs sintéticos
 determinísticos, com os mesmos comprimentos.
 
-| Teste | Lobster (tok/s) | llama.cpp (tok/s) | Razão |
-| --- | ---: | ---: | ---: |
-| prefill 16 | 10,34 | 106,44 | 0,10× |
-| prefill 64 | 10,04 | 275,44 | 0,036× |
-| prefill 512 | 9,31 | 422,04 | 0,022× |
-| decode 64 (após prompt 16) | 10,42 | 15,67 | 0,66× |
-| decode 64 (após prompt 512) | 7,80 | 15,77 | 0,49× |
+| Teste | Lobster antes | Lobster agora | llama.cpp | Razão agora |
+| --- | ---: | ---: | ---: | ---: |
+| prefill 16 | 10,34 tok/s | **70,56** | 101,52 | 0,70× |
+| prefill 64 | 10,04 tok/s | **76,73** | 261,15 | 0,29× |
+| prefill 512 | 9,31 tok/s | **75,79** | 428,24 | 0,18× |
+| decode 64 (após prompt 16) | 10,42 tok/s | **14,66** | 15,24 | 0,96× |
+| decode 64 (após prompt 512) | 7,80 tok/s | **13,97** | 14,23 | 0,98× |
 
-O prefill do Gemma 4 no Lobster é sequencial por token (cada token passa pelo
-mesmo forward do decode), então o custo por token é o mesmo do decode e o
-llama.cpp, que processa o prompt em lote, fica ~10–45× à frente. A carga com
-preload na carga (repack Q4_K paralelo, 1,06 GB) leva ~0,47 s; o primeiro
-prompt de 16 tokens ficou em ~1,3 s contra ~2,05 s quando o repack acontecia
-durante o prompt.
+O decode ficou em paridade com o llama.cpp (incluindo contexto 512). O
+prefill ficou 6–8× mais rápido que antes, mas ainda atrás do llama.cpp, que
+processa o prompt com GEMMs maiores e kernels AVX-VNNI em Q4_K/Q6_K.
+
+### Otimizações aplicadas
+
+1. **Prefill em lote**: `Gemma4Model::forward_batch` processa chunks de até 64
+   tokens com `mat_mul` (GEMM) para todos os produtos lineares, normas/RoPE/
+   GELU por token e `attention_batch_windowed` sobre o cache KV contíguo.
+2. **`mat_vec` denso F32/F16 em AVX2 + pool** (`dense_vec.rs`, limiar de 200
+   mil operações): `inp_gate` e `proj` caíram de ~392 µs para ~56–74 µs por
+   chamada (7×); a projeção PLE (`per_layer_model_proj`, 55 MB F32) de
+   ~4,7 ms para ~2 ms.
+3. **Atenção AVX2 + paralela por cabeças**: novos métodos no contrato
+   `Backend` (`attention_windowed` e `attention_batch_windowed`, com fallback
+   escalar no host para backends sem kernel próprio); o cache KV do Gemma 4
+   virou tensores contíguos `[n_kv, capacity, head_dim]` e usa o kernel do
+   backend. A atenção caiu de ~1,5 ms/token (ctx ~50) para ~0,4–0,5 ms e de
+   ~18 ms/token (ctx 260) para ~2,3 ms/token.
+4. **RoPE e GELU vetorizados**: frequências pré-computadas na carga e seno/
+   cosseno calculados uma vez por posição e reutilizados entre cabeças e
+   camadas (RoPE ~1,2 → ~0,03 ms/token); GELU em AVX2 (~2,9 → ~0,3 ms/token).
+5. **Menos alocações/cópias**: normas das camadas guardadas como `Vec<f32>`
+   (sem `to_f32` por chamada), `LinearWorkspace` reutiliza tensores de
+   entrada/saída por comprimento, `TokenScratch` reaproveita os buffers do
+   token (q/k/v, ativações, seno/cosseno) e `Tensor::into_f32` move os dados
+   sem cópia.
 
 ### Perfil por operação (decode, 6 threads)
 
 Exemplo `bench_gemma4` (perfil opt-in com `LOBSTER_GEMMA4_PROFILE=1` ou
 `gemma4_profile_enable`; o `TimingBackend` mede as chamadas ao backend e os
-contadores do modelo medem a matemática própria). Valores por token em
-contexto curto (prompt 16, geração 8):
+contadores do modelo medem a matemática própria). Valores aproximados por
+token em contexto curto (prompt 16, geração 8):
 
 | Categoria | ms/token | Fração |
 | --- | ---: | ---: |
-| `mat_vec` Q4_K (repack 8×8, 182 chamadas) | ~45 | ~49% |
-| `mat_vec` F32 `inp_gate` + `proj` (70 chamadas) | ~25 | ~27% |
-| `mat_vec` Q6_K (24 chamadas) | ~9 | ~10% |
-| `mat_vec` F32 `per_layer_model_proj` (1 chamada, 55 MB) | ~4,4 | ~5% |
-| GELU (gate/up e PLE) | ~3,0 | ~3% |
-| atenção causal escalar | ~1,5 (ctx ~50) | ~2% |
-| RoPE escalar | ~1,3 | ~1% |
-| RMSNorm escalar | ~0,5 | <1% |
-| resto (alocações, cópias, cache, argmax) | ~6–11 | ~7–12% |
+| `mat_vec` Q4_K (182 chamadas, inclui o output `token_embd` de 226 MB) | ~50–57 | ~65–70% |
+| `mat_vec` Q6_K (24 chamadas) | ~9–11 | ~13–14% |
+| `mat_vec` F32 denso `inp_gate` + `proj` (70 chamadas) | ~3,5–5 | ~5–6% |
+| `mat_vec` F32 `per_layer_model_proj` (1 chamada, 55 MB) | ~2 | ~3% |
+| atenção (backend AVX2/paralela) | ~0,4–0,5 (ctx ~50) | <1% |
+| GELU | ~0,3–0,4 | <1% |
+| RoPE | ~0,03 | <0,1% |
+| RMSNorm | ~0,5–0,6 | <1% |
+| resto (argmax sobre 262 mil logits, cópias pequenas) | ~1–2 | ~2–3% |
 
-Em contexto maior (prompt 256, decodificação em ~ctx 260), a atenção cresce
-linearmente e passa a ~18 ms/token (~16%), enquanto os produtos lineares ficam
-em ~74 ms/token (~69%).
+Em contexto maior (prompt 256, decodificação em ~ctx 260), a atenção sobe para
+~2,3 ms/token (~3%) e o restante mantém as mesmas proporções. O output
+`token_embd` (226 MB de pesos Q4_K lidos por token) é ~15% do decode sozinho;
+os produtos lineares das camadas somam ~80%.
 
-Onde está o tempo e o que atacar, em ordem de impacto:
+### Onde ainda há espaço
 
-1. **Sem prefill em lote**: o Gemma 4 não tem `forward_batch`/GEMM; implementar
-   prefill em lote (como no Llama) é o maior ganho para prompts longos.
-2. **`inp_gate` e `proj` são F32 densos com `mat_vec` escalar e serial**
-   (393 mil operações por chamada, abaixo do limiar de paralelismo de 3M):
-   ~27% do decode. Vetorizar o `mat_vec` denso F32 e/ou paralelizar e/ou
-   reduzir a precisão desses pesos corta boa parte desse tempo.
-3. **Atenção escalar e single-thread**: ~18 ms/token em ctx 260 e ~36 ms em
-   ctx 512; vetorizar (AVX2) e distribuir cabeças no pool, como no Llama.
-4. **GELU (`tanh` por elemento) e RoPE (`powf` por cabeça/par)**: ~4,3 ms/token;
-   pré-computar frequências do RoPE e vetorizar GELU.
-5. **Alocações e cópias por chamada linear** (`Tensor::from_f32` + `zeros` +
-   `to_f32` em ~277 chamadas/token) e clones do PLE/cache: ~6–11 ms/token.
+1. **Prefill**: o `mat_mul` denso F32 é token-outer (relê o peso por token,
+   ~10% do prefill de 512 tokens); blocagem por linhas com 4 tokens reduziria
+   a leitura. Os GEMMs Q4_K/Q6_K ainda não usam AVX-VNNI por padrão (o Q4_K
+   usa `maddubs`; o VNNI do Q6_K é opt-in) e têm tiles menores que o
+   llama.cpp.
+2. **Decode**: o output `token_embd` (226 MB/token) domina a banda; os Q6_K
+   (24 chamadas/token) ainda usam kernel AVX2 sem VNNI por padrão.
 
 Reprodução:
 

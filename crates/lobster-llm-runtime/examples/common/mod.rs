@@ -116,6 +116,48 @@ impl Backend for TimingBackend<'_> {
         self.record("attention", start, result)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn attention_windowed(
+        &self,
+        query: &Tensor,
+        keys: &Tensor,
+        values: &Tensor,
+        seq_len: usize,
+        window: Option<usize>,
+        scale: f32,
+        output: &mut Tensor,
+    ) -> Result<(), BackendError> {
+        let start = Instant::now();
+        let result = self
+            .inner
+            .attention_windowed(query, keys, values, seq_len, window, scale, output);
+        self.record("attention", start, result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_batch_windowed(
+        &self,
+        query: &Tensor,
+        keys: &Tensor,
+        values: &Tensor,
+        start_position: usize,
+        window: Option<usize>,
+        scale: f32,
+        output: &mut Tensor,
+    ) -> Result<(), BackendError> {
+        let start = Instant::now();
+        let result = self.inner.attention_batch_windowed(
+            query,
+            keys,
+            values,
+            start_position,
+            window,
+            scale,
+            output,
+        );
+        self.record("attention_batch", start, result)
+    }
+
     fn swiglu(&self, gate: &Tensor, up: &Tensor, output: &mut Tensor) -> Result<(), BackendError> {
         let start = Instant::now();
         let result = self.inner.swiglu(gate, up, output);

@@ -13,7 +13,6 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static LINEAR: AtomicU64 = AtomicU64::new(0);
 static RMS: AtomicU64 = AtomicU64::new(0);
 static ROPE: AtomicU64 = AtomicU64::new(0);
-static ATTENTION: AtomicU64 = AtomicU64::new(0);
 static GELU: AtomicU64 = AtomicU64::new(0);
 static PLE_Q5: AtomicU64 = AtomicU64::new(0);
 
@@ -60,11 +59,6 @@ pub(super) fn rope<T>(f: impl FnOnce() -> T) -> T {
     time(&ROPE, f)
 }
 
-/// Mede a atenção causal escalar do Gemma 4.
-pub(super) fn attention<T>(f: impl FnOnce() -> T) -> T {
-    time(&ATTENTION, f)
-}
-
 /// Mede a aplicação de GELU sobre gate/up e sobre o PLE.
 pub(super) fn gelu<T>(f: impl FnOnce() -> T) -> T {
     time(&GELU, f)
@@ -81,7 +75,6 @@ pub fn take() -> Vec<(&'static str, u64)> {
         ("linear", &LINEAR),
         ("rms", &RMS),
         ("rope", &ROPE),
-        ("attention", &ATTENTION),
         ("gelu", &GELU),
         ("ple_q5", &PLE_Q5),
     ]

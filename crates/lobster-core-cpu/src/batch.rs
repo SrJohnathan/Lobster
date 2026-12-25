@@ -214,81 +214,93 @@ pub(crate) fn rope_batch(input: &mut Tensor, params: RopeParams) -> Result<(), B
 }
 
 /// Atenção causal em lote: valida query/keys/values/saída e a janela causal.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_batch(
     backend: &CpuBackend,
+    op: &'static str,
     query: &Tensor,
     keys: &Tensor,
     values: &Tensor,
     start_position: usize,
+    window: Option<usize>,
     scale: f32,
     output: &mut Tensor,
 ) -> Result<(), BackendError> {
-    const OP: &str = "attention_batch";
-    expect_rank(query, OP, 3, "3 ([lote, n_heads, head_dim])")?;
-    expect_rank(keys, OP, 3, "3 ([n_kv, capacity, head_dim])")?;
-    expect_rank(values, OP, 3, "3 ([n_kv, capacity, head_dim])")?;
-    expect_rank(output, OP, 3, "3 ([lote, n_heads, head_dim])")?;
+    expect_rank(query, op, 3, "3 ([lote, n_heads, head_dim])")?;
+    expect_rank(keys, op, 3, "3 ([n_kv, capacity, head_dim])")?;
+    expect_rank(values, op, 3, "3 ([n_kv, capacity, head_dim])")?;
+    expect_rank(output, op, 3, "3 ([lote, n_heads, head_dim])")?;
     let q_dims = query.shape().dims();
     let (batch, n_heads, head_dim) = (q_dims[0], q_dims[1], q_dims[2]);
     if batch == 0 {
-        return Err(BackendError::InvalidParameter {
-            op: OP,
-            name: "lote",
-        });
+        return Err(BackendError::InvalidParameter { op, name: "lote" });
     }
     if n_heads == 0 || head_dim == 0 {
         return Err(BackendError::InvalidParameter {
-            op: OP,
+            op,
             name: "n_heads/head_dim",
         });
     }
     let kv_dims = keys.shape().dims();
     let (n_kv, capacity, kv_head_dim) = (kv_dims[0], kv_dims[1], kv_dims[2]);
     if n_kv == 0 || capacity == 0 {
-        return Err(BackendError::InvalidParameter {
-            op: OP,
-            name: "keys",
-        });
+        return Err(BackendError::InvalidParameter { op, name: "keys" });
     }
     if kv_head_dim != head_dim {
         return Err(BackendError::ShapeMismatch {
-            op: OP,
+            op,
             detail: format!(
                 "head_dim das chaves ({kv_head_dim}) diferente do da query ({head_dim})"
             ),
         });
     }
-    expect_shape(values, OP, kv_dims)?;
+    expect_shape(values, op, kv_dims)?;
     if n_heads % n_kv != 0 {
         return Err(BackendError::ShapeMismatch {
-            op: OP,
+            op,
             detail: format!("n_heads ({n_heads}) precisa ser múltiplo de n_kv ({n_kv})"),
         });
     }
-    expect_output_shape(output, OP, q_dims)?;
+    expect_output_shape(output, op, q_dims)?;
     let Some(max_seq) = start_position.checked_add(batch) else {
         return Err(BackendError::InvalidParameter {
-            op: OP,
+            op,
             name: "start_position",
         });
     };
     if max_seq > capacity {
         return Err(BackendError::ShapeMismatch {
-            op: OP,
+            op,
             detail: format!(
                 "start_position + lote ({max_seq}) excede a capacidade do cache ({capacity})"
             ),
         });
     }
-    expect_finite(OP, "scale", scale)?;
-    expect_dense(query, OP)?;
-    expect_dense(keys, OP)?;
-    expect_dense(values, OP)?;
-    expect_dense(output, OP)?;
-    let positions = batch.saturating_mul(start_position.saturating_add(batch));
+    if window == Some(0) {
+        return Err(BackendError::InvalidParameter { op, name: "window" });
+    }
+    expect_finite(op, "scale", scale)?;
+    expect_dense(query, op)?;
+    expect_dense(keys, op)?;
+    expect_dense(values, op)?;
+    expect_dense(output, op)?;
+    let span = match window {
+        Some(limit) => limit.min(start_position.saturating_add(batch)),
+        None => start_position.saturating_add(batch),
+    };
+    let positions = batch.saturating_mul(span);
     let pool = backend
         .pool()
         .filter(|_| attention_parallel_worth(n_heads, head_dim, positions));
-    ops_batch::attention_batch(query, keys, values, start_position, scale, output, pool);
+    ops_batch::attention_batch(
+        query,
+        keys,
+        values,
+        start_position,
+        window,
+        scale,
+        output,
+        pool,
+    );
     Ok(())
 }
