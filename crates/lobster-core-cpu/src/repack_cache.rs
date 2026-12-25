@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use lobster_core_quant::q4_k;
 use lobster_core_tensor::{DType, Tensor};
 
+use crate::pool::SpinPool;
 use crate::q4_k_8x8;
 use crate::repack_budget::RepackBudget;
 
@@ -87,10 +88,15 @@ impl RepackCache {
 
     /// Retorna o peso repackado de `weight`, repackando na primeira chamada.
     ///
-    /// Retorna `None` para tipo diferente de Q4_K, forma inelegível (linhas
-    /// não múltiplas de 8 ou colunas não múltiplas de 256), bytes inválidos
-    /// ou quando o orçamento de memória não permite a cópia.
-    pub(crate) fn get_or_repack(&self, weight: &Tensor) -> Option<Arc<RepackedQ4K>> {
+    /// Com `pool`, tensores grandes são repackados em paralelo pelos grupos
+    /// de 8 linhas. Retorna `None` para tipo diferente de Q4_K, forma
+    /// inelegível (linhas não múltiplas de 8 ou colunas não múltiplas de 256),
+    /// bytes inválidos ou quando o orçamento de memória não permite a cópia.
+    pub(crate) fn get_or_repack(
+        &self,
+        weight: &Tensor,
+        pool: Option<&SpinPool>,
+    ) -> Option<Arc<RepackedQ4K>> {
         let bytes = self.eligible_bytes(weight)?;
         let dims = weight.shape().dims();
         let (rows, cols) = (dims[0], dims[1]);
@@ -111,7 +117,7 @@ impl RepackCache {
             self.budget.release(bytes);
             return None;
         };
-        let Some(repacked) = q4_k_8x8::repack(data, rows, cols) else {
+        let Some(repacked) = q4_k_8x8::repack_with_pool(data, rows, cols, pool) else {
             self.budget.release(bytes);
             return None;
         };
@@ -182,22 +188,22 @@ mod tests {
         let first = weight(1, 16, 256);
         let second = weight(2, 16, 256);
         assert_eq!(cache.eligible_bytes(&first), Some(2304));
-        let packed = cache.get_or_repack(&first).expect("primeiro peso");
+        let packed = cache.get_or_repack(&first, None).expect("primeiro peso");
         assert_eq!(packed.bytes(), 2304);
         assert_eq!(budget.used(), 2304);
         // O segundo peso não cabe no que resta do orçamento.
-        assert!(cache.get_or_repack(&second).is_none());
+        assert!(cache.get_or_repack(&second, None).is_none());
         assert_eq!(budget.used(), 2304);
         assert_eq!(cache.weights_count(), 1);
         // O mesmo tensor vem do cache sem nova reserva.
-        assert!(cache.get_or_repack(&first).is_some());
+        assert!(cache.get_or_repack(&first, None).is_some());
         assert_eq!(budget.used(), 2304);
 
         // Bloqueio impede qualquer repack posterior, mesmo com folga.
         let denied_budget = Arc::new(RepackBudget::with_limit(1 << 20));
         denied_budget.deny();
         let denied = RepackCache::new(denied_budget);
-        assert!(denied.get_or_repack(&first).is_none());
+        assert!(denied.get_or_repack(&first, None).is_none());
 
         // Formas inelegíveis não entram no orçamento.
         let odd = weight(3, 12, 256);

@@ -64,9 +64,9 @@ Em `x86_64` com AVX2/FMA, pesos Q8_0 usam por padrão o produto inteiro
 na carga e GEMM de 4 tokens no prefill; AVX-VNNI é usado quando disponível.
 Isso difere ~1,4% nos logits do caminho F32 exato e adiciona uma cópia
 privada dos pesos elegíveis em RAM. Q4_K e Q8_0 compartilham um orçamento
-único de repack (padrão: metade da RAM disponível; a carga registra no
-stderr estado, bytes usados, limite e motivo, e modelos grandes ficam sem
-repack automaticamente). Para voltar ao caminho F32 use
+único de repack (padrão: metade da RAM disponível; a carga guarda estado,
+bytes usados, limite e motivo em `repack_stats()` e só imprime no stderr com
+`LOBSTER_REPACK_LOG=1`; modelos grandes ficam sem repack automaticamente). Para voltar ao caminho F32 use
 `LOBSTER_Q8_0_INTEGER=0`; para desligar todos os repacks use
 `LOBSTER_REPACK=0` (ou `LOBSTER_REPACK_MAX_MB=0`); para desligar só o Q8_0
 use `LOBSTER_Q8_0_REPACK=0`; para ajustar o orçamento use

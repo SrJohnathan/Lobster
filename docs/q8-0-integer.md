@@ -21,10 +21,11 @@ Variáveis de ambiente:
   aceito como alias legado. `LOBSTER_REPACK=0` também desliga todos. A
   decisão na carga é tudo-ou-nada: se o total elegível dos dois formatos não
   couber, nenhum peso é repackado e repacks tardios ficam bloqueados. A carga
-  registra no stderr: `repack: estado=... bytes_usados=... bytes_elegiveis=...
-  limite=... motivo=...` (e `CpuBackend::repack_stats()` expõe `bytes`,
-  `limit` e `status`; `CpuBackend::with_repack_limit` permite fixar o
-  orçamento).
+  registra em `CpuBackend::repack_stats()` (`bytes`, `limit` e `status`;
+  `CpuBackend::with_repack_limit` permite fixar o orçamento) e, com
+  `LOBSTER_REPACK_LOG=1`, imprime no stderr
+  `repack: estado=... bytes_usados=... bytes_elegiveis=... limite=...
+  motivo=...`. A biblioteca é silenciosa por padrão.
 - `LOBSTER_Q8_0_VNNI=0`: desliga o uso de AVX-VNNI (mantém AVX2/FMA).
 
 ## Componentes

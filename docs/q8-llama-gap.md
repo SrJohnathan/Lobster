@@ -159,8 +159,9 @@ por padrão, então **Q4_K e Q8_0 compartilham um único orçamento**:
 - no Android/aarch64 o módulo `q8_0_int` (inteiro + repack) nem é compilado
   hoje: o caminho é exclusivo de `x86_64`, então o repack não pesa no Android.
 
-A carga registra a decisão em uma linha no stderr (e em [`RepackStats`], com
-`limit` e `status`):
+A carga registra a decisão em [`RepackStats`] (`bytes`, `limit`, `status`) e,
+quando o usuário pede com `LOBSTER_REPACK_LOG=1`, imprime uma linha no stderr
+(a biblioteca é silenciosa por padrão):
 
 ```
 repack: estado=ligado bytes_usados=1099071488 bytes_elegiveis=1099071488 limite=20479166464 motivo=todos_os_pesos_elegiveis
@@ -198,11 +199,12 @@ bytes_usados=1113882624 limite=~20 GB motivo=todos_os_pesos_elegiveis`):
 | prompt 64, gen 8 | carga 0,152 s / prefill 6,066 s (10,55 tok/s) | carga 0,848 s / prefill 5,295 s (**12,09 tok/s**) |
 
 O primeiro prompt ficou ~1,56× mais rápido (16 tokens) e ~1,15× mais rápido
-(64 tokens); o custo de repack (~0,7 s para 1,11 GB) saiu do prompt e foi para
-a carga. O tempo total até o primeiro token ficou praticamente igual
-(2,204 → 2,163 s em 16 tokens; 6,218 → 6,143 s em 64 tokens) porque o repack
-Q4_K é serial hoje; paralelizá-lo (como o repack Q8_0) é uma otimização
-futura que reduziria a carga.
+(64 tokens); o custo de repack saiu do prompt e foi para a carga. O repack
+Q4_K agora também é paralelizado pelo pool (grupos de 8 linhas, acima de
+256 KiB): a carga do Gemma 4 caiu de ~0,85 s para ~0,47 s (1,11 GB) e a do
+TinyLlama Q4_K_M de 0,269 s para 0,149 s (477 MB, medianas intercaladas de
+5 rodadas), sem mudar o prefill. O tempo total até o primeiro token de 16
+tokens ficou em ~1,8 s contra ~2,2 s do caminho antigo.
 
 ## Paridade numérica e tolerância
 

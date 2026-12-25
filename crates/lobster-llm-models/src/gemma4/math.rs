@@ -6,6 +6,7 @@ use lobster_core_tensor::{Shape, Tensor};
 use crate::ModelError;
 
 use super::cache::Entry;
+use super::profile;
 
 // Usa o backend para produtos lineares, mantendo pesos quantizados em blocos.
 pub(super) fn linear(
@@ -13,25 +14,29 @@ pub(super) fn linear(
     weight: &Tensor,
     input: &[f32],
 ) -> Result<Vec<f32>, ModelError> {
-    let dims = weight.shape().dims();
-    if dims.len() != 2 || dims[1] != input.len() {
-        return Err(ModelError::InvalidConfig(
-            "produto linear Gemma 4 incompatível",
-        ));
-    }
-    let input = Tensor::from_f32(Shape::new(vec![input.len()]), input.to_vec())?;
-    let mut output = Tensor::zeros_f32(Shape::new(vec![dims[0]]))?;
-    backend.mat_vec(weight, &input, &mut output)?;
-    Ok(output.to_f32())
+    profile::linear(|| {
+        let dims = weight.shape().dims();
+        if dims.len() != 2 || dims[1] != input.len() {
+            return Err(ModelError::InvalidConfig(
+                "produto linear Gemma 4 incompatível",
+            ));
+        }
+        let input = Tensor::from_f32(Shape::new(vec![input.len()]), input.to_vec())?;
+        let mut output = Tensor::zeros_f32(Shape::new(vec![dims[0]]))?;
+        backend.mat_vec(weight, &input, &mut output)?;
+        Ok(output.to_f32())
+    })
 }
 
 // RMSNorm é aplicado separadamente a cada cabeça ou segmento PLE.
 pub(super) fn rms(input: &mut [f32], weight: Option<&[f32]>, epsilon: f32) {
-    let mean = input.iter().map(|v| v * v).sum::<f32>() / input.len() as f32;
-    let scale = (mean + epsilon).sqrt().recip();
-    for (i, value) in input.iter_mut().enumerate() {
-        *value *= scale * weight.map_or(1.0, |w| w[i]);
-    }
+    profile::rms(|| {
+        let mean = input.iter().map(|v| v * v).sum::<f32>() / input.len() as f32;
+        let scale = (mean + epsilon).sqrt().recip();
+        for (i, value) in input.iter_mut().enumerate() {
+            *value *= scale * weight.map_or(1.0, |w| w[i]);
+        }
+    });
 }
 
 // Gemma usa pares NeoX e fatores de frequência opcionais na atenção global.
@@ -42,21 +47,35 @@ pub(super) fn rope(
     theta: f32,
     factors: Option<&[f32]>,
 ) {
-    for head in values.chunks_exact_mut(dim) {
-        for i in 0..dim / 2 {
-            let factor = factors.map_or(1.0, |f| f[i]);
-            let angle = position as f32 * theta.powf(-2.0 * i as f32 / dim as f32) / factor;
-            let (sin, cos) = angle.sin_cos();
-            let a = head[i];
-            let b = head[i + dim / 2];
-            head[i] = a * cos - b * sin;
-            head[i + dim / 2] = a * sin + b * cos;
+    profile::rope(|| {
+        for head in values.chunks_exact_mut(dim) {
+            for i in 0..dim / 2 {
+                let factor = factors.map_or(1.0, |f| f[i]);
+                let angle = position as f32 * theta.powf(-2.0 * i as f32 / dim as f32) / factor;
+                let (sin, cos) = angle.sin_cos();
+                let a = head[i];
+                let b = head[i + dim / 2];
+                head[i] = a * cos - b * sin;
+                head[i + dim / 2] = a * sin + b * cos;
+            }
         }
-    }
+    });
 }
 
 // Atenção GQA causal com escala 1 e janela opcional, incluindo o token atual.
 pub(super) fn attention(
+    query: &[f32],
+    entries: &[Entry],
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+    window: Option<usize>,
+) -> Vec<f32> {
+    profile::attention(|| attention_inner(query, entries, heads, kv_heads, dim, window))
+}
+
+// Corpo da atenção causal, separado para ser medido pelo perfil.
+fn attention_inner(
     query: &[f32],
     entries: &[Entry],
     heads: usize,

@@ -5,7 +5,7 @@ use lobster_core_tensor::{Shape, Tensor};
 
 use crate::ModelError;
 
-use super::super::{Gemma4Cache, cache::Entry, math};
+use super::super::{Gemma4Cache, cache::Entry, math, profile};
 use super::Gemma4Model;
 
 impl Gemma4Model {
@@ -103,11 +103,12 @@ impl Gemma4Model {
             math::rms(&mut norm, Some(&layer.ffn_norm), s.rms_epsilon);
             let gate = math::linear(backend, &layer.gate, &norm)?;
             let up = math::linear(backend, &layer.up, &norm)?;
-            let activated: Vec<f32> = gate
-                .iter()
-                .zip(up)
-                .map(|(g, u)| math::gelu(*g) * u)
-                .collect();
+            let activated: Vec<f32> = profile::gelu(|| {
+                gate.iter()
+                    .zip(up)
+                    .map(|(g, u)| math::gelu(*g) * u)
+                    .collect()
+            });
             let mut down = math::linear(backend, &layer.down, &activated)?;
             math::rms(&mut down, Some(&layer.ffn_post), s.rms_epsilon);
             for (a, b) in x.iter_mut().zip(down) {
@@ -116,11 +117,12 @@ impl Gemma4Model {
 
             let gate = math::linear(backend, &layer.input_gate, &x)?;
             let start = i * c.per_layer;
-            let gated: Vec<f32> = gate
-                .iter()
-                .zip(&ple[start..start + c.per_layer])
-                .map(|(g, p)| math::gelu(*g) * p)
-                .collect();
+            let gated: Vec<f32> = profile::gelu(|| {
+                gate.iter()
+                    .zip(&ple[start..start + c.per_layer])
+                    .map(|(g, p)| math::gelu(*g) * p)
+                    .collect()
+            });
             let mut projected = math::linear(backend, &layer.projection, &gated)?;
             math::rms(&mut projected, Some(&layer.post_norm), s.rms_epsilon);
             for (a, b) in x.iter_mut().zip(projected) {

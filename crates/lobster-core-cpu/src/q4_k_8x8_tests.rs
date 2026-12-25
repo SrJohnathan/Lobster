@@ -101,3 +101,26 @@ fn repack_rejeita_forma_ou_tamanho_invalido() {
     assert!(!eligible(7, 256));
     assert!(!eligible(8, 128));
 }
+
+#[test]
+fn repack_paralelo_concorda_com_serial() {
+    // 1024 × 512 Q4_K = 294.912 bytes, acima do limiar paralelo.
+    let (rows, cols) = (1024, 512);
+    let raw = values(0x4321, rows * cols);
+    let blocks_per_row = cols / q4_k::BLOCK_VALUES;
+    let row_bytes = blocks_per_row * q4_k::BLOCK_BYTES;
+    let mut original = vec![0u8; rows * row_bytes];
+    for row in 0..rows {
+        let start = row * row_bytes;
+        q4_k::quantize_row(
+            &raw[row * cols..(row + 1) * cols],
+            &mut original[start..start + row_bytes],
+        )
+        .expect("quantizar Q4_K de referência");
+    }
+    assert!(repacked_bytes(rows, cols).expect("bytes") >= PARALLEL_REPACK_MIN_BYTES);
+    let serial = repack(&original, rows, cols).expect("repack serial");
+    let pool = crate::pool::SpinPool::new(4).expect("pool");
+    let parallel = repack_with_pool(&original, rows, cols, Some(&pool)).expect("repack paralelo");
+    assert_eq!(serial, parallel);
+}

@@ -13,12 +13,21 @@
 
 use lobster_core_quant::q4_k;
 
+use crate::pool::SpinPool;
+use crate::shared_ptr::SharedPtr;
+
 /// Linhas agrupadas por bloco repackado.
 pub(crate) const GROUP_ROWS: usize = 8;
 /// Blocos Q4_K agrupados por bloco repackado.
 pub(crate) const GROUP_BLOCKS: usize = 8;
 /// Tamanho em bytes de um grupo repackado (8 blocos originais).
 pub(crate) const GROUP_BYTES: usize = GROUP_BLOCKS * q4_k::BLOCK_BYTES;
+
+/// Tamanho mínimo do tensor para distribuir o repack no pool.
+///
+/// Abaixo disso o custo de despacho (~20 µs) supera o ganho; matrizes como as
+/// do TinyLlama e do Gemma 4 ficam bem acima e são repackadas em paralelo.
+pub(crate) const PARALLEL_REPACK_MIN_BYTES: usize = 256 * 1024;
 
 /// Posição inicial da tabela `scales` dentro do bloco repackado.
 const SCALES_OFFSET: usize = 32;
@@ -42,28 +51,59 @@ pub(crate) fn repacked_bytes(rows: usize, cols: usize) -> Option<usize> {
     blocks.checked_mul(column_blocks)?.checked_mul(GROUP_BYTES)
 }
 
-/// Repacka os bytes Q4_K de uma matriz `[rows, cols]` para o layout 8×8.
+/// Repacka os bytes Q4_K de uma matriz `[rows, cols]` para o layout 8×8
+/// em série (referência para os testes).
 ///
 /// Retorna `None` quando a forma ou o tamanho dos dados não são compatíveis.
 /// O resultado tem exatamente o mesmo tamanho dos dados de entrada.
+#[cfg(test)]
 pub(crate) fn repack(data: &[u8], rows: usize, cols: usize) -> Option<Vec<u8>> {
+    repack_with_pool(data, rows, cols, None)
+}
+
+/// Repacka os bytes Q4_K distribuindo os grupos de 8 linhas no `pool`.
+///
+/// Usa o pool apenas quando o tensor tem pelo menos
+/// [`PARALLEL_REPACK_MIN_BYTES`]; sem pool ou em tensores pequenos, executa em
+/// série. Cada worker escreve apenas nos seus grupos, então o resultado é
+/// idêntico ao de [`repack`].
+pub(crate) fn repack_with_pool(
+    data: &[u8],
+    rows: usize,
+    cols: usize,
+    pool: Option<&SpinPool>,
+) -> Option<Vec<u8>> {
     let total = repacked_bytes(rows, cols)?;
     if data.len() != total {
         return None;
     }
     let column_blocks = cols / q4_k::BLOCK_VALUES;
     let row_bytes = column_blocks * q4_k::BLOCK_BYTES;
+    let groups = rows / GROUP_ROWS;
+    let group_bytes = column_blocks * GROUP_BYTES;
     let mut output = vec![0u8; total];
-    for group in 0..rows / GROUP_ROWS {
-        for block in 0..column_blocks {
-            let mut sources: [&[u8]; GROUP_ROWS] = [&[]; GROUP_ROWS];
-            for (row, slot) in sources.iter_mut().enumerate() {
-                let start = (group * GROUP_ROWS + row) * row_bytes + block * q4_k::BLOCK_BYTES;
-                *slot = &data[start..start + q4_k::BLOCK_BYTES];
+    let base = SharedPtr::new(output.as_mut_ptr());
+    let fill = |range: std::ops::Range<usize>| {
+        for group in range {
+            // SAFETY: cada grupo de saída é contíguo, está dentro de
+            // `groups * group_bytes` e pertence a um único worker.
+            let dst = unsafe { base.slice_mut(group * group_bytes, group_bytes) };
+            for block in 0..column_blocks {
+                let mut sources: [&[u8]; GROUP_ROWS] = [&[]; GROUP_ROWS];
+                for (row, slot) in sources.iter_mut().enumerate() {
+                    let start = (group * GROUP_ROWS + row) * row_bytes + block * q4_k::BLOCK_BYTES;
+                    *slot = &data[start..start + q4_k::BLOCK_BYTES];
+                }
+                let dst_start = block * GROUP_BYTES;
+                repack_block(&sources, &mut dst[dst_start..dst_start + GROUP_BYTES]);
             }
-            let dst_start = (group * column_blocks + block) * GROUP_BYTES;
-            repack_block(&sources, &mut output[dst_start..dst_start + GROUP_BYTES]);
         }
+    };
+    match pool {
+        Some(pool) if total >= PARALLEL_REPACK_MIN_BYTES && groups > 1 => {
+            pool.for_each_range(groups, fill);
+        }
+        _ => fill(0..groups),
     }
     Some(output)
 }

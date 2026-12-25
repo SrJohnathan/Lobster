@@ -5,6 +5,7 @@ use lobster_core_quant::q5_k;
 use lobster_core_tensor::{Shape, Tensor};
 use lobster_llm_gguf::{GgmlType, GgufFile, SharedSource};
 
+use super::profile;
 use crate::{ModelError, weights::load_tensor};
 
 pub(super) enum TokenTable {
@@ -81,20 +82,22 @@ impl TokenTable {
                     .as_ref()
                     .get(start..start + row_bytes)
                     .ok_or(ModelError::InvalidConfig("faixa PLE inválida"))?;
-                let mut out = vec![0.0; *width];
-                for (block, values) in data
-                    .chunks_exact(q5_k::BLOCK_BYTES)
-                    .zip(out.chunks_exact_mut(q5_k::BLOCK_VALUES))
-                {
-                    let block: &[u8; q5_k::BLOCK_BYTES] = block
-                        .try_into()
-                        .map_err(|_| ModelError::InvalidConfig("bloco PLE inválido"))?;
-                    let values: &mut [f32; q5_k::BLOCK_VALUES] = values
-                        .try_into()
-                        .map_err(|_| ModelError::InvalidConfig("bloco PLE inválido"))?;
-                    q5_k::dequantize_block(block, values);
-                }
-                Ok(out)
+                profile::ple_q5(|| {
+                    let mut out = vec![0.0; *width];
+                    for (block, values) in data
+                        .chunks_exact(q5_k::BLOCK_BYTES)
+                        .zip(out.chunks_exact_mut(q5_k::BLOCK_VALUES))
+                    {
+                        let block: &[u8; q5_k::BLOCK_BYTES] = block
+                            .try_into()
+                            .map_err(|_| ModelError::InvalidConfig("bloco PLE inválido"))?;
+                        let values: &mut [f32; q5_k::BLOCK_VALUES] = values
+                            .try_into()
+                            .map_err(|_| ModelError::InvalidConfig("bloco PLE inválido"))?;
+                        q5_k::dequantize_block(block, values);
+                    }
+                    Ok(out)
+                })
             }
         }
     }

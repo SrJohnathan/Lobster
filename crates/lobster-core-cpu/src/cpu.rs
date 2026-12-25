@@ -148,7 +148,7 @@ impl CpuBackend {
         if !repack_available() {
             return None;
         }
-        self.repack_cache.get_or_repack(weight)
+        self.repack_cache.get_or_repack(weight, self.pool())
     }
 
     /// Bytes da cópia repackada Q4_K quando o peso é elegível ao layout 8×8.

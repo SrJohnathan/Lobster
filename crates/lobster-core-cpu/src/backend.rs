@@ -358,14 +358,18 @@ impl Backend for CpuBackend {
             used_bytes: budget.used(),
         };
         budget.set_report(report);
-        eprintln!(
-            "repack: estado={} bytes_usados={} bytes_elegiveis={} limite={} motivo={}",
-            status.as_str(),
-            report.used_bytes,
-            report.eligible_bytes,
-            limit,
-            status.reason()
-        );
+        // A biblioteca é silenciosa por padrão; o registro só sai no stderr
+        // quando o usuário pede com LOBSTER_REPACK_LOG=1.
+        if std::env::var_os("LOBSTER_REPACK_LOG").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            eprintln!(
+                "repack: estado={} bytes_usados={} bytes_elegiveis={} limite={} motivo={}",
+                status.as_str(),
+                report.used_bytes,
+                report.eligible_bytes,
+                limit,
+                status.reason()
+            );
+        }
         Ok(())
     }
 

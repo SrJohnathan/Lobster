@@ -20,6 +20,9 @@ mod workspace;
 
 pub use config::{Architecture, LlamaConfig};
 pub use error::ModelError;
-pub use gemma4::{Gemma4Cache, Gemma4Config, Gemma4Model};
+pub use gemma4::{
+    Gemma4Cache, Gemma4Config, Gemma4Model, profile_enable as gemma4_profile_enable,
+    profile_take as gemma4_profile_take,
+};
 pub use kv_cache::KvCache;
 pub use llama::LlamaModel;
