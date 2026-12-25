@@ -54,8 +54,10 @@ Crates planejados para fases seguintes (`lobster-core-wgpu`, `lobster-server`,
   intercalados/repack. A Fase 5 (Android) foi adiada por decisão do usuário.
 - **Fase 6:** em andamento — runtime com amostragem (temperatura, top-k, top-p,
   min-p, penalidade de repetição, seed determinística), streaming/cancelamento
-  por callback, EOS e CLI `lobster generate` com impressão em streaming.
-  Pendentes: templates de conversa, `lobster-server` OpenAI-compatible e Qwen.
+  por callback, EOS, templates de conversa (`RoleTags`/TinyLlama e `ChatMl`),
+  CLI `lobster generate` e CLI `lobster chat` (one-shot/interativo, histórico
+  multturno). Pendentes: `lobster-server` OpenAI-compatible, sampling extra e
+  Qwen.
 
 Detalhes em [FASES.md](FASES.md).
 
@@ -66,6 +68,8 @@ cargo run -p lobster-cli -- inspect caminho/para/modelo.gguf
 cargo run --release -p lobster-cli -- bench caminho/para/modelo.gguf --prompt 16 --gen 8 --context 64 --threads 4
 cargo run --release -p lobster-cli -- generate caminho/para/modelo.gguf --prompt "The capital of France is" --max 16 --threads 4 --temp 0
 cargo run --release -p lobster-cli -- generate caminho/para/modelo.gguf --prompt "The capital of France is" --max 32 --threads 4 --temp 0.8 --top-k 40 --top-p 0.95 --seed 42
+cargo run --release -p lobster-cli -- chat caminho/para/modelo.gguf --system "You are a helpful assistant" --message "What is the capital of France?" --max 24 --threads 4 --temp 0
+cargo run --release -p lobster-cli -- chat caminho/para/modelo.gguf --max 32 --threads 4 --temp 0.8 --seed 42
 ```
 
 ## Código de referência (estudo)

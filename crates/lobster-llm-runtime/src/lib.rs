@@ -4,13 +4,15 @@
 //! por meio dos contratos do Core. Ele oferece carregamento de modelos Llama
 //! com backend CPU, sessões com KV cache próprio, geração greedy e geração com
 //! amostragem (temperatura, top-k, top-p, min-p, penalidade de repetição),
-//! streaming por callback e cancelamento. Templates de conversa e o servidor
-//! entram nas etapas seguintes.
+//! streaming por callback, cancelamento e templates de conversa. O servidor
+//! entra na etapa seguinte.
 
+mod chat;
 mod error;
 mod runtime;
 mod sampling;
 
+pub use chat::{ChatMessage, ChatTemplate, Role};
 pub use error::RuntimeError;
 pub use runtime::{Runtime, Session};
 pub use sampling::{GenerationConfig, Sampler, SamplingParams};

@@ -7,6 +7,8 @@ use lobster_llm_gguf::GgufFile;
 use lobster_llm_runtime::{GenerationConfig, Runtime, SamplingParams};
 use lobster_llm_tokenizer::Tokenizer;
 
+use crate::args;
+
 /// Opções do subcomando `lobster generate`.
 #[derive(Debug, Clone)]
 pub struct GenerateOptions {
@@ -53,27 +55,6 @@ impl GenerateOptions {
     }
 }
 
-fn parse_usize(flag: &str, value: Option<&String>) -> Result<usize, String> {
-    let value = value.ok_or_else(|| format!("{flag} exige um valor inteiro"))?;
-    value
-        .parse::<usize>()
-        .map_err(|_| format!("valor inválido para {flag}: {value}"))
-}
-
-fn parse_f32(flag: &str, value: Option<&String>) -> Result<f32, String> {
-    let value = value.ok_or_else(|| format!("{flag} exige um valor numérico"))?;
-    value
-        .parse::<f32>()
-        .map_err(|_| format!("valor inválido para {flag}: {value}"))
-}
-
-fn parse_u64(flag: &str, value: Option<&String>) -> Result<u64, String> {
-    let value = value.ok_or_else(|| format!("{flag} exige um valor inteiro"))?;
-    value
-        .parse::<u64>()
-        .map_err(|_| format!("valor inválido para {flag}: {value}"))
-}
-
 /// Interpreta os argumentos do subcomando `generate`.
 ///
 /// # Errors
@@ -92,6 +73,10 @@ pub fn parse(args: &[String]) -> Result<GenerateOptions, String> {
     while index < args.len() {
         let flag = args[index].as_str();
         let value = args.get(index + 1);
+        if args::apply_sampling(flag, value, &mut options.sampling)? {
+            index += 2;
+            continue;
+        }
         match flag {
             "--prompt" | "-p" => {
                 options.prompt = value
@@ -99,16 +84,9 @@ pub fn parse(args: &[String]) -> Result<GenerateOptions, String> {
                     .ok_or_else(|| format!("{flag} exige um texto"))?;
                 prompt_set = true;
             }
-            "--max" | "-n" => options.max_tokens = parse_usize(flag, value)?,
-            "--context" => options.context = parse_usize(flag, value)?,
-            "--threads" | "-t" => options.threads = parse_usize(flag, value)?,
-            "--temp" => options.sampling.temperature = parse_f32(flag, value)?,
-            "--top-k" => options.sampling.top_k = parse_usize(flag, value)?,
-            "--top-p" => options.sampling.top_p = parse_f32(flag, value)?,
-            "--min-p" => options.sampling.min_p = parse_f32(flag, value)?,
-            "--repeat-penalty" => options.sampling.repetition_penalty = parse_f32(flag, value)?,
-            "--repeat-last-n" => options.sampling.repeat_last_n = parse_usize(flag, value)?,
-            "--seed" => options.sampling.seed = parse_u64(flag, value)?,
+            "--max" | "-n" => options.max_tokens = args::parse_usize(flag, value)?,
+            "--context" => options.context = args::parse_usize(flag, value)?,
+            "--threads" | "-t" => options.threads = args::parse_usize(flag, value)?,
             other => return Err(format!("opção desconhecida em generate: {other}")),
         }
         index += 2;

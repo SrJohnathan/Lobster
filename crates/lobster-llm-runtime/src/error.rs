@@ -20,6 +20,10 @@ pub enum RuntimeError {
     Tensor(TensorError),
     /// Parâmetro de amostragem inválido ou logits sem valores utilizáveis.
     InvalidSampling(&'static str),
+    /// O GGUF não tem template de conversa ou o template não é reconhecido.
+    UnsupportedChatTemplate,
+    /// Mensagens ou papéis inválidos para o template de conversa.
+    InvalidChat(&'static str),
 }
 
 impl fmt::Display for RuntimeError {
@@ -30,6 +34,10 @@ impl fmt::Display for RuntimeError {
             Self::Backend(err) => write!(f, "erro de backend: {err}"),
             Self::Tensor(err) => write!(f, "erro de tensor: {err}"),
             Self::InvalidSampling(message) => write!(f, "amostragem inválida: {message}"),
+            Self::UnsupportedChatTemplate => {
+                write!(f, "template de conversa ausente ou não suportado")
+            }
+            Self::InvalidChat(message) => write!(f, "conversa inválida: {message}"),
         }
     }
 }

@@ -147,3 +147,20 @@ fn generate_arquivo_inexistente_retorna_codigo_1() {
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).starts_with("erro:"));
 }
+
+#[test]
+fn chat_sem_arquivo_retorna_codigo_2() {
+    let output = lobster(&["chat"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("uso: lobster chat"));
+}
+
+#[test]
+fn chat_arquivo_inexistente_retorna_codigo_1() {
+    let output = lobster(&["chat", "nao_existe_este_arquivo.gguf", "--message", "oi"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).starts_with("erro:"));
+}

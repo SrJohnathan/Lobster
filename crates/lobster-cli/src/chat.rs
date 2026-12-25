@@ -1,0 +1,267 @@
+//! Subcomando `chat`: conversa com o template do GGUF (interativa ou one-shot).
+
+use std::io::Write;
+use std::path::PathBuf;
+
+use lobster_llm_gguf::GgufFile;
+use lobster_llm_runtime::{
+    ChatMessage, ChatTemplate, GenerationConfig, Runtime, SamplingParams, Session,
+};
+use lobster_llm_tokenizer::Tokenizer;
+
+use crate::args;
+
+/// Opções do subcomando `lobster chat`.
+#[derive(Debug, Clone)]
+pub struct ChatOptions {
+    /// Caminho do arquivo GGUF.
+    pub path: PathBuf,
+    /// Mensagem de sistema opcional.
+    pub system: Option<String>,
+    /// Mensagem única (one-shot); sem ela, o chat é interativo via stdin.
+    pub message: Option<String>,
+    /// Máximo de tokens novos por resposta.
+    pub max_tokens: usize,
+    /// Capacidade do KV cache.
+    pub context: usize,
+    /// Threads do backend CPU.
+    pub threads: usize,
+    /// Parâmetros de amostragem.
+    pub sampling: SamplingParams,
+}
+
+impl ChatOptions {
+    fn defaults(path: PathBuf) -> Self {
+        let threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        Self {
+            path,
+            system: None,
+            message: None,
+            max_tokens: 32,
+            context: 512,
+            threads,
+            sampling: SamplingParams::default(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.threads == 0 {
+            return Err("--threads precisa ser maior que zero".to_owned());
+        }
+        if self.context == 0 {
+            return Err("--context precisa ser maior que zero".to_owned());
+        }
+        if self.message.as_deref() == Some("") {
+            return Err("--message não pode ser vazio".to_owned());
+        }
+        self.sampling.validate().map_err(|err| err.to_string())
+    }
+}
+
+/// Interpreta os argumentos do subcomando `chat`.
+///
+/// # Errors
+///
+/// Retorna mensagem de uso ou validação para argumentos inválidos.
+pub fn parse(args: &[String]) -> Result<ChatOptions, String> {
+    let Some(first) = args.first() else {
+        return Err("uso: lobster chat <arquivo.gguf> [--system TEXTO] [--message TEXTO] [--max N] [--context N] [--threads N] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed N]".to_owned());
+    };
+    if first.starts_with('-') {
+        return Err("informe o arquivo GGUF antes das opções".to_owned());
+    }
+    let mut options = ChatOptions::defaults(PathBuf::from(first));
+    let mut index = 1;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let value = args.get(index + 1);
+        if args::apply_sampling(flag, value, &mut options.sampling)? {
+            index += 2;
+            continue;
+        }
+        match flag {
+            "--system" | "-s" => {
+                options.system = Some(
+                    value
+                        .cloned()
+                        .ok_or_else(|| format!("{flag} exige um texto"))?,
+                );
+            }
+            "--message" | "-m" => {
+                options.message = Some(
+                    value
+                        .cloned()
+                        .ok_or_else(|| format!("{flag} exige um texto"))?,
+                );
+            }
+            "--max" | "-n" => options.max_tokens = args::parse_usize(flag, value)?,
+            "--context" => options.context = args::parse_usize(flag, value)?,
+            "--threads" | "-t" => options.threads = args::parse_usize(flag, value)?,
+            other => return Err(format!("opção desconhecida em chat: {other}")),
+        }
+        index += 2;
+    }
+    options.validate()?;
+    Ok(options)
+}
+
+/// Processa uma mensagem do usuário, imprime a resposta e atualiza o histórico.
+fn run_turn(
+    runtime: &Runtime,
+    tokenizer: &Tokenizer,
+    template: &ChatTemplate,
+    session: &mut Session,
+    history: &mut Vec<ChatMessage>,
+    user_message: &str,
+    options: &ChatOptions,
+) -> Result<(), String> {
+    history.push(ChatMessage::user(user_message));
+    let rendered = template
+        .render(history, true)
+        .map_err(|err| err.to_string())?;
+    let prompt_ids = match tokenizer.encode(&rendered, true) {
+        Ok(ids) => ids,
+        Err(err) => {
+            history.pop();
+            return Err(err.to_string());
+        }
+    };
+    if prompt_ids.is_empty() {
+        history.pop();
+        return Err("o prompt não produziu tokens".to_owned());
+    }
+    let needed = prompt_ids
+        .len()
+        .checked_add(options.max_tokens)
+        .ok_or_else(|| "prompt + max excede o limite representável".to_owned())?;
+    if needed > options.context {
+        history.pop();
+        return Err(format!(
+            "contexto insuficiente: prompt tem {} tokens e max={} (use --context pelo menos {needed})",
+            prompt_ids.len(),
+            options.max_tokens
+        ));
+    }
+    session.reset();
+    let config = GenerationConfig {
+        max_new_tokens: options.max_tokens,
+        sampling: options.sampling.clone(),
+        eos_token: tokenizer.eos_token_id(),
+    };
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut generated = Vec::new();
+    let mut printed = String::new();
+    let result = runtime.generate(session, &prompt_ids, &config, |token| {
+        generated.push(token);
+        let text = tokenizer.decode(&generated).unwrap_or_default();
+        if let Some(delta) = text.strip_prefix(&printed) {
+            if !delta.is_empty() {
+                let _ = out.write_all(delta.as_bytes());
+                let _ = out.flush();
+            }
+        }
+        printed = text;
+        true
+    });
+    let _ = writeln!(out);
+    match result {
+        Ok(_) => {
+            if !printed.is_empty() {
+                history.push(ChatMessage::assistant(printed));
+            }
+            Ok(())
+        }
+        Err(err) => {
+            history.pop();
+            Err(err.to_string())
+        }
+    }
+}
+
+/// Executa o chat (one-shot com `--message` ou interativo via stdin).
+///
+/// # Errors
+///
+/// Retorna mensagem legível para erros de carregamento, template, tokenização,
+/// contexto ou execução.
+pub fn run(options: &ChatOptions) -> Result<(), String> {
+    options.validate()?;
+    let gguf = GgufFile::open(&options.path).map_err(|err| err.to_string())?;
+    let tokenizer = Tokenizer::from_gguf(&gguf).map_err(|err| err.to_string())?;
+    let runtime =
+        Runtime::from_gguf_with_threads(&gguf, options.threads).map_err(|err| err.to_string())?;
+    let eos_text = tokenizer
+        .eos_token_id()
+        .and_then(|id| tokenizer.token_text(id))
+        .unwrap_or("")
+        .to_owned();
+    let template = ChatTemplate::from_gguf(&gguf, &eos_text).map_err(|err| err.to_string())?;
+    let mut history = Vec::new();
+    if let Some(system) = &options.system {
+        history.push(ChatMessage::system(system.clone()));
+    }
+    let mut session = runtime
+        .new_session(options.context)
+        .map_err(|err| err.to_string())?;
+
+    if let Some(message) = &options.message {
+        return run_turn(
+            &runtime,
+            &tokenizer,
+            &template,
+            &mut session,
+            &mut history,
+            message,
+            options,
+        );
+    }
+
+    let input = std::io::stdin();
+    let stdout = std::io::stdout();
+    loop {
+        {
+            let mut out = stdout.lock();
+            write!(out, "> ").map_err(|err| err.to_string())?;
+            out.flush().map_err(|err| err.to_string())?;
+        }
+        let mut line = String::new();
+        if input.read_line(&mut line).map_err(|err| err.to_string())? == 0 {
+            break;
+        }
+        let message = line.trim();
+        if message.is_empty() {
+            continue;
+        }
+        match message {
+            "/exit" | "/quit" => break,
+            "/reset" => {
+                history.clear();
+                if let Some(system) = &options.system {
+                    history.push(ChatMessage::system(system.clone()));
+                }
+                println!("(histórico limpo)");
+                continue;
+            }
+            _ => {}
+        }
+        if let Err(err) = run_turn(
+            &runtime,
+            &tokenizer,
+            &template,
+            &mut session,
+            &mut history,
+            message,
+            options,
+        ) {
+            eprintln!("erro: {err}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "chat_tests.rs"]
+mod tests;

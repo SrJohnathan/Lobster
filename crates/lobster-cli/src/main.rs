@@ -1,10 +1,12 @@
 //! Interface de linha de comando do Lobster.
 //!
 //! Implementa `--help`, `--version`, `inspect` (metadados e tensores de um
-//! arquivo GGUF), `bench` (tempo de carga, prefill e decode) e `generate`
-//! (geração de texto com amostragem).
+//! arquivo GGUF), `bench` (tempo de carga, prefill e decode), `generate`
+//! (geração de texto com amostragem) e `chat` (conversa com template do GGUF).
 
+mod args;
 mod bench;
+mod chat;
 mod generate;
 mod inspect;
 
@@ -22,6 +24,9 @@ Uso:
   lobster generate <arquivo.gguf> --prompt TEXTO [--max N] [--context N] [--threads N]
                    [--temp F] [--top-k N] [--top-p F] [--min-p F]
                    [--repeat-penalty F] [--repeat-last-n N] [--seed N]
+  lobster chat <arquivo.gguf> [--system TEXTO] [--message TEXTO] [--max N] [--context N] [--threads N]
+               [--temp F] [--top-k N] [--top-p F] [--min-p F]
+               [--repeat-penalty F] [--repeat-last-n N] [--seed N]
 
 Opções:
   -h, --help       Exibe esta ajuda
@@ -30,7 +35,8 @@ Opções:
 Comandos:
   inspect          Exibe versão, alinhamento, metadados e tensores de um arquivo GGUF
   bench            Mede carga, prefill e decode (padrões: prompt 32, gen 16, contexto 256)
-  generate         Gera texto a partir de um prompt (completion cru, streaming)";
+  generate         Gera texto a partir de um prompt (completion cru, streaming)
+  chat             Conversa com o template do GGUF (interativo ou one-shot com --message)";
 
 /// Resultado do processamento dos argumentos da linha de comando.
 enum Command {
@@ -39,6 +45,7 @@ enum Command {
     Inspect(PathBuf),
     Bench(bench::BenchOptions),
     Generate(generate::GenerateOptions),
+    Chat(chat::ChatOptions),
     Invalid(String),
 }
 
@@ -64,6 +71,10 @@ fn parse_args(args: &[String]) -> Command {
         },
         "generate" => match generate::parse(&args[1..]) {
             Ok(options) => Command::Generate(options),
+            Err(message) => Command::Invalid(message),
+        },
+        "chat" => match chat::parse(&args[1..]) {
+            Ok(options) => Command::Chat(options),
             Err(message) => Command::Invalid(message),
         },
         other => Command::Invalid(format!("argumento desconhecido: {other}")),
@@ -96,6 +107,13 @@ fn run(args: &[String]) -> ExitCode {
             }
         },
         Command::Generate(options) => match generate::run(&options) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("erro: {message}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Chat(options) => match chat::run(&options) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
                 eprintln!("erro: {message}");
