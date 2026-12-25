@@ -5,6 +5,7 @@ use lobster_llm_models::{KvCache, LlamaConfig, ModelError};
 /// Configuração mínima para exercitar o cache.
 fn config() -> LlamaConfig {
     LlamaConfig {
+        architecture: lobster_llm_models::Architecture::Llama,
         n_vocab: 4,
         n_embd: 8,
         n_layers: 2,

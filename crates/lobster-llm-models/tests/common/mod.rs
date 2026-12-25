@@ -5,5 +5,6 @@
 pub mod builder;
 pub mod quant_model;
 pub mod quant_reference;
+pub mod qwen;
 pub mod reference;
 pub mod tiny;

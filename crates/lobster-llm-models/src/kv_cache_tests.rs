@@ -5,6 +5,7 @@ use lobster_core_tensor::F16;
 /// Configuração mínima para exercitar o cache.
 fn config() -> LlamaConfig {
     LlamaConfig {
+        architecture: crate::Architecture::Llama,
         n_vocab: 4,
         n_embd: 8,
         n_layers: 2,

@@ -152,3 +152,29 @@ fn swiglu_add_e_embedding() {
         .expect("embedding F16");
     assert_close(row16.as_f32().expect("F32"), &[3.0, 4.0], 1e-2);
 }
+
+#[test]
+fn add_bias_em_vetor_e_em_lote() {
+    let backend = CpuBackend::default();
+    let bias = t32(&[3], &[0.5, -1.0, 2.0]);
+    let mut vector = t32(&[3], &[1.0, 2.0, 3.0]);
+    backend
+        .add_bias_in_place(&mut vector, &bias)
+        .expect("vetor");
+    assert_close(vector.as_f32().expect("F32"), &[1.5, 1.0, 5.0], 1e-6);
+
+    let mut batch = t32(&[2, 3], &[1.0, 2.0, 3.0, -1.0, -2.0, -3.0]);
+    backend.add_bias_in_place(&mut batch, &bias).expect("lote");
+    assert_close(
+        batch.as_f32().expect("F32"),
+        &[1.5, 1.0, 5.0, -0.5, -3.0, -1.0],
+        1e-6,
+    );
+
+    let bias16 = t16(&[3], &[0.5, -1.0, 2.0]);
+    let mut batch16 = t16(&[2, 3], &[1.0, 2.0, 3.0, -1.0, -2.0, -3.0]);
+    backend
+        .add_bias_in_place(&mut batch16, &bias16)
+        .expect("lote F16");
+    assert_close(&batch16.to_f32(), &[1.5, 1.0, 5.0, -0.5, -3.0, -1.0], 2e-3);
+}

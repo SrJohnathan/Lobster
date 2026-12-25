@@ -23,10 +23,12 @@ Uso:
   lobster bench <arquivo.gguf> [--prompt N] [--gen N] [--context N] [--threads N]
   lobster generate <arquivo.gguf> --prompt TEXTO [--max N] [--context N] [--threads N]
                    [--temp F] [--top-k N] [--top-p F] [--min-p F]
-                   [--repeat-penalty F] [--repeat-last-n N] [--seed N]
+                   [--repeat-penalty F] [--frequency-penalty F] [--presence-penalty F]
+                   [--repeat-last-n N] [--seed N] [--stop TEXTO]
   lobster chat <arquivo.gguf> [--system TEXTO] [--message TEXTO] [--max N] [--context N] [--threads N]
                [--temp F] [--top-k N] [--top-p F] [--min-p F]
-               [--repeat-penalty F] [--repeat-last-n N] [--seed N]
+               [--repeat-penalty F] [--frequency-penalty F] [--presence-penalty F]
+               [--repeat-last-n N] [--seed N] [--stop TEXTO]
 
 Opções:
   -h, --help       Exibe esta ajuda

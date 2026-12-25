@@ -108,13 +108,13 @@ fn erros_de_carregamento_e_execucao() {
     assert!(matches!(err, RuntimeError::Gguf(_)));
 
     let unsupported = Builder::new()
-        .meta_str("general.architecture", "qwen2")
+        .meta_str("general.architecture", "mistral")
         .build();
     let file = write_temp(&unsupported);
     let err = Runtime::open(file.path()).expect_err("arquitetura não suportada");
     assert!(matches!(
         err,
-        RuntimeError::Model(ModelError::UnsupportedArchitecture(arch)) if arch == "qwen2"
+        RuntimeError::Model(ModelError::UnsupportedArchitecture(arch)) if arch == "mistral"
     ));
 
     let bytes = tiny_gguf();
@@ -234,6 +234,8 @@ fn generate_com_amostragem_e_deterministico_e_valida_parametros() {
         top_p: 0.95,
         min_p: 0.0,
         repetition_penalty: 1.0,
+        frequency_penalty: 0.0,
+        presence_penalty: 0.0,
         repeat_last_n: 8,
         seed: 123,
     };

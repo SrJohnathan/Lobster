@@ -6,6 +6,8 @@
 //! runtime e o tokenizer são compartilhados entre conexões.
 
 mod api;
+mod chat;
+mod completions;
 mod http;
 mod params;
 mod server;

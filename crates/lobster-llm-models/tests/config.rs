@@ -4,9 +4,10 @@ mod common;
 
 use common::builder::{ModelBuilder, write_temp};
 use common::tiny::{N_EMBD, N_VOCAB, add_matrix, llama_metadata};
+use lobster_core_backend::RopeType;
 use lobster_core_tensor::DType;
 use lobster_llm_gguf::GgufFile;
-use lobster_llm_models::{LlamaConfig, ModelError};
+use lobster_llm_models::{Architecture, LlamaConfig, ModelError};
 use tempfile::NamedTempFile;
 
 /// Valor de metadado usado para montar variações da configuração.
@@ -188,12 +189,12 @@ fn tipos_de_metadado_errados() {
 #[test]
 fn arquitetura_nao_suportada() {
     let mut meta = base_meta();
-    set(&mut meta, "general.architecture", Meta::Str("qwen2"));
+    set(&mut meta, "general.architecture", Meta::Str("mistral"));
     let (_file, gguf) = open(build(&meta, true));
     let err = LlamaConfig::from_gguf(&gguf).expect_err("arquitetura errada");
     assert!(matches!(
         err,
-        ModelError::UnsupportedArchitecture(arch) if arch == "qwen2"
+        ModelError::UnsupportedArchitecture(arch) if arch == "mistral"
     ));
 }
 
@@ -259,4 +260,36 @@ fn token_embd_ausente_ou_invalido() {
     let (_file, gguf) = open(builder);
     let err = LlamaConfig::from_gguf(&gguf).expect_err("vocabulário vazio");
     assert!(matches!(err, ModelError::InvalidConfig(_)));
+}
+
+#[test]
+fn configuracao_qwen2_valida() {
+    let meta = vec![
+        ("general.architecture", Meta::Str("qwen2")),
+        ("qwen2.embedding_length", Meta::U32(N_EMBD as u32)),
+        ("qwen2.block_count", Meta::U32(2)),
+        ("qwen2.attention.head_count", Meta::U32(2)),
+        ("qwen2.attention.head_count_kv", Meta::U32(1)),
+        ("qwen2.feed_forward_length", Meta::U32(12)),
+        ("qwen2.context_length", Meta::U32(16)),
+        ("qwen2.attention.layer_norm_rms_epsilon", Meta::F32(1e-6)),
+        ("qwen2.attention.key_length", Meta::U32(4)),
+        ("qwen2.attention.value_length", Meta::U32(4)),
+    ];
+    let (_file, gguf) = open(build(&meta, true));
+    let config = LlamaConfig::from_gguf(&gguf).expect("configuração Qwen2 válida");
+    assert_eq!(config.architecture, Architecture::Qwen2);
+    assert_eq!(config.head_dim, 4);
+    assert_eq!(config.rope_theta, 1_000_000.0);
+    assert_eq!(config.rope_dim, 4);
+    assert_eq!(config.rope_type(), RopeType::Neox);
+    assert!(config.has_qkv_bias());
+
+    let mut invalid = meta;
+    set(&mut invalid, "qwen2.attention.value_length", Meta::U32(8));
+    let (_file, gguf) = open(build(&invalid, true));
+    assert!(matches!(
+        LlamaConfig::from_gguf(&gguf),
+        Err(ModelError::InvalidConfig(_))
+    ));
 }

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use lobster_llm_gguf::GgufFile;
 use lobster_llm_runtime::{
-    ChatMessage, ChatTemplate, GenerationConfig, Runtime, SamplingParams, Session,
+    ChatMessage, ChatTemplate, GenerationConfig, Runtime, SamplingParams, Session, StopSequences,
 };
 use lobster_llm_tokenizer::Tokenizer;
 
@@ -28,6 +28,8 @@ pub struct ChatOptions {
     pub threads: usize,
     /// Parâmetros de amostragem.
     pub sampling: SamplingParams,
+    /// Sequências de parada opcionais.
+    pub stop: Vec<String>,
 }
 
 impl ChatOptions {
@@ -43,6 +45,7 @@ impl ChatOptions {
             context: 512,
             threads,
             sampling: SamplingParams::default(),
+            stop: Vec::new(),
         }
     }
 
@@ -56,7 +59,9 @@ impl ChatOptions {
         if self.message.as_deref() == Some("") {
             return Err("--message não pode ser vazio".to_owned());
         }
-        self.sampling.validate().map_err(|err| err.to_string())
+        self.sampling.validate().map_err(|err| err.to_string())?;
+        StopSequences::new(self.stop.clone()).map_err(|err| err.to_string())?;
+        Ok(())
     }
 }
 
@@ -99,6 +104,11 @@ pub fn parse(args: &[String]) -> Result<ChatOptions, String> {
             "--max" | "-n" => options.max_tokens = args::parse_usize(flag, value)?,
             "--context" => options.context = args::parse_usize(flag, value)?,
             "--threads" | "-t" => options.threads = args::parse_usize(flag, value)?,
+            "--stop" => options.stop.push(
+                value
+                    .cloned()
+                    .ok_or_else(|| "--stop exige um texto".to_owned())?,
+            ),
             other => return Err(format!("opção desconhecida em chat: {other}")),
         }
         index += 2;
@@ -153,24 +163,33 @@ fn run_turn(
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let mut generated = Vec::new();
-    let mut printed = String::new();
+    let mut last_text = String::new();
+    let mut assistant_text = String::new();
+    let mut stops = StopSequences::new(options.stop.clone()).map_err(|err| err.to_string())?;
     let result = runtime.generate(session, &prompt_ids, &config, |token| {
         generated.push(token);
-        let text = tokenizer.decode(&generated).unwrap_or_default();
-        if let Some(delta) = text.strip_prefix(&printed) {
-            if !delta.is_empty() {
-                let _ = out.write_all(delta.as_bytes());
-                let _ = out.flush();
-            }
+        last_text = tokenizer.decode(&generated).unwrap_or_default();
+        let (delta, hit) = stops.process(&last_text);
+        if !delta.is_empty() {
+            assistant_text.push_str(&delta);
+            let _ = out.write_all(delta.as_bytes());
+            let _ = out.flush();
         }
-        printed = text;
-        true
+        !hit
     });
+    if result.is_ok() {
+        let tail = stops.flush(&last_text);
+        if !tail.is_empty() {
+            assistant_text.push_str(&tail);
+            let _ = out.write_all(tail.as_bytes());
+            let _ = out.flush();
+        }
+    }
     let _ = writeln!(out);
     match result {
         Ok(_) => {
-            if !printed.is_empty() {
-                history.push(ChatMessage::assistant(printed));
+            if !assistant_text.is_empty() {
+                history.push(ChatMessage::assistant(assistant_text));
             }
             Ok(())
         }

@@ -15,7 +15,7 @@ mod prefill;
 mod weights;
 mod workspace;
 
-pub use config::LlamaConfig;
+pub use config::{Architecture, LlamaConfig};
 pub use error::ModelError;
 pub use kv_cache::KvCache;
 pub use llama::LlamaModel;

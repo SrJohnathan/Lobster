@@ -223,6 +223,32 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn add_bias_in_place(&self, input: &mut Tensor, bias: &Tensor) -> Result<(), BackendError> {
+        const OP: &str = "add_bias_in_place";
+        let rank = input.shape().rank();
+        if rank != 1 && rank != 2 {
+            return Err(BackendError::InvalidRank {
+                op: OP,
+                expected: "1 ([linhas]) ou 2 ([lote, linhas])",
+                actual: rank,
+            });
+        }
+        expect_rank(bias, OP, 1, "1 ([linhas])")?;
+        let dims = input.shape().dims();
+        let rows = dims[rank - 1];
+        if rows == 0 {
+            return Err(BackendError::InvalidParameter {
+                op: OP,
+                name: "linhas",
+            });
+        }
+        expect_shape(bias, OP, &[rows])?;
+        expect_dense(input, OP)?;
+        expect_dense(bias, OP)?;
+        ops::add_bias_in_place(input, bias);
+        Ok(())
+    }
+
     fn embedding(
         &self,
         table: &Tensor,

@@ -152,3 +152,38 @@ fn operacoes_densas_rejeitam_tensores_quantizados() {
         })
     ));
 }
+
+#[test]
+fn add_bias_rejeita_tensores_quantizados_e_forma_invalida() {
+    let backend = CpuBackend::default();
+    let bytes = quantize_q8(&[0.0f32; 32]);
+    let mut quantized_input =
+        Tensor::from_quantized(DType::Q8_0, Shape::new(vec![32]), bytes.clone()).expect("q");
+    let bias = Tensor::from_f32(Shape::new(vec![32]), vec![1.0; 32]).expect("viés");
+    assert!(matches!(
+        backend.add_bias_in_place(&mut quantized_input, &bias),
+        Err(BackendError::UnsupportedDType {
+            op: "add_bias_in_place",
+            dtype: DType::Q8_0
+        })
+    ));
+
+    let mut dense = Tensor::from_f32(Shape::new(vec![2, 4]), vec![1.0; 8]).expect("entrada");
+    let bias_bad = Tensor::from_f32(Shape::new(vec![3]), vec![1.0; 3]).expect("viés");
+    assert!(matches!(
+        backend.add_bias_in_place(&mut dense, &bias_bad),
+        Err(BackendError::ShapeMismatch {
+            op: "add_bias_in_place",
+            ..
+        })
+    ));
+    let mut cube = Tensor::from_f32(Shape::new(vec![2, 2, 2]), vec![1.0; 8]).expect("rank 3");
+    let bias4 = Tensor::from_f32(Shape::new(vec![4]), vec![1.0; 4]).expect("viés");
+    assert!(matches!(
+        backend.add_bias_in_place(&mut cube, &bias4),
+        Err(BackendError::InvalidRank {
+            op: "add_bias_in_place",
+            ..
+        })
+    ));
+}

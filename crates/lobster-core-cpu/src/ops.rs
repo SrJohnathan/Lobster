@@ -221,6 +221,18 @@ pub(crate) fn add(a: &Tensor, b: &Tensor, output: &mut Tensor) {
     }
 }
 
+/// Soma `bias[i]` a cada linha de `input` (rank 1 ou 2), no lugar.
+pub(crate) fn add_bias_in_place(input: &mut Tensor, bias: &Tensor) {
+    let rows = bias.len();
+    let total = input.len();
+    let b = Slice::new(bias);
+    let mut data = SliceMut::new(input);
+    for index in 0..total {
+        let bias_index = index % rows;
+        data.set(index, data.get(index) + b.get(bias_index));
+    }
+}
+
 /// Copia uma linha da tabela de embedding.
 pub(crate) fn embedding(table: &Tensor, token: usize, output: &mut Tensor) {
     let dims = table.shape().dims();

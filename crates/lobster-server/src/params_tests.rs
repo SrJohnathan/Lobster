@@ -20,7 +20,10 @@ fn valida_requisicao_de_chat_com_extensoes() {
         "top_k": 20,
         "min_p": 0.05,
         "repeat_penalty": 1.2,
-        "seed": 7
+        "frequency_penalty": 0.3,
+        "presence_penalty": 0.4,
+        "seed": 7,
+        "stop": ["FIM", "STOP"]
     });
     let request = parse_chat_request(&value).expect("requisição válida");
     assert_eq!(request.messages.len(), 4);
@@ -35,7 +38,10 @@ fn valida_requisicao_de_chat_com_extensoes() {
     assert_eq!(request.sampling.top_k, 20);
     assert_eq!(request.sampling.min_p, 0.05);
     assert_eq!(request.sampling.repetition_penalty, 1.2);
+    assert_eq!(request.sampling.frequency_penalty, 0.3);
+    assert_eq!(request.sampling.presence_penalty, 0.4);
     assert_eq!(request.sampling.seed, 7);
+    assert_eq!(request.stop, vec!["FIM", "STOP"]);
 }
 
 #[test]
@@ -56,6 +62,8 @@ fn padroes_e_erros_de_chat() {
         json!({"messages": [{"role": "user", "content": "x"}], "temperature": -1.0}),
         json!({"messages": [{"role": "user", "content": "x"}], "top_p": 0.0}),
         json!({"messages": [{"role": "user", "content": "x"}], "seed": -1}),
+        json!({"messages": [{"role": "user", "content": "x"}], "stop": [1]}),
+        json!({"messages": [{"role": "user", "content": "x"}], "stop": ["a", "b", "c", "d", "e"]}),
     ];
     for item in invalid {
         assert!(

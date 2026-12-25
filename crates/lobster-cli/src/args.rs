@@ -41,6 +41,8 @@ pub(crate) fn apply_sampling(
         "--top-p" => sampling.top_p = parse_f32(flag, value)?,
         "--min-p" => sampling.min_p = parse_f32(flag, value)?,
         "--repeat-penalty" => sampling.repetition_penalty = parse_f32(flag, value)?,
+        "--frequency-penalty" => sampling.frequency_penalty = parse_f32(flag, value)?,
+        "--presence-penalty" => sampling.presence_penalty = parse_f32(flag, value)?,
         "--repeat-last-n" => sampling.repeat_last_n = parse_usize(flag, value)?,
         "--seed" => sampling.seed = parse_u64(flag, value)?,
         _ => return Ok(false),

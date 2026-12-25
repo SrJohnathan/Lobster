@@ -150,6 +150,20 @@ pub trait Backend: Send + Sync {
     /// Retorna erro de rank ou forma conforme a validação.
     fn add(&self, a: &Tensor, b: &Tensor, output: &mut Tensor) -> Result<(), BackendError>;
 
+    /// Soma um viés vetorial a cada linha de `input`, no lugar.
+    ///
+    /// - `input`: rank 1, forma `[linhas]`, ou rank 2, forma `[lote, linhas]`;
+    /// - `bias`: rank 1, forma `[linhas]`;
+    /// - ambos densos (F32/F16).
+    ///
+    /// Cada linha recebe `input[..., i] += bias[i]`. Usado por arquiteturas
+    /// como Qwen2, que têm viés nas projeções Q/K/V.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de rank, forma, parâmetro ou tipo conforme a validação.
+    fn add_bias_in_place(&self, input: &mut Tensor, bias: &Tensor) -> Result<(), BackendError>;
+
     /// Copia a linha `token` da tabela de embedding para `output`.
     ///
     /// - `table`: rank 2, forma `[vocab, embedding_dim]`, densa ou quantizada

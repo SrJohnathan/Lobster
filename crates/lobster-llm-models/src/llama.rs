@@ -1,6 +1,6 @@
 //! Arquitetura Llama: carregamento de pesos, KV cache e forward de um token.
 
-use lobster_core_backend::{Backend, RopeParams, RopeType};
+use lobster_core_backend::{Backend, RopeParams};
 use lobster_core_tensor::{Shape, Tensor};
 use lobster_llm_gguf::GgufFile;
 
@@ -165,6 +165,15 @@ impl LlamaModel {
             backend.mat_vec(&layer.attn_q, &ws.norm, &mut ws.q)?;
             backend.mat_vec(&layer.attn_k, &ws.norm, &mut ws.k)?;
             backend.mat_vec(&layer.attn_v, &ws.norm, &mut ws.v)?;
+            if let Some(bias) = &layer.attn_q_bias {
+                backend.add_bias_in_place(&mut ws.q, bias)?;
+            }
+            if let Some(bias) = &layer.attn_k_bias {
+                backend.add_bias_in_place(&mut ws.k, bias)?;
+            }
+            if let Some(bias) = &layer.attn_v_bias {
+                backend.add_bias_in_place(&mut ws.v, bias)?;
+            }
 
             ws.q.reshape(Shape::new(q_dims.to_vec()))?;
             ws.k.reshape(Shape::new(kv_dims.to_vec()))?;
@@ -176,7 +185,7 @@ impl LlamaModel {
                     head_dim,
                     rope_dim: config.rope_dim,
                     freq_base: config.rope_theta,
-                    rope_type: RopeType::Normal,
+                    rope_type: config.rope_type(),
                 },
             )?;
             backend.rope(
@@ -187,7 +196,7 @@ impl LlamaModel {
                     head_dim,
                     rope_dim: config.rope_dim,
                     freq_base: config.rope_theta,
-                    rope_type: RopeType::Normal,
+                    rope_type: config.rope_type(),
                 },
             )?;
             cache.write(index, position, &ws.k, &ws.v)?;

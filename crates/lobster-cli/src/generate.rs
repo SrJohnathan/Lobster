@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use lobster_llm_gguf::GgufFile;
-use lobster_llm_runtime::{GenerationConfig, Runtime, SamplingParams};
+use lobster_llm_runtime::{GenerationConfig, Runtime, SamplingParams, StopSequences};
 use lobster_llm_tokenizer::Tokenizer;
 
 use crate::args;
@@ -24,6 +24,8 @@ pub struct GenerateOptions {
     pub threads: usize,
     /// Parâmetros de amostragem.
     pub sampling: SamplingParams,
+    /// Sequências de parada opcionais.
+    pub stop: Vec<String>,
 }
 
 impl GenerateOptions {
@@ -38,6 +40,7 @@ impl GenerateOptions {
             context: 512,
             threads,
             sampling: SamplingParams::default(),
+            stop: Vec::new(),
         }
     }
 
@@ -51,7 +54,9 @@ impl GenerateOptions {
         if self.prompt.is_empty() {
             return Err("--prompt não pode ser vazio".to_owned());
         }
-        self.sampling.validate().map_err(|err| err.to_string())
+        self.sampling.validate().map_err(|err| err.to_string())?;
+        StopSequences::new(self.stop.clone()).map_err(|err| err.to_string())?;
+        Ok(())
     }
 }
 
@@ -87,6 +92,11 @@ pub fn parse(args: &[String]) -> Result<GenerateOptions, String> {
             "--max" | "-n" => options.max_tokens = args::parse_usize(flag, value)?,
             "--context" => options.context = args::parse_usize(flag, value)?,
             "--threads" | "-t" => options.threads = args::parse_usize(flag, value)?,
+            "--stop" => options.stop.push(
+                value
+                    .cloned()
+                    .ok_or_else(|| "--stop exige um texto".to_owned())?,
+            ),
             other => return Err(format!("opção desconhecida em generate: {other}")),
         }
         index += 2;
@@ -141,21 +151,25 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let mut generated = Vec::new();
-    let mut printed = String::new();
+    let mut last_text = String::new();
+    let mut stops = StopSequences::new(options.stop.clone()).map_err(|err| err.to_string())?;
     runtime
         .generate(&mut session, &prompt_ids, &config, |token| {
             generated.push(token);
-            let text = tokenizer.decode(&generated).unwrap_or_default();
-            if let Some(delta) = text.strip_prefix(&printed) {
-                if !delta.is_empty() {
-                    let _ = out.write_all(delta.as_bytes());
-                    let _ = out.flush();
-                }
+            last_text = tokenizer.decode(&generated).unwrap_or_default();
+            let (delta, hit) = stops.process(&last_text);
+            if !delta.is_empty() {
+                let _ = out.write_all(delta.as_bytes());
+                let _ = out.flush();
             }
-            printed = text;
-            true
+            !hit
         })
         .map_err(|err| err.to_string())?;
+    let tail = stops.flush(&last_text);
+    if !tail.is_empty() {
+        let _ = out.write_all(tail.as_bytes());
+        let _ = out.flush();
+    }
     writeln!(out).map_err(|err| err.to_string())?;
     Ok(())
 }

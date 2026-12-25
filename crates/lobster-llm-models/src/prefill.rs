@@ -1,6 +1,6 @@
 //! Forward em lote (prefill) de vários tokens com atenção causal.
 
-use lobster_core_backend::{Backend, RopeParams, RopeType};
+use lobster_core_backend::{Backend, RopeParams};
 use lobster_core_tensor::{Shape, Tensor};
 
 use crate::batch_workspace::BatchWorkspace;
@@ -39,6 +39,15 @@ impl LlamaModel {
             backend.mat_mul(&layer.attn_q, &ws.norm, &mut ws.q)?;
             backend.mat_mul(&layer.attn_k, &ws.norm, &mut ws.k)?;
             backend.mat_mul(&layer.attn_v, &ws.norm, &mut ws.v)?;
+            if let Some(bias) = &layer.attn_q_bias {
+                backend.add_bias_in_place(&mut ws.q, bias)?;
+            }
+            if let Some(bias) = &layer.attn_k_bias {
+                backend.add_bias_in_place(&mut ws.k, bias)?;
+            }
+            if let Some(bias) = &layer.attn_v_bias {
+                backend.add_bias_in_place(&mut ws.v, bias)?;
+            }
 
             ws.q.reshape(Shape::new(vec![batch, config.n_heads, head_dim]))?;
             ws.k.reshape(Shape::new(vec![batch, config.n_kv_heads, head_dim]))?;
@@ -52,7 +61,7 @@ impl LlamaModel {
                     head_dim,
                     rope_dim: config.rope_dim,
                     freq_base: config.rope_theta,
-                    rope_type: RopeType::Normal,
+                    rope_type: config.rope_type(),
                 },
             )?;
             backend.rope_batch(
@@ -63,7 +72,7 @@ impl LlamaModel {
                     head_dim,
                     rope_dim: config.rope_dim,
                     freq_base: config.rope_theta,
-                    rope_type: RopeType::Normal,
+                    rope_type: config.rope_type(),
                 },
             )?;
 

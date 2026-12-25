@@ -71,6 +71,8 @@ fn top_k_e_min_p_restringem_candidatos() {
         top_p: 1.0,
         min_p: 0.0,
         repetition_penalty: 1.0,
+        frequency_penalty: 0.0,
+        presence_penalty: 0.0,
         repeat_last_n: 0,
         seed: 7,
     })
@@ -85,6 +87,8 @@ fn top_k_e_min_p_restringem_candidatos() {
         top_p: 1.0,
         min_p: 0.9,
         repetition_penalty: 1.0,
+        frequency_penalty: 0.0,
+        presence_penalty: 0.0,
         repeat_last_n: 0,
         seed: 7,
     })
@@ -118,6 +122,8 @@ fn mesma_semente_reproduz_e_sementes_diferentes_variam() {
         top_p: 1.0,
         min_p: 0.0,
         repetition_penalty: 1.0,
+        frequency_penalty: 0.0,
+        presence_penalty: 0.0,
         repeat_last_n: 0,
         seed: 123,
     };
@@ -131,4 +137,30 @@ fn mesma_semente_reproduz_e_sementes_diferentes_variam() {
         .collect();
     assert_eq!(first_draws, second_draws);
     assert!(first_draws.windows(2).any(|pair| pair[0] != pair[1]));
+}
+
+#[test]
+fn penalidades_de_frequencia_e_presenca_mudam_a_escolha() {
+    let logits = [5.0f32, 4.0];
+    let mut frequency = Sampler::new(SamplingParams {
+        temperature: 0.0,
+        frequency_penalty: 1.0,
+        repeat_last_n: 8,
+        ..SamplingParams::greedy()
+    })
+    .expect("frequência");
+    // Token 0 aparece 2 vezes na janela: 5 - 1*2 = 3 < 4.
+    assert_eq!(frequency.sample(&logits, &[0, 0]).expect("amostra"), 1);
+
+    let mut presence = Sampler::new(SamplingParams {
+        temperature: 0.0,
+        presence_penalty: 1.5,
+        repeat_last_n: 8,
+        ..SamplingParams::greedy()
+    })
+    .expect("presença");
+    // Presença desconta uma vez: 5 - 1.5 = 3.5 < 4.
+    assert_eq!(presence.sample(&logits, &[0, 0]).expect("amostra"), 1);
+    // Fora da janela não há penalidade.
+    assert_eq!(presence.sample(&logits, &[0, 1]).expect("amostra"), 0);
 }

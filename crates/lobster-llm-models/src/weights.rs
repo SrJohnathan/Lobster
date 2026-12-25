@@ -12,6 +12,9 @@ pub(crate) struct LayerWeights {
     pub(crate) attn_q: Tensor,
     pub(crate) attn_k: Tensor,
     pub(crate) attn_v: Tensor,
+    pub(crate) attn_q_bias: Option<Tensor>,
+    pub(crate) attn_k_bias: Option<Tensor>,
+    pub(crate) attn_v_bias: Option<Tensor>,
     pub(crate) attn_output: Tensor,
     pub(crate) ffn_norm: Tensor,
     pub(crate) ffn_gate: Tensor,
@@ -56,6 +59,9 @@ impl LlamaWeights {
                 attn_q: load_tensor(gguf, &name("attn_q.weight"), &[q_dim, config.n_embd])?,
                 attn_k: load_tensor(gguf, &name("attn_k.weight"), &[kv_dim, config.n_embd])?,
                 attn_v: load_tensor(gguf, &name("attn_v.weight"), &[kv_dim, config.n_embd])?,
+                attn_q_bias: load_optional_vector(gguf, &name("attn_q.bias"), q_dim)?,
+                attn_k_bias: load_optional_vector(gguf, &name("attn_k.bias"), kv_dim)?,
+                attn_v_bias: load_optional_vector(gguf, &name("attn_v.bias"), kv_dim)?,
                 attn_output: load_tensor(
                     gguf,
                     &name("attn_output.weight"),
@@ -158,6 +164,18 @@ fn load_tensor(gguf: &GgufFile, name: &str, expected_dims: &[usize]) -> Result<T
         }
         _ => unreachable!("tipo quantizado tratado acima"),
     }
+}
+
+/// Carrega um vetor opcional (ex.: viés de projeção); ausente retorna `None`.
+fn load_optional_vector(
+    gguf: &GgufFile,
+    name: &str,
+    expected_len: usize,
+) -> Result<Option<Tensor>, ModelError> {
+    if gguf.tensor(name).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(load_tensor(gguf, name, &[expected_len])?))
 }
 
 /// Carrega um tensor quantizado validando layout e tamanho, sem copiar os

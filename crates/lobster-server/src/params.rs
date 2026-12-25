@@ -29,6 +29,7 @@ pub(crate) struct ChatRequest {
     pub(crate) max_tokens: usize,
     pub(crate) stream: bool,
     pub(crate) sampling: SamplingParams,
+    pub(crate) stop: Vec<String>,
 }
 
 /// Requisição validada de `/v1/completions`.
@@ -37,6 +38,7 @@ pub(crate) struct CompletionRequest {
     pub(crate) max_tokens: usize,
     pub(crate) stream: bool,
     pub(crate) sampling: SamplingParams,
+    pub(crate) stop: Vec<String>,
 }
 
 /// Converte um objeto JSON em requisição de chat.
@@ -76,6 +78,7 @@ pub(crate) fn parse_chat_request(value: &Value) -> Result<ChatRequest, ApiError>
         max_tokens: parse_max_tokens(value)?,
         stream: parse_stream(value),
         sampling: parse_sampling(value)?,
+        stop: parse_stop(value)?,
     })
 }
 
@@ -96,6 +99,7 @@ pub(crate) fn parse_completion_request(value: &Value) -> Result<CompletionReques
         max_tokens: parse_max_tokens(value)?,
         stream: parse_stream(value),
         sampling: parse_sampling(value)?,
+        stop: parse_stop(value)?,
     })
 }
 
@@ -149,6 +153,12 @@ fn parse_sampling(value: &Value) -> Result<SamplingParams, ApiError> {
     {
         params.repetition_penalty = parse_f32(item, "repeat_penalty")?;
     }
+    if let Some(item) = value.get("frequency_penalty") {
+        params.frequency_penalty = parse_f32(item, "frequency_penalty")?;
+    }
+    if let Some(item) = value.get("presence_penalty") {
+        params.presence_penalty = parse_f32(item, "presence_penalty")?;
+    }
     if let Some(item) = value.get("seed") {
         params.seed = item
             .as_u64()
@@ -158,6 +168,38 @@ fn parse_sampling(value: &Value) -> Result<SamplingParams, ApiError> {
         .validate()
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     Ok(params)
+}
+
+/// Lê `stop`: string ou array de até 4 strings.
+fn parse_stop(value: &Value) -> Result<Vec<String>, ApiError> {
+    let Some(item) = value.get("stop").filter(|item| !item.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let stops: Vec<String> = match item {
+        Value::String(text) => vec![text.clone()],
+        Value::Array(items) => {
+            let mut stops = Vec::with_capacity(items.len());
+            for entry in items {
+                let text = entry.as_str().ok_or_else(|| {
+                    ApiError::BadRequest("stop precisa conter strings".to_owned())
+                })?;
+                stops.push(text.to_owned());
+            }
+            stops
+        }
+        _ => {
+            return Err(ApiError::BadRequest(
+                "stop precisa ser string ou array de strings".to_owned(),
+            ));
+        }
+    };
+    let stops: Vec<String> = stops.into_iter().filter(|stop| !stop.is_empty()).collect();
+    if stops.len() > 4 {
+        return Err(ApiError::BadRequest(
+            "stop aceita no máximo 4 sequências".to_owned(),
+        ));
+    }
+    Ok(stops)
 }
 
 /// Lê um número JSON como `f32`.

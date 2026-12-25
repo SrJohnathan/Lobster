@@ -1,7 +1,10 @@
 //! Amostragem de logits para geração: temperatura, top-k, top-p, min-p e
 //! penalidade de repetição, com RNG determinístico (xorshift64*).
 
+use std::collections::BTreeMap;
+
 use crate::error::RuntimeError;
+use crate::rng::Rng;
 
 /// Parâmetros de amostragem de um token.
 #[derive(Debug, Clone, PartialEq)]
@@ -16,6 +19,10 @@ pub struct SamplingParams {
     pub min_p: f32,
     /// Penalidade aplicada a tokens já presentes no contexto (`1.0` desativa).
     pub repetition_penalty: f32,
+    /// Penalidade proporcional à frequência do token na janela recente (soma).
+    pub frequency_penalty: f32,
+    /// Penalidade fixa para tokens já presentes na janela recente (soma).
+    pub presence_penalty: f32,
     /// Quantidade de tokens recentes considerados pela penalidade.
     pub repeat_last_n: usize,
     /// Semente do gerador pseudoaleatório.
@@ -30,6 +37,8 @@ impl Default for SamplingParams {
             top_p: 0.95,
             min_p: 0.0,
             repetition_penalty: 1.1,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
             repeat_last_n: 64,
             seed: 42,
         }
@@ -46,6 +55,8 @@ impl SamplingParams {
             top_p: 1.0,
             min_p: 0.0,
             repetition_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
             repeat_last_n: 0,
             seed: 0,
         }
@@ -78,6 +89,11 @@ impl SamplingParams {
                 "repetition_penalty precisa ser finito e > 0",
             ));
         }
+        if !self.frequency_penalty.is_finite() || !self.presence_penalty.is_finite() {
+            return Err(RuntimeError::InvalidSampling(
+                "frequency_penalty e presence_penalty precisam ser finitos",
+            ));
+        }
         Ok(())
     }
 }
@@ -102,33 +118,6 @@ impl GenerationConfig {
             sampling: SamplingParams::greedy(),
             eos_token,
         }
-    }
-}
-
-/// Gerador pseudoaleatório determinístico xorshift64*.
-struct Rng {
-    state: u64,
-}
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: seed ^ 0x9E37_79B9_7F4A_7C15,
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut value = self.state;
-        value ^= value >> 12;
-        value ^= value << 25;
-        value ^= value >> 27;
-        self.state = value;
-        value.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    /// Uniforme em `[0, 1)` com 53 bits de precisão.
-    fn next_f64(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
 }
 
@@ -179,14 +168,33 @@ impl Sampler {
             })
             .collect();
 
-        if self.params.repetition_penalty != 1.0 && self.params.repeat_last_n > 0 {
+        if self.params.repeat_last_n > 0
+            && (self.params.repetition_penalty != 1.0
+                || self.params.frequency_penalty != 0.0
+                || self.params.presence_penalty != 0.0)
+        {
             let start = context.len().saturating_sub(self.params.repeat_last_n);
-            for &token in &context[start..] {
-                if let Some(score) = scores.get_mut(token as usize) {
-                    if *score > 0.0 {
-                        *score /= self.params.repetition_penalty;
-                    } else {
-                        *score *= self.params.repetition_penalty;
+            let window = &context[start..];
+            if self.params.repetition_penalty != 1.0 {
+                for &token in window {
+                    if let Some(score) = scores.get_mut(token as usize) {
+                        if *score > 0.0 {
+                            *score /= self.params.repetition_penalty;
+                        } else {
+                            *score *= self.params.repetition_penalty;
+                        }
+                    }
+                }
+            }
+            if self.params.frequency_penalty != 0.0 || self.params.presence_penalty != 0.0 {
+                let mut counts: BTreeMap<u32, u32> = BTreeMap::new();
+                for &token in window {
+                    *counts.entry(token).or_insert(0) += 1;
+                }
+                for (token, count) in counts {
+                    if let Some(score) = scores.get_mut(token as usize) {
+                        *score -= self.params.frequency_penalty * count as f32
+                            + self.params.presence_penalty;
                     }
                 }
             }

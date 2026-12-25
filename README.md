@@ -17,7 +17,7 @@ com suporte planejado para Windows, Linux e Android.
 | `crates/lobster-core-cpu` | Backend CPU escalar, kernels AVX2/FMA (Q4_K/Q6_K × Q8_K) e pool próprio `SpinPool` |
 | `crates/lobster-llm-gguf` | Leitura GGUF: cabeçalho, metadados, índices e mmap |
 | `crates/lobster-llm-tokenizer` | Tokenizers SentencePiece e BPE GPT-2 a partir dos metadados GGUF |
-| `crates/lobster-llm-models` | Configuração, pesos, KV cache e forward Llama (denso/quantizado, incremental e prefill em lote) |
+| `crates/lobster-llm-models` | Configuração, pesos, KV cache e forward Llama/Qwen2 (denso/quantizado, incremental e prefill em lote) |
 | `crates/lobster-llm-runtime` | Carregamento, backend CPU, sessões, amostragem, templates de conversa e geração com streaming/cancelamento |
 | `crates/lobster-server` | Servidor HTTP local com API OpenAI-compatible (chat/completions, SSE streaming) |
 | `crates/lobster-cli` | CLI `lobster` (`inspect`, `bench`, `generate`, `chat`) |
@@ -53,13 +53,15 @@ serão criados quando houver necessidade concreta.
   via mmap (carga ~0,015–0,04 s, ~630 MB menos de RAM; o primeiro prefill
   absorve os page faults). Pendentes: NEON (validar em ARM) e layouts
   intercalados/repack. A Fase 5 (Android) foi adiada por decisão do usuário.
-- **Fase 6:** em andamento — runtime com amostragem (temperatura, top-k, top-p,
-  min-p, penalidade de repetição, seed determinística), streaming/cancelamento
-  por callback, EOS, templates de conversa (`RoleTags`/TinyLlama e `ChatMl`),
-  CLI `lobster generate`/`lobster chat` e `lobster-server` com API
-  OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, SSE streaming,
-  `/v1/models`, `/health`). Pendentes: sampling extra, templates Jinja
-  arbitrários, autenticação e Qwen.
+- **Fase 6:** concluída no escopo inicial — runtime com amostragem (temperatura,
+  top-k, top-p, min-p, penalidades de repetição/frequência/presença, seed),
+  `StopSequences`, streaming/cancelamento, EOS, templates de conversa
+  (`RoleTags`/TinyLlama e `ChatMl`), suporte inicial a Qwen2 (RoPE Neox + viés
+  Q/K/V, validado com modelo sintético), CLI `lobster generate`/`lobster chat`
+  e `lobster-server` OpenAI-compatible (`/v1/chat/completions`,
+  `/v1/completions`, SSE, `stop`, `/v1/models`, `/health`). Extensões futuras:
+  validação com GGUF Qwen real, `logprobs`, Jinja arbitrário, auth e limites no
+  servidor.
 
 Detalhes em [FASES.md](FASES.md).
 
