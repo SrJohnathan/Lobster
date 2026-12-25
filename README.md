@@ -6,6 +6,7 @@ com suporte planejado para Windows, Linux e Android.
 - Regras obrigatórias do repositório: [AGENTS.md](AGENTS.md)
 - Plano: [Plano Lobster - motor de inferência GGUF em Rust puro.md](Plano%20Lobster%20-%20motor%20de%20infer%C3%AAncia%20GGUF%20em%20Rust%20puro.md)
 - Acompanhamento das fases: [FASES.md](FASES.md)
+- Features futuras: [FUTURO.md](FUTURO.md)
 
 ## Estrutura do workspace
 

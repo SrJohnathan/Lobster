@@ -264,6 +264,8 @@ Escopo:
 
 ## Futuro — multimodal (mídias) e reuso do Core
 
+> Roadmap detalhado de features futuras: [FUTURO.md](FUTURO.md).
+
 - **Multimodal (`mtmd`/mídias):** fora do escopo atual; o Lobster é texto puro (GGUF + Llama). Suportar imagem/áudio/vídeo exigiria carregar `mmproj`/torres de visão ou áudio, pré-processamento de mídia, fusão de embeddings no prompt e operações adicionais no backend (convoluções, atenção sem KV cache etc.). Candidato a fase futura depois de Fase 6/7; `vendor/llama.cpp/tools/mtmd` fica apenas como referência de estudo.
 - **Reuso do Core em áudio/imagem:** `lobster-core-tensor`, `lobster-core-quant`, `lobster-core-backend` e `lobster-core-cpu` não dependem de GGUF, Llama ou tokenizer; tensores, quantização, contrato de backend e kernels são genéricos. Porém o contrato atual é focado em transformer LLM (`rope`, `attention` com layout de KV cache `[n_kv, capacity, head_dim]`, `swiglu`, `embedding`); para difusão/áudio/imagem seriam necessárias operações novas (conv2d, GroupNorm/LayerNorm, upsampling, FFT/resample), dtypes/quantizações adicionais e talvez separar operações genéricas das específicas de transformer. Não há estabilidade de API nem FFI publicada; a separação de crates é intencional para permitir esse reuso, mas exigirá refatoração do contrato quando o caso concreto existir.
 
