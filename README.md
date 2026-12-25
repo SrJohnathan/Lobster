@@ -1,12 +1,34 @@
 # Lobster
 
-Motor de computação tensorial e inferência de modelos GGUF escrito em Rust puro,
-com suporte planejado para Windows, Linux e Android.
+Motor independente de inferência de modelos GGUF e computação tensorial,
+desenvolvido em Rust. O projeto está em **alpha (0.1.0)** e prioriza a execução
+em CPU, a quantização e a separação entre operações tensoriais e modelos.
 
-- Regras obrigatórias do repositório: [AGENTS.md](AGENTS.md)
-- Plano: [Plano Lobster - motor de inferência GGUF em Rust puro.md](Plano%20Lobster%20-%20motor%20de%20infer%C3%AAncia%20GGUF%20em%20Rust%20puro.md)
-- Acompanhamento das fases: [FASES.md](FASES.md)
-- Features futuras: [FUTURO.md](FUTURO.md)
+O Lobster usa o llama.cpp e o ggml como referências para formatos e algoritmos.
+Sua arquitetura é própria e o runtime não depende desses projetos. A meta é
+oferecer um motor Rust para Windows, Linux e Android, com backends opcionais
+de GPU. A validação de cada plataforma ainda está em andamento.
+
+## Recursos
+
+- Leitura de GGUF por mmap e tokenização SentencePiece/BPE.
+- Inferência Llama e Qwen2, com suporte inicial ao Gemma 4 E2B denso.
+- Geração de texto, chat, amostragem e streaming.
+- Entrada visual inicial para Gemma 4 E2B e LLaVA 1.5 com mmproj compatível.
+- CPU com caminhos escalares e SIMD, incluindo AVX2/FMA e F16C quando disponíveis.
+- Backends opcionais Vulkan e WGPU, CLI e servidor HTTP compatível com a API OpenAI.
+
+Os formatos, arquiteturas e backends têm níveis diferentes de validação.
+Consulte [Gemma 4](docs/gemma4.md), [LLaVA](docs/llava.md) e
+[FASES.md](FASES.md) para limites e resultados.
+
+## Documentação
+
+- [Plano do projeto](Plano%20Lobster%20-%20motor%20de%20infer%C3%AAncia%20GGUF%20em%20Rust%20puro.md)
+- [Fases](FASES.md) e [recursos futuros](FUTURO.md)
+- [Desempenho em CPU](docs/roadmap-desempenho-cpu.md)
+- [Teste de afinidade no i5-13400F](docs/benchmark-afinidade-cpu.md)
+- [Regras de contribuição](AGENTS.md)
 
 ## Estrutura do workspace
 
@@ -20,7 +42,8 @@ com suporte planejado para Windows, Linux e Android.
 | `crates/lobster-core-wgpu` | Backend GPU WGPU (`wgpu 27`, Vulkan/DX12), com WGSL compilado pelo próprio WGPU |
 | `crates/lobster-llm-gguf` | Leitura GGUF: cabeçalho, metadados, índices e mmap |
 | `crates/lobster-llm-tokenizer` | Tokenizers SentencePiece e BPE GPT-2 a partir dos metadados GGUF |
-| `crates/lobster-llm-models` | Configuração, pesos, KV cache e forward Llama/Qwen2 (denso/quantizado, incremental e prefill em lote) |
+| `crates/lobster-llm-models` | Configuração, pesos, KV cache e forward Llama/Qwen2/Gemma 4 |
+| `crates/lobster-llm-vision` | Encoders visuais e projeção de embeddings |
 | `crates/lobster-llm-runtime` | Carregamento, seleção de backend (CPU padrão, Vulkan/WGPU opcionais), sessões, amostragem, templates de conversa e geração com streaming/cancelamento |
 | `crates/lobster-server` | Servidor HTTP local com API OpenAI-compatible (chat/completions, SSE streaming) |
 | `crates/lobster-cli` | CLI `lobster` (`inspect`, `bench`, `generate`, `chat`) |
@@ -28,63 +51,17 @@ com suporte planejado para Windows, Linux e Android.
 Crate planejado para fase seguinte (`lobster-ffi`) será criado quando houver
 necessidade concreta.
 
-## Status
+## Estado do projeto
 
-- **Fase 0:** concluída — workspace, crates iniciais e CI.
-- **Fase 1:** concluída no escopo SPM + BPE GPT-2 — leitor GGUF com
-  mmap/validação, CLI `inspect`, tokenizer SentencePiece e BPE (pré-tokenizadores
-  `gpt-2`, `llama3`, `qwen2` e aliases), com paridade validada contra vetores do
-  llama.cpp. Pré-tokenizadores BPE adicionais ficam como expansão futura.
-- **Fase 2:** concluída no escopo F32/F16 — Core tensorial (`F32`/`F16`),
-  contrato de backend, CPU escalar (mat_vec, RMSNorm, RoPE, atenção GQA,
-  SwiGLU, soma e embedding), modelos Llama com KV cache e runtime mínimo com
-  geração greedy. O forward é validado contra uma referência independente em
-  modelo sintético.
-- **Fase 3:** concluída — blocos quantizados com dequantização de referência,
-  tensores quantizados, kernels de `mat_vec` e `embedding` consumindo blocos
-  diretamente na CPU, carregamento de pesos quantizados no Llama e execução com
-  o TinyLlama real (`Q4_K_M`). A paridade foi validada contra o llama.cpp
-  compilado localmente (`llama-debug`/`llama-completion`): logits com
-  `rel_l2 = 0,0167` e `cosine = 0,99986`, top-1 e sequência greedy de 8 tokens
-  idênticos.
-- **Fase 4:** parcial — kernels AVX2/FMA para Q4_K/Q6_K × Q8_K com dispatch em
-  runtime, kernels bloqueados de 4 tokens no prefill, pool próprio `SpinPool`
-  (`--threads`), prefill em lote com atenção causal (chunks de 64 tokens),
-  comando `lobster bench` e benchmark registrado no TinyLlama Q4_K_M (4–6
-  threads: decode ~29,1–29,7 tok/s contra ~31,6–33,8 do llama.cpp; prefill
-  ~98,9–110,0 contra ~119–130 tok/s) e carga zero-copy dos pesos quantizados
-  via mmap (carga ~0,015–0,04 s, ~630 MB menos de RAM; o primeiro prefill
-  absorve os page faults). Pendentes: NEON (validar em ARM) e repack Q6_K_8
-  (o repack Q4_K 8×8 já está implementado e usa ~455 MB de RAM extra no
-  TinyLlama Q4_K_M). A Fase 5 (Android) foi adiada por decisão do usuário.
-- **Fase 6:** concluída no escopo inicial — runtime com amostragem (temperatura,
-  top-k, top-p, min-p, penalidades de repetição/frequência/presença, seed),
-  `StopSequences`, streaming/cancelamento, EOS, templates de conversa
-  (`RoleTags`/TinyLlama e `ChatMl`), suporte inicial a Qwen2 (RoPE Neox + viés
-  Q/K/V, validado com modelo sintético), CLI `lobster generate`/`lobster chat`
-  e `lobster-server` OpenAI-compatible (`/v1/chat/completions`,
-  `/v1/completions`, SSE, `stop`, `/v1/models`, `/health`). Extensões futuras:
-  validação com GGUF Qwen real, `logprobs`, Jinja arbitrário, auth e limites no
-  servidor.
-- **Fase 7:** concluída no escopo inicial e integrada como opção explícita —
-  backends GPU independentes `lobster-core-vulkan` (Vulkan 1.0 via `ash`,
-  SPIR-V gerado no build com `naga`, buffers `DEVICE_LOCAL` + staging) e
-  `lobster-core-wgpu` (`wgpu 27` em Vulkan/DX12), com o mesmo catálogo de 11
-  shaders WGSL, operações densas/quantizadas/atenção, validação de limites,
-  métricas por fase, cache LRU de pesos (orçamento padrão de 1 GiB), pool de
-  buffers temporários/staging, upload Vulkan em pipeline, plano de execução
-  residente nos dois backends (um submit por forward), KV cache persistente na
-  GPU e pré-carga em lote de pesos. O shader quantizado usa chunks de 32 valores
-  com leituras de 32 bits e `vec4<f32>`. CLI e servidor aceitam
-  `--backend cpu|vulkan|wgpu` (CPU continua padrão e fallback). Validados contra
-  o CPU e no TinyLlama real no RX 7600: os três backends produzem o mesmo
-  último token greedy; o Vulkan mede ~115/102 tok/s (prefill/decode) contra
-  ~75/33 do CPU em 4 threads, e o WGPU ~153/66 tok/s (a carga ~1,5 s inclui
-  upload dos pesos e warmup de pipelines); há variação conforme a carga do
-  ambiente. Notas em
-  [docs/notas-shaders-gpu.md](docs/notas-shaders-gpu.md).
+O workspace está em desenvolvimento ativo. O caminho CPU é a referência
+obrigatória. A paridade numérica e o desempenho são verificados por formato,
+modelo e backend. A comparação com llama.cpp depende da configuração e do
+hardware utilizados.
 
-Detalhes em [FASES.md](FASES.md).
+Há um experimento AVX-VNNI para produtos Q6_K × Q8_K. Ele fica desativado
+por padrão porque o microbenchmark local favoreceu AVX2. Para experimentá-lo,
+defina `LOBSTER_CPU_VNNI=1` antes de iniciar o processo. O fallback permanece
+ativo em CPUs sem suporte.
 
 ## Uso rápido
 
