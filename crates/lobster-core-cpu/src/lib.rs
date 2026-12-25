@@ -30,6 +30,7 @@ mod q8_cache;
 mod q8k;
 #[cfg(test)]
 mod q8k_ref;
+mod repack_budget;
 mod repack_cache;
 mod shared_ptr;
 #[cfg(target_arch = "x86_64")]
@@ -38,3 +39,4 @@ mod slice;
 mod validate;
 
 pub use cpu::{CpuBackend, RepackStats};
+pub use repack_budget::RepackStatus;

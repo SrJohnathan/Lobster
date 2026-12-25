@@ -140,20 +140,38 @@ Medição no TinyLlama Q8_0 (32 tokens de prefill, 6 threads):
 Os pesos originais ficam no mmap do GGUF (páginas de arquivo limpas, que o
 sistema pode recuperar sob pressão). A cópia repackada é memória privada
 comprometida, do mesmo tamanho dos pesos elegíveis (~1,1 GB no TinyLlama
-Q8_0; ~7 GB num 7B Q8_0; dezenas de GB num 35B). Para modelos grandes isso
-não é aceitável por padrão, então o repack respeita um orçamento:
+Q8_0; ~477 MB no TinyLlama Q4_K_M; ~1,1 GB no Gemma 4 E2B Q4_K_M; ~7 GB num
+7B Q8_0; dezenas de GB num 35B). Para modelos grandes isso não é aceitável
+por padrão, então **Q4_K e Q8_0 compartilham um único orçamento**:
 
 - padrão: metade da memória física disponível (`GlobalMemoryStatusEx` no
   Windows, `MemAvailable` do `/proc/meminfo` no Linux; 4 GiB se não for
   possível detectar);
-- `LOBSTER_Q8_0_REPACK_MAX_MB=<MiB>` sobrescreve o orçamento (`0` desliga o
-  repack sem desligar o caminho inteiro);
-- a decisão na carga é tudo-ou-nada: se o total de pesos Q8_0 elegíveis não
-  couber, nenhum peso é repackado (e o backend bloqueia repacks posteriores),
-  evitando encher a RAM pela metade. O prefill cai para o caminho por linha
-  (~45–50 tok/s no TinyLlama), mas não há cópia extra;
+- `LOBSTER_REPACK_MAX_MB=<MiB>` sobrescreve o orçamento (`0` desliga os
+  repacks sem desligar o caminho inteiro); `LOBSTER_Q8_0_REPACK_MAX_MB` é
+  aceito como alias legado. `LOBSTER_REPACK=0` desliga todos os repacks e
+  `LOBSTER_Q8_0_REPACK=0` desliga apenas o Q8_0;
+- a decisão na carga é tudo-ou-nada sobre o total elegível dos dois formatos:
+  se não couber, nenhum peso é repackado (e o backend bloqueia repacks
+  posteriores), evitando encher a RAM pela metade. O prefill cai para o
+  caminho por linha (~45–50 tok/s no TinyLlama Q8_0; ~96 tok/s no Q4_K_M),
+  mas não há cópia extra;
 - no Android/aarch64 o módulo `q8_0_int` (inteiro + repack) nem é compilado
   hoje: o caminho é exclusivo de `x86_64`, então o repack não pesa no Android.
+
+A carga registra a decisão em uma linha no stderr (e em [`RepackStats`], com
+`limit` e `status`):
+
+```
+repack: estado=ligado bytes_usados=1099071488 bytes_elegiveis=1099071488 limite=20479166464 motivo=todos_os_pesos_elegiveis
+```
+
+Estados/motivos: `ligado`/`todos_os_pesos_elegiveis`, `desligado` com
+`desligado_por_configuracao` (limite zero ou `LOBSTER_REPACK=0`),
+`orcamento_insuficiente` ou `sem_pesos_elegiveis`. Exemplos medidos no
+TinyLlama Q8_0: padrão 1.099 GB usados/limite ~20 GB; `LOBSTER_REPACK=0`
+(0 bytes, motivo desligado_por_configuracao); `LOBSTER_REPACK_MAX_MB=100`
+(0 bytes, elegíveis 1.099 GB, limite 100 MiB, motivo orcamento_insuficiente).
 
 Ideias para eliminar a cópia extra no futuro (não implementadas): trocar o
 armazenamento do tensor pelo layout repackado na carga (uma cópia só, sem
@@ -161,6 +179,30 @@ mmap para esses tensores) exige um marcador de layout no tensor e cuidado
 com fallback/GPU; no Linux, `madvise(MADV_DONTNEED)` nas faixas repackadas
 liberaria as páginas de arquivo, mas o Windows não tem equivalente direto e
 as páginas já são recuperáveis pelo sistema.
+
+## Preload do Gemma 4 na carga
+
+O caminho do Gemma 4 não chamava `preload_linear_weights`; o repack Q4_K
+acontecia sob demanda durante o primeiro prompt. Agora `Gemma4Model::preload_weights`
+pré-carrega os tensores lineares (embedding/output, `per_layer_model_proj`,
+`attn_q`, `attn_k`, `attn_v`, `attn_output`, `ffn_gate`, `ffn_up`, `ffn_down`,
+`inp_gate`, `proj`) e o runtime o chama em `Model::preload`.
+
+Medição intercalada no Gemma 4 E2B Q4_K_M (6 threads, KV F32, 5 rodadas,
+binário anterior x atual; o log mostra `repack: estado=ligado
+bytes_usados=1113882624 limite=~20 GB motivo=todos_os_pesos_elegiveis`):
+
+| Primeiro prompt | Antes (repack no prompt) | Depois (repack na carga) |
+| --- | ---: | ---: |
+| prompt 16, gen 8 | carga 0,150 s / prefill 2,054 s (7,79 tok/s) | carga 0,845 s / prefill 1,318 s (**12,14 tok/s**) |
+| prompt 64, gen 8 | carga 0,152 s / prefill 6,066 s (10,55 tok/s) | carga 0,848 s / prefill 5,295 s (**12,09 tok/s**) |
+
+O primeiro prompt ficou ~1,56× mais rápido (16 tokens) e ~1,15× mais rápido
+(64 tokens); o custo de repack (~0,7 s para 1,11 GB) saiu do prompt e foi para
+a carga. O tempo total até o primeiro token ficou praticamente igual
+(2,204 → 2,163 s em 16 tokens; 6,218 → 6,143 s em 64 tokens) porque o repack
+Q4_K é serial hoje; paralelizá-lo (como o repack Q8_0) é uma otimização
+futura que reduziria a carga.
 
 ## Paridade numérica e tolerância
 

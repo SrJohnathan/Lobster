@@ -32,11 +32,11 @@ impl Model {
         }
     }
 
-    // O caminho de referência Gemma mantém pesos mapeados e usa o backend sob demanda.
+    // Ambos os caminhos pré-carregam os pesos lineares no backend escolhido.
     pub(crate) fn preload(&self, backend: &dyn Backend) -> Result<(), ModelError> {
         match self {
             Self::Llama(model) => model.preload_weights(backend),
-            Self::Gemma4(_) => Ok(()),
+            Self::Gemma4(model) => model.preload_weights(backend),
         }
     }
 

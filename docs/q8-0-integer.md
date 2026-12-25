@@ -12,13 +12,19 @@ Variáveis de ambiente:
 - `LOBSTER_Q8_0_INTEGER=0`: desliga o caminho inteiro e usa o kernel F32
   anterior (ativações sem quantização, logits exatos em relação ao peso
   decodificado).
-- `LOBSTER_Q8_0_REPACK=0`: desliga a cópia repackada 8×8 e usa o produto
-  inteiro por linha; economiza a cópia dos pesos em RAM, mas o prefill cai
-  para o caminho token a token.
-- `LOBSTER_Q8_0_REPACK_MAX_MB=<MiB>`: orçamento da cópia repackada em RAM.
-  O padrão é metade da memória física disponível; `0` desliga o repack sem
-  desligar o caminho inteiro. A decisão na carga é tudo-ou-nada: se o total
-  de pesos Q8_0 elegíveis não couber, nenhum é repackado.
+- `LOBSTER_Q8_0_REPACK=0`: desliga a cópia repackada 8×8 do Q8_0 e usa o
+  produto inteiro por linha; economiza a cópia dos pesos em RAM, mas o
+  prefill cai para o caminho token a token.
+- `LOBSTER_REPACK_MAX_MB=<MiB>`: orçamento **único** de memória para os
+  repacks Q4_K e Q8_0 somados. O padrão é metade da memória física
+  disponível; `0` desliga todos os repacks. `LOBSTER_Q8_0_REPACK_MAX_MB` é
+  aceito como alias legado. `LOBSTER_REPACK=0` também desliga todos. A
+  decisão na carga é tudo-ou-nada: se o total elegível dos dois formatos não
+  couber, nenhum peso é repackado e repacks tardios ficam bloqueados. A carga
+  registra no stderr: `repack: estado=... bytes_usados=... bytes_elegiveis=...
+  limite=... motivo=...` (e `CpuBackend::repack_stats()` expõe `bytes`,
+  `limit` e `status`; `CpuBackend::with_repack_limit` permite fixar o
+  orçamento).
 - `LOBSTER_Q8_0_VNNI=0`: desliga o uso de AVX-VNNI (mantém AVX2/FMA).
 
 ## Componentes
@@ -39,6 +45,8 @@ Variáveis de ambiente:
   único job).
 - `memory.rs`: detecção de memória física disponível (`GlobalMemoryStatusEx`
   no Windows, `MemAvailable` no Linux) para dimensionar o orçamento.
+- `repack_budget.rs`: orçamento único (limite, uso, bloqueio e relatório da
+  carga) compartilhado pelos caches Q4_K e Q8_0.
 
 O produto de 4 tokens é usado no prefill (`mat_mul`) e o de 1 token no decode
 (`mat_vec`/`mat_vec_group`); tokens restantes de um lote usam o produto por

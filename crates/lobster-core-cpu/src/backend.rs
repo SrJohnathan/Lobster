@@ -8,6 +8,7 @@ use crate::cpu::{CpuBackend, attention_parallel_worth, parallel_worth};
 use crate::ops;
 use crate::ops_quant;
 use crate::ops_quant_embed;
+use crate::repack_budget::{RepackReport, RepackStatus};
 use crate::validate::{
     expect_dense, expect_finite, expect_output_shape, expect_positive, expect_rank,
     expect_same_shape, expect_shape,
@@ -310,31 +311,61 @@ impl Backend for CpuBackend {
     }
 
     fn preload_linear_weights(&self, weights: &[&Tensor]) -> Result<(), BackendError> {
+        let budget = self.repack_budget();
+        let mut eligible = 0usize;
+        let mut missing = 0usize;
         for weight in weights {
-            // O repack é opcional: formas inelegíveis continuam no caminho
-            // original sem erro.
-            let _ = self.repacked_q4k(weight);
+            if let Some(bytes) = self.repacked_q4k_bytes(weight) {
+                eligible = eligible.saturating_add(bytes);
+                if !self.repacked_q4k_cached(weight) {
+                    missing = missing.saturating_add(bytes);
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if let Some(bytes) = self.q8_0_repack_bytes(weight) {
+                eligible = eligible.saturating_add(bytes);
+                if !self.q8_0_repack_cached(weight) {
+                    missing = missing.saturating_add(bytes);
+                }
+            }
         }
-        // Q8_0 elegível é repackado aqui para sair do primeiro prefill. A
-        // decisão é tudo-ou-nada pelo orçamento de memória: se o total não
-        // couber, todos os pesos seguem no produto inteiro por linha, sem
-        // cópia extra.
-        #[cfg(target_arch = "x86_64")]
-        {
-            let mut total = 0usize;
+        let limit = budget.limit();
+        let status = if limit == 0 || budget.is_denied() {
+            RepackStatus::Disabled
+        } else if eligible == 0 {
+            RepackStatus::NothingEligible
+        } else if missing > budget.available() {
+            RepackStatus::OverBudget
+        } else {
+            RepackStatus::Enabled
+        };
+        if status == RepackStatus::Enabled {
             for weight in weights {
-                if let Some(bytes) = self.q8_0_repack_bytes(weight) {
-                    total = total.saturating_add(bytes);
-                }
+                // O repack é opcional: formas inelegíveis seguem no caminho
+                // original sem erro.
+                let _ = self.repacked_q4k(weight);
+                #[cfg(target_arch = "x86_64")]
+                let _ = self.q8_0_packed(weight);
             }
-            if self.q8_0_repack_fits(total) {
-                for weight in weights {
-                    let _ = self.q8_0_packed(weight);
-                }
-            } else {
-                self.q8_0_deny_repack();
-            }
+        } else if matches!(status, RepackStatus::Disabled | RepackStatus::OverBudget) {
+            // Decisão tudo-ou-nada: bloqueia repacks tardios para não encher a
+            // RAM pela metade.
+            budget.deny();
         }
+        let report = RepackReport {
+            status,
+            eligible_bytes: eligible,
+            used_bytes: budget.used(),
+        };
+        budget.set_report(report);
+        eprintln!(
+            "repack: estado={} bytes_usados={} bytes_elegiveis={} limite={} motivo={}",
+            status.as_str(),
+            report.used_bytes,
+            report.eligible_bytes,
+            limit,
+            status.reason()
+        );
         Ok(())
     }
 

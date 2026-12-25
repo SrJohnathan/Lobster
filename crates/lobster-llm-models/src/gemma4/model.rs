@@ -167,6 +167,61 @@ impl Gemma4Model {
         Gemma4Cache::new(&self.config, capacity)
     }
 
+    /// Pré-carrega todos os pesos no backend, quando suportado.
+    ///
+    /// Inclui os tensores lineares consumidos por `mat_vec` para que o backend
+    /// CPU possa preparar repacks na carga em vez de no primeiro prompt.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de backend ao alocar ou preparar os pesos.
+    pub fn preload_weights(&self, backend: &dyn Backend) -> Result<(), ModelError> {
+        let mut weights: Vec<&Tensor> = Vec::new();
+        weights.push(&self.embedding);
+        if let Some(output) = &self.output {
+            weights.push(output);
+        }
+        weights.push(&self.per_projection);
+        for layer in &self.layers {
+            weights.push(&layer.norm);
+            weights.push(&layer.q);
+            if let Some(k) = &layer.k {
+                weights.push(k);
+            }
+            if let Some(v) = &layer.v {
+                weights.push(v);
+            }
+            weights.push(&layer.attention_out);
+            weights.push(&layer.gate);
+            weights.push(&layer.up);
+            weights.push(&layer.down);
+            weights.push(&layer.input_gate);
+            weights.push(&layer.projection);
+        }
+        backend.preload_weights(&weights)?;
+        // Apenas tensores consumidos por mat_vec/mat_mul entram no repack.
+        let mut linear: Vec<&Tensor> = Vec::with_capacity(self.layers.len() * 9 + 2);
+        linear.push(self.output.as_ref().unwrap_or(&self.embedding));
+        linear.push(&self.per_projection);
+        for layer in &self.layers {
+            linear.push(&layer.q);
+            if let Some(k) = &layer.k {
+                linear.push(k);
+            }
+            if let Some(v) = &layer.v {
+                linear.push(v);
+            }
+            linear.push(&layer.attention_out);
+            linear.push(&layer.gate);
+            linear.push(&layer.up);
+            linear.push(&layer.down);
+            linear.push(&layer.input_gate);
+            linear.push(&layer.projection);
+        }
+        backend.preload_linear_weights(&linear)?;
+        Ok(())
+    }
+
     /// Processa tokens causalmente e grava os logits do último token.
     ///
     /// Retorna erro para tokens, cache ou forma de saída incompatíveis.

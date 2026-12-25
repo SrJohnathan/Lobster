@@ -63,12 +63,15 @@ Em `x86_64` com AVX2/FMA, pesos Q8_0 usam por padrão o produto inteiro
 (ativações quantizadas em Q8_0, como o llama.cpp), com repack 8×8 preparado
 na carga e GEMM de 4 tokens no prefill; AVX-VNNI é usado quando disponível.
 Isso difere ~1,4% nos logits do caminho F32 exato e adiciona uma cópia
-privada dos pesos Q8_0 em RAM (metade da RAM disponível é o orçamento
-padrão; modelos grandes ficam sem repack automaticamente). Para voltar ao
-caminho F32 use `LOBSTER_Q8_0_INTEGER=0`; para desligar o repack use
-`LOBSTER_Q8_0_REPACK=0` ou `LOBSTER_Q8_0_REPACK_MAX_MB=0`; para ajustar o
-orçamento use `LOBSTER_Q8_0_REPACK_MAX_MB=<MiB>`; para desligar VNNI use
-`LOBSTER_Q8_0_VNNI=0`. O fallback permanece ativo em CPUs sem AVX2.
+privada dos pesos elegíveis em RAM. Q4_K e Q8_0 compartilham um orçamento
+único de repack (padrão: metade da RAM disponível; a carga registra no
+stderr estado, bytes usados, limite e motivo, e modelos grandes ficam sem
+repack automaticamente). Para voltar ao caminho F32 use
+`LOBSTER_Q8_0_INTEGER=0`; para desligar todos os repacks use
+`LOBSTER_REPACK=0` (ou `LOBSTER_REPACK_MAX_MB=0`); para desligar só o Q8_0
+use `LOBSTER_Q8_0_REPACK=0`; para ajustar o orçamento use
+`LOBSTER_REPACK_MAX_MB=<MiB>`; para desligar VNNI use `LOBSTER_Q8_0_VNNI=0`.
+O fallback permanece ativo em CPUs sem AVX2.
 Detalhes e medições (com llama.cpp compilado com AVX-VNNI) em
 [docs/q8-llama-gap.md](docs/q8-llama-gap.md) e
 [docs/q8-0-integer.md](docs/q8-0-integer.md).

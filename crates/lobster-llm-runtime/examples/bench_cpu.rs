@@ -302,9 +302,11 @@ fn main() {
     let preload_s = preload_start.elapsed().as_secs_f64();
     let repack = cpu.repack_stats();
     println!(
-        "preload_s={preload_s:.3} repack_pesos={} repack_ram_mb={:.1}",
+        "preload_s={preload_s:.3} repack_pesos={} repack_ram_mb={:.1} repack_limite_mb={:.1} repack_estado={:?}",
         repack.weights,
-        repack.bytes as f64 / (1024.0 * 1024.0)
+        repack.bytes as f64 / (1024.0 * 1024.0),
+        repack.limit as f64 / (1024.0 * 1024.0),
+        repack.status
     );
     let backend = TimingBackend::new(&cpu);
     let vocab = model.config().n_vocab;

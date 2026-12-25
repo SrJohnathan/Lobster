@@ -5,7 +5,7 @@
 //! ficam zeradas.
 
 use lobster_core_backend::Backend;
-use lobster_core_cpu::CpuBackend;
+use lobster_core_cpu::{CpuBackend, RepackStatus};
 use lobster_core_quant::q4_k;
 use lobster_core_tensor::{DType, Shape, Tensor};
 
@@ -175,4 +175,68 @@ fn preload_linear_prepara_pesos_e_saida_f16_funciona() {
         .map(|value| value.to_f32())
         .collect();
     assert_close(&converted, out_f32.as_f32().expect("F32"), 1e-2);
+    let stats = backend.repack_stats();
+    if repack_available() {
+        assert_eq!(stats.weights, 1);
+        assert_eq!(stats.bytes, rows * cols / 256 * 144);
+        assert!(stats.limit > 0);
+        assert_eq!(stats.status, RepackStatus::Enabled);
+    } else {
+        assert_eq!(stats.weights, 0);
+        assert_eq!(stats.bytes, 0);
+        assert_eq!(stats.status, RepackStatus::NothingEligible);
+    }
+}
+
+/// Peso Q8_0 `[rows, cols]` com bytes válidos (valores não importam ao repack).
+fn q8_0_weight(rows: usize, cols: usize) -> Tensor {
+    let bytes = vec![0u8; rows * cols / 32 * 34];
+    Tensor::from_quantized(DType::Q8_0, Shape::new(vec![rows, cols]), bytes).expect("peso Q8_0")
+}
+
+#[test]
+fn orcamento_unico_soma_q4_k_e_q8_0() {
+    if !repack_available() {
+        return;
+    }
+    let q4 = q4_k_weight(0x7909, 16, 256); // 2304 bytes repackados
+    let q8 = q8_0_weight(16, 64); // 1088 bytes repackados
+    let q4_bytes = 16 * 256 / 256 * 144;
+    let q8_bytes = 16 * 64 / 32 * 34;
+
+    // Cabe os dois: tudo-ou-nada ligado.
+    let fits = CpuBackend::with_repack_limit(1, q4_bytes + q8_bytes).expect("backend");
+    fits.preload_linear_weights(&[&q4, &q8]).expect("preload");
+    let stats = fits.repack_stats();
+    assert_eq!(stats.status, RepackStatus::Enabled);
+    assert_eq!(stats.weights, 2);
+    assert_eq!(stats.bytes, q4_bytes + q8_bytes);
+    assert_eq!(stats.limit, q4_bytes + q8_bytes);
+
+    // Só o Q4_K caberia, mas o orçamento é único: nada é repackado e o
+    // bloqueio impede repacks tardios durante a inferência.
+    let tight = CpuBackend::with_repack_limit(1, q4_bytes).expect("backend");
+    tight.preload_linear_weights(&[&q4, &q8]).expect("preload");
+    let stats = tight.repack_stats();
+    assert_eq!(stats.status, RepackStatus::OverBudget);
+    assert_eq!(stats.weights, 0);
+    assert_eq!(stats.bytes, 0);
+    let input = Tensor::from_f32(Shape::new(vec![256]), values(0x7A0A, 256)).expect("entrada");
+    let mut out = Tensor::zeros_f32(Shape::new(vec![16])).expect("saída");
+    tight.mat_vec(&q4, &input, &mut out).expect("mat_vec");
+    assert!(out.as_f32().expect("F32").iter().all(|v| v.is_finite()));
+    assert_eq!(tight.repack_stats().weights, 0);
+
+    // Limite zero desliga o repack.
+    let off = CpuBackend::with_repack_limit(1, 0).expect("backend");
+    off.preload_linear_weights(&[&q4]).expect("preload");
+    let stats = off.repack_stats();
+    assert_eq!(stats.status, RepackStatus::Disabled);
+    assert_eq!(stats.weights, 0);
+    assert_eq!(stats.bytes, 0);
+
+    // Sem pesos elegíveis o estado é NothingEligible.
+    let empty = CpuBackend::with_repack_limit(1, 1 << 20).expect("backend");
+    empty.preload_linear_weights(&[]).expect("preload");
+    assert_eq!(empty.repack_stats().status, RepackStatus::NothingEligible);
 }

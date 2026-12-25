@@ -1,7 +1,6 @@
 //! Quantização e execução Q8_0 × Q8_0 com ativações quantizadas.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lobster_core_backend::BackendError;
@@ -11,6 +10,7 @@ use lobster_core_tensor::{F16, Tensor};
 use crate::cpu::CpuBackend;
 use crate::ops_quant::{QuantMatrix, activations};
 use crate::pool::SpinPool;
+use crate::repack_budget::RepackBudget;
 use crate::shared_ptr::SharedPtr;
 
 #[path = "q8_0_kernel.rs"]
@@ -69,29 +69,21 @@ struct Entry {
     blocks: Arc<Vec<Block>>,
 }
 
-/// Pesos repackados em cache e total de bytes comprometidos por eles.
-#[derive(Default)]
-struct PackedCache {
-    weights: HashMap<u64, Arc<Packed>>,
-    bytes: usize,
-}
-
 /// Cache de uma ativação Q8_0, compartilhado entre projeções.
 pub(super) struct Cache {
     enabled: bool,
     repack_enabled: bool,
-    repack_denied: AtomicBool,
-    budget: usize,
+    budget: Arc<RepackBudget>,
     entry: Mutex<Option<Entry>>,
-    packed: Mutex<PackedCache>,
+    packed: Mutex<HashMap<u64, Arc<Packed>>>,
 }
 
 impl Cache {
     /// Cria o cache. O caminho inteiro é o padrão em `x86_64` com AVX2/FMA e
     /// pode ser desligado com `LOBSTER_Q8_0_INTEGER=0`. O repack 8×8 exige
-    /// F16C, respeita um orçamento de memória ([`repack_budget`]) e pode ser
+    /// F16C, respeita o orçamento compartilhado ([`RepackBudget`]) e pode ser
     /// desligado com `LOBSTER_Q8_0_REPACK=0`.
-    pub(super) fn new() -> Self {
+    pub(super) fn new(budget: Arc<RepackBudget>) -> Self {
         let enabled = crate::simd_avx2::available()
             && std::env::var_os("LOBSTER_Q8_0_INTEGER").as_deref()
                 != Some(std::ffi::OsStr::new("0"));
@@ -99,18 +91,24 @@ impl Cache {
             && crate::simd_avx2::f16c_available()
             && std::env::var_os("LOBSTER_Q8_0_REPACK").as_deref()
                 != Some(std::ffi::OsStr::new("0"));
-        Self::with_budget(enabled, repack_enabled, repack_budget())
-    }
-
-    // Construtor com limites explícitos, usado pelos testes de orçamento.
-    fn with_budget(enabled: bool, repack_enabled: bool, budget: usize) -> Self {
         Self {
             enabled,
             repack_enabled,
-            repack_denied: AtomicBool::new(false),
             budget,
             entry: Mutex::new(None),
-            packed: Mutex::new(PackedCache::default()),
+            packed: Mutex::new(HashMap::new()),
+        }
+    }
+
+    // Construtor com orçamento próprio, usado pelos testes de limite.
+    #[cfg(test)]
+    fn with_budget(enabled: bool, repack_enabled: bool, limit: usize) -> Self {
+        Self {
+            enabled,
+            repack_enabled,
+            budget: Arc::new(RepackBudget::with_limit(limit)),
+            entry: Mutex::new(None),
+            packed: Mutex::new(HashMap::new()),
         }
     }
 
@@ -137,14 +135,32 @@ impl Cache {
             .checked_mul(q8_0::BLOCK_BYTES)
     }
 
-    /// Indica se o total de pesos elegíveis cabe no orçamento do repack.
+    /// Indica se o total de pesos elegíveis cabe no que resta do orçamento.
+    #[cfg(test)]
     pub(super) fn repack_fits(&self, total_bytes: usize) -> bool {
-        self.repack_enabled && total_bytes <= self.budget
+        self.repack_enabled && total_bytes <= self.budget.available()
     }
 
     /// Bloqueia qualquer repack posterior (decisão tudo-ou-nada da carga).
+    #[cfg(test)]
     pub(super) fn deny_repack(&self) {
-        self.repack_denied.store(true, Ordering::Relaxed);
+        self.budget.deny();
+    }
+
+    /// Indica se o peso já tem cópia repackada no cache.
+    pub(super) fn is_cached(&self, weight: &Tensor) -> bool {
+        self.packed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&weight.content_id())
+    }
+
+    /// Quantidade de pesos Q8_0 repackados no cache.
+    pub(super) fn weights_count(&self) -> usize {
+        self.packed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// Repack opcional por identidade do peso. Formas inelegíveis, pesos que
@@ -153,9 +169,6 @@ impl Cache {
     /// Com `pool`, a cópia inicial é preparada em paralelo pelos grupos de
     /// oito linhas; o resultado fica em cache pelo identificador do tensor.
     pub(super) fn packed(&self, weight: &Tensor, pool: Option<&SpinPool>) -> Option<Arc<Packed>> {
-        if self.repack_denied.load(Ordering::Relaxed) {
-            return None;
-        }
         let bytes = self.eligible_bytes(weight)?;
         let dims = weight.shape().dims();
         let key = weight.content_id();
@@ -163,15 +176,21 @@ impl Cache {
             .packed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(packed) = cache.weights.get(&key) {
+        if let Some(packed) = cache.get(&key) {
             return Some(Arc::clone(packed));
         }
-        if cache.bytes.saturating_add(bytes) > self.budget {
+        if !self.budget.try_reserve(bytes) {
             return None;
         }
-        let packed = Arc::new(Packed::new(weight.as_bytes()?, dims[0], dims[1], pool)?);
-        cache.bytes = cache.bytes.saturating_add(bytes);
-        cache.weights.insert(key, Arc::clone(&packed));
+        let Some(packed) = weight
+            .as_bytes()
+            .and_then(|data| Packed::new(data, dims[0], dims[1], pool))
+        else {
+            self.budget.release(bytes);
+            return None;
+        };
+        let packed = Arc::new(packed);
+        cache.insert(key, Arc::clone(&packed));
         Some(packed)
     }
 
@@ -215,26 +234,6 @@ impl Cache {
         });
         Some(blocks)
     }
-}
-
-/// Orçamento para a cópia repackada dos pesos Q8_0, em bytes.
-///
-/// A cópia repackada é memória privada comprometida; os pesos originais
-/// continuam no mmap do arquivo (páginas de arquivo recuperáveis pelo
-/// sistema). Para não comprometer modelos grandes, o padrão é metade da
-/// memória física disponível (4 GiB se não for possível detectá-la).
-/// `LOBSTER_Q8_0_REPACK_MAX_MB` sobrescreve o valor em MiB; `0` desliga o
-/// repack sem desligar o caminho inteiro.
-fn repack_budget() -> usize {
-    if let Some(mib) = std::env::var("LOBSTER_Q8_0_REPACK_MAX_MB")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-    {
-        return usize::try_from(mib.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
-    }
-    let fallback = 8u64 * 1024 * 1024 * 1024;
-    let available = crate::memory::available_bytes().unwrap_or(fallback);
-    usize::try_from(available / 2).unwrap_or(usize::MAX)
 }
 
 /// Executa produto com saída `[batch, rows]` ou vetor de linhas para batch 1.
