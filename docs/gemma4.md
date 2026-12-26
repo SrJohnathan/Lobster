@@ -32,7 +32,8 @@ O E2B Q4_K_M foi carregado com o mmproj F16 local. O prompt textual
 O executável multimodal de referência encerrou com erro no Windows após um aviso
 de inicialização do áudio, portanto a paridade numérica visual permanece pendente.
 
-O prefill Gemma usa `forward_batch` em chunks de até 64 tokens (GEMMs em lote);
+O prefill Gemma usa `forward_batch` em chunks de até 128 tokens (GEMMs em lote,
+configurável via `LOBSTER_PREFILL_CHUNK`);
 o decode é incremental, um token por vez. O cache mantém também o histórico
 das camadas locais e pode consumir memória significativa em contextos longos.
 Áudio Gemma 4, modelos MoE e variantes sem PLE ainda não estão implementados.
@@ -41,28 +42,29 @@ perfil visual `gemma4v`.
 
 ## Desempenho e perfil no CPU
 
-Benchmark no Gemma 4 E2B Q4_K_M (Windows, i5-13400F, 6 threads, afinidade
-`0x555`, prioridade alta, KV F32; 3 rodadas, contexto 1024, carga de fundo
-~32%). O llama.cpp (`0fd7adf`, AVX-VNNI, `--repack 1`, `-fa off`,
-`-ctk f32 -ctv f32`, `-ngl 0`) foi medido na mesma janela com `llama-bench`;
-o Lobster foi medido com `bench_gemma4` (3 rodadas por caso). As ferramentas
-usam tokens sintéticos diferentes (o llama-bench tem seed própria), então a
+Benchmark no Gemma 4 E2B Q4_K_M (Windows, i5-13400F, 6 threads P-core,
+afinidade `0x555`, prioridade alta, KV F32). O llama.cpp (`0fd7adf`,
+AVX-VNNI, `--repack 1`, `-fa off`, `-ctk f32 -ctv f32`, `-ngl 0`) foi medido
+com `llama-bench -p 512 -n 32 -r 2`; o Lobster com `bench_gemma4` e
+`bench_decode_tmp` (rodadas alternadas na mesma janela). As ferramentas usam
+tokens sintéticos diferentes (o llama-bench tem seed própria), então a
 comparação é aproximada.
 
-| Teste | Lobster antes (repack Q4_K) | Lobster agora | llama.cpp (mesma janela) | Razão agora |
-| --- | ---: | ---: | ---: | ---: |
-| prefill 16 | 70,56 tok/s | **99,25** | 172,99 | 0,57× |
-| prefill 64 | 76,73 tok/s | **124,37** | 413,33 | 0,30× |
-| prefill 512 | 75,79 tok/s | **120,94** | 565,08 | 0,21× |
-| decode 64 (após prompt 16) | 14,66 tok/s | **16,65** | 16,61 | 1,00× |
-| decode 64 (após prompt 512) | 13,97 tok/s | **15,71** | 16,02 | 0,98× |
+Janela de 26/12/2026 (máquina com carga de fundo variável; o decode usa a
+mediana de 7 rodadas alternadas e o prefill a mediana da mesma coleta):
 
-O decode ficou em paridade com o llama.cpp (incluindo contexto 512) e o
-prefill ficou ~1,4–1,6× mais rápido que antes (99/124/121 contra 71/77/76
-tok/s), mas ainda atrás do llama.cpp, que usa GEMMs maiores (mais tokens por
-tile) e aproveita melhor o lote. Números absolutos de llama.cpp variam entre
-janelas (a coleta anterior tinha 101,52/261,15/428,24 tok/s de prefill e
-15,24/14,23 de decode); compare apenas medições da mesma janela.
+| Teste | Lobster | llama.cpp | Razão |
+| --- | ---: | ---: | ---: |
+| prefill 512 | **~615 tok/s** (mediana 832 ms) | 392,9 tok/s | 1,57× |
+| decode 32 (após prompt 512) | **~17–18,3 tok/s** | 15,76 tok/s | ~1,10–1,16× |
+
+Em janelas mais silenciosas o Lobster já mediu ~700 tok/s de prefill e
+~18,3 tok/s de decode (A/B interno: 1751 ms contra 1796 ms para 32 tokens,
+mediana de 3 rodadas). Números absolutos de llama.cpp variam entre janelas
+(uma coleta anterior tinha 565 tok/s de prefill e 16,0 de decode); compare
+apenas medições da mesma janela. O decode está próximo do teto de banda de
+memória do host (~30 GB/s com 6 threads; o decode lê ~1,35 GB de pesos por
+token, o que dá um piso de ~45 ms/token ≈ 22 tok/s).
 
 O último token greedy dos prompts sintéticos ficou idêntico entre repack
 Q6_K ligado/desligado, VNNI Q4_K/Q6_K ligado/desligado e caminho bruto sem
@@ -92,7 +94,7 @@ geração 1).
 
 ### Otimizações aplicadas
 
-1. **Prefill em lote**: `Gemma4Model::forward_batch` processa chunks de até 64
+1. **Prefill em lote**: `Gemma4Model::forward_batch` processa chunks de até 128
    tokens com `mat_mul` (GEMM) para todos os produtos lineares, normas/RoPE/
    GELU por token e `attention_batch_windowed` sobre o cache KV contíguo.
 2. **`mat_vec` denso F32/F16 em AVX2 + pool** (`dense_vec.rs`, limiar de 200
@@ -118,41 +120,70 @@ geração 1).
    runtime); o Q6_K repackado é preparado na carga/preload junto com Q4_K e
    Q8_0 no orçamento único de memória. O decode mantém Q4_K repackado e Q6_K
    bruto, que foi medido mais rápido para um token (ver A/B acima).
+7. **Poda de camadas KV compartilhadas no prefill**: camadas que reutilizam o
+   KV de uma camada de origem pulam o recálculo de K/V no `forward_batch`,
+   como no llama.cpp.
+8. **Atenção de decode dividida por posições** (`attention_split.rs`): no
+   decode MQA/GQA, cada worker processa uma faixa de posições KV para todas as
+   cabeças do grupo, carregando cada linha de K/V uma única vez; a atenção de
+   decode caiu de ~3,1 para ~1,9 ms/token.
+9. **Projeções de decode agrupadas** (`mat_vec_group`): `q+k+v` (camadas com
+   KV próprio) e `gate+up` (FFN) saem em um único despacho do pool por
+   camada, reduzindo barreira e relendo a entrada uma vez.
+10. **Softcap de logits vetorizado** (`simd/softcap.rs`): `cap * tanh(v/cap)`
+    sobre os 262 mil logits usa `exp` AVX2 + série para `|x| < 0,25`, com erro
+    absoluto < 1e-6 contra a referência escalar.
+11. **Pesos PLE compactados em F16**: `per_layer_model_proj` (BF16 no GGUF) e
+    `inp_gate`/`proj` (F32 no GGUF, mas valores BF16-exatos) são guardados em
+    F16 quando todos os valores são finitos e cabem na faixa F16 (subnormais
+    erram no máximo 2^-25). Isso corta ~82 MB do tráfego por token (~1,4
+    ms/token no decode) e o `mat_mul` em lote ganhou um microkernel F16
+    bloqueado (`dense_batch_f16.rs`, 4 linhas × 2 tokens com `vcvtph2ps`) que
+    mantém o prefill ~10% mais rápido que os pesos F32.
 
 ### Perfil por operação (decode, 6 threads)
 
 Exemplo `bench_gemma4` (perfil opt-in com `LOBSTER_GEMMA4_PROFILE=1` ou
 `gemma4_profile_enable`; o `TimingBackend` mede as chamadas ao backend e os
 contadores do modelo medem a matemática própria). Valores aproximados por
-token em contexto curto (prompt 16, geração 64, 6 threads):
+token, prompt 512, geração 16, 6 threads, janela silenciosa:
 
 | Categoria | ms/token | Fração |
 | --- | ---: | ---: |
-| `mat_vec` Q4_K (182 chamadas, inclui o output `token_embd` de 226 MB) | ~43 | ~70% |
-| `mat_vec` Q6_K (24 chamadas) | ~8 | ~13% |
-| `mat_vec` F32 denso `inp_gate` + `proj` (70 chamadas) | ~4 | ~6% |
-| `mat_vec` F32 `per_layer_model_proj` (1 chamada, 55 MB) | ~1,8 | ~3% |
-| atenção (backend AVX2/paralela) | ~0,5 (ctx ~50) | <1% |
-| GELU | ~0,25 | <1% |
-| RoPE | ~0,02 | <0,1% |
-| RMSNorm | ~0,5 | <1% |
-| resto (argmax sobre 262 mil logits, softcap, cópias pequenas) | ~2–3 | ~4% |
+| `mat_vec_group` Q4_K (50 chamadas: `q+k+v` de 15 camadas + `gate+up` de 35) | ~22,6 | ~40% |
+| output `token_embd` Q4_K (1 chamada, 226 MB) | ~8,1 | ~14% |
+| `ffn_down` Q6_K (17 chamadas) | ~7,4 | ~13% |
+| `ffn_down` Q4_K (18 chamadas) | ~5,6 | ~10% |
+| `attn_output` Q4_K (35 chamadas) | ~3,0 | ~5% |
+| `inp_gate` + `proj` F16 (70 chamadas) | ~2,0 | ~3,5% |
+| `attn_q` Q4_K (20 camadas sem KV próprio) | ~1,7 | ~3% |
+| atenção (backend AVX2 dividida por posições) | ~1,9 | ~3,4% |
+| `per_layer_model_proj` F16 (1 chamada, 27,5 MB) | ~0,9 | ~1,6% |
+| RMSNorm/GELU/RoPE/cópias | ~0,5 | <1% |
+| resto (argmax sobre 262 mil logits, softcap vetorizado) | ~1,5 | ~2,6% |
 
-Em contexto maior (prompt 256, decodificação em ~ctx 260), a atenção sobe para
-~2,3 ms/token (~3%) e o restante mantém as mesmas proporções. O output
-`token_embd` (226 MB de pesos Q4_K lidos por token) é ~15% do decode sozinho;
-os produtos lineares das camadas somam ~80%.
+Os produtos lineares das camadas somam ~75% do decode; o output `token_embd`
+(226 MB de pesos Q4_K lidos por token) é ~14% sozinho. As operações grandes
+rodam a ~26–28 GB/s, próximo do pico medido de ~30 GB/s com 6 threads.
+
+Em contexto maior, a atenção cresce com o comprimento da janela (camadas
+locais limitam a 512 posições; as globais leem todo o cache).
 
 ### Onde ainda há espaço
 
-1. **Prefill**: o `mat_mul` denso F32 é token-outer (relê o peso por token,
-   ~15% do prefill de 512 tokens); blocagem por linhas com 4 tokens reduziria
-   a leitura. Q4_K/Q6_K já usam VNNI e repack 8×8, mas os tiles de 4 tokens
-   ainda são menores que os do llama.cpp; o prefill segue ~2–5× atrás dele.
-2. **Decode**: o output `token_embd` (226 MB/token) domina a banda; os Q6_K
-   (24 chamadas/token) usam o kernel bruto AVX2 (o VNNI opt-in do Q6_K bruto
-   perdeu no microbenchmark) e o Q4_K ainda carrega um overhead de layout por
-   grupo de 8 linhas nos kernels de um token.
+O decode está próximo do teto de banda de memória do host: com ~1,35 GB de
+pesos lidos por token e ~30 GB/s de pico, o piso teórico é ~45 ms/token
+(~22 tok/s) e a medição atual fica em ~55 ms/token (~18 tok/s). As opções
+restantes são estruturais e cada uma exige avaliação própria:
+
+1. **KV cache em F16**: a atenção lê ~55 MB/token de KV F32; em F16 cairia
+   para ~27 MB (~1 ms/token), mas altera a numeração do cache e precisa de
+   validação de paridade numérica.
+2. **GEMV Q4_K com AVX-VNNI** (`vpdpbusd` no kernel de um token, hoje só o
+   GEMM usa VNNI): reduz instruções, mas o caminho já está limitado por
+   banda, não por computação.
+3. **Prefill**: já está ~1,6× à frente do llama.cpp; tiles maiores e o Q8
+   cache de ativações cobrem a maior parte do ganho restante.
 
 Reprodução:
 
