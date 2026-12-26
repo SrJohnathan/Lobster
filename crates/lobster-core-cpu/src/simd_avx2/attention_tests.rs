@@ -158,6 +158,59 @@ fn query_unica_usa_seq_len_completo() {
 }
 
 #[test]
+fn decode_paralelo_divide_posicoes_e_concorda_com_referencia() {
+    if !crate::simd_avx2::available() {
+        return;
+    }
+    let pool = SpinPool::new(3).expect("pool de teste");
+    // Casos do decode: grupo MQA e GQA, com e sem janela, incluindo
+    // posições suficientes para todas as threads do pool.
+    let cases = [
+        (8usize, 1usize, None),
+        (8usize, 1usize, Some(7usize)),
+        (4usize, 2usize, None),
+        (4usize, 2usize, Some(5usize)),
+    ];
+    for (n_heads, n_kv, window) in cases {
+        for head_dim in [3usize, 17, 64] {
+            let (capacity, start) = (12usize, 10usize);
+            let query = fixture(n_heads * head_dim, 0xa00 + head_dim as u64);
+            let keys = fixture(n_kv * capacity * head_dim, 0xb00 + head_dim as u64);
+            let values = fixture(n_kv * capacity * head_dim, 0xc00 + head_dim as u64);
+            let expected = reference(
+                &query, &keys, &values, 1, n_heads, n_kv, head_dim, capacity, start, window, 0.19,
+            );
+            let mut output = vec![0.0f32; expected.len()];
+            // SAFETY: AVX2/FMA detectados e os buffers cobrem as formas.
+            unsafe {
+                attention_pool_f32(
+                    &query,
+                    &keys,
+                    &values,
+                    &mut output,
+                    n_heads,
+                    n_kv,
+                    head_dim,
+                    capacity,
+                    start + 1,
+                    window,
+                    0.19,
+                    &pool,
+                );
+            }
+            for (index, (actual, reference)) in output.iter().zip(&expected).enumerate() {
+                let tolerance = 2e-5 * (1.0 + reference.abs());
+                assert!(
+                    (actual - reference).abs() <= tolerance,
+                    "heads={n_heads} kv={n_kv} window={window:?} head_dim={head_dim} \
+                     índice {index}: {actual} vs {reference}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn grupo_mqa_com_janela_concorda_com_referencia() {
     if !crate::simd_avx2::available() {
         return;

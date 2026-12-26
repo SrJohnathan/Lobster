@@ -7,6 +7,8 @@
 mod group;
 #[path = "attention_head.rs"]
 mod head;
+#[path = "attention_split.rs"]
+mod split;
 
 use group::{dispatch_group_task, supported as grouped_supported};
 use head::compute_task;
@@ -43,7 +45,7 @@ pub(crate) unsafe fn attention_batch_f32(
     let out = SharedPtr::new(output.as_mut_ptr());
     let (q_ptr, k_ptr, v_ptr) = (query.as_ptr(), keys.as_ptr(), values.as_ptr());
     let group = n_heads / n_kv;
-    if batch >= 2 && grouped_supported(group) {
+    if grouped_supported(group) {
         let max_len = start_position + batch;
         let mut scratch = vec![0.0f32; group * max_len];
         let score_ptr = scratch.as_mut_ptr();
@@ -124,6 +126,22 @@ pub(crate) unsafe fn attention_batch_pool_f32(
     let group = n_heads / n_kv;
     let grouped_tasks = batch * n_kv;
     let threads = pool.threads();
+    if batch == 1 && grouped_supported(group) && threads > 1 {
+        let seq_len = start_position + 1;
+        let first = window.map_or(0, |limit| seq_len.saturating_sub(limit));
+        let count = seq_len - first;
+        if count >= threads {
+            // SAFETY: AVX2/FMA confirmados pelo chamador; `group` é suportado e
+            // os slices cobrem as formas validadas.
+            unsafe {
+                split::attention_split_pool_f32(
+                    query, keys, values, output, n_heads, n_kv, head_dim, capacity, first, count,
+                    scale, pool,
+                );
+            }
+            return;
+        }
+    }
     if batch >= 2 && grouped_supported(group) && grouped_tasks >= threads {
         let worker_len = group * max_len;
         let mut scratch = vec![0.0f32; threads * worker_len];
