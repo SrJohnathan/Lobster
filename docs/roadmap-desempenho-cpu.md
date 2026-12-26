@@ -60,13 +60,17 @@ Arquivos alterados em `crates/lobster-core-cpu`:
 
 ### Decode (reduzir latência fixa e aproximar da banda máxima da RAM)
 
+> No Gemma 4 E2B o decode atingiu ~93% do pico de banda de memória (~28 GB/s
+> de ~30 GB/s medidos com 6 threads) e a otimização foi suspensa; ver a
+> decisão e as opções futuras em `docs/gemma4.md` ("Onde ainda há espaço").
+
 1. **Barreira lock-free (spin + atomic) no `SpinPool`** (`src/pool.rs`):
    - Eliminar `Mutex` + `Condvar` do caminho quente de `execute` (hoje há dezenas de travas de mutex por token ao longo dos ~111 despachos paralelos).
    - Manter fallback de espera em `Condvar` após `SPIN_DURATION` com protocolo livre de *lost wakeup* (`SeqCst`).
    - Status: **concluído** (`pool.rs`, `SPIN_DURATION = 100 µs`, validado com teste `acorda_workers_apos_dormirem_e_suporta_muitos_despachos`).
 2. **Fusão de Q/K/V e Gate/Up em um único despacho paralelo** + revisão de `PARALLEL_MIN_WORK`:
    - Hoje `attn_q`, `attn_k`, `attn_v` são 3 despachos separados, e `PARALLEL_MIN_WORK = 3_000_000` mantém as 44 matrizes `[2048, 256]` (`14,3 MB`, `~2,3%` dos bytes lineares) em 1 thread no decode.
-   - Status: planejado.
+   - Status: **concluído** (`mat_vec_group` no contrato `Backend` + `projection_group.rs`; o Gemma 4 agrupa `q+k+v` nas camadas com KV próprio e `gate+up` no FFN, ver `docs/gemma4.md`).
 3. **Prefetch de software (`_mm_prefetch`) e afinidade / contagem de threads no i5-13400F:**
    - Testar prefetch dos próximos blocos em Q4_K 8×8 e Q6_K; medir 4 vs 6 threads (P-cores vs E-cores).
    - Status: planejado.
@@ -75,7 +79,7 @@ Arquivos alterados em `crates/lobster-core-cpu`:
    - Status: planejado.
 5. **Atenção e SwiGLU com SIMD/paralelismo** (`src/ops_f32.rs`):
    - Hoje são 100% escalares e single-thread; importante sobretudo para ultrapassar o `llama.cpp` e em contextos maiores que 64.
-   - Status: planejado.
+   - Status: **concluído** (atenção AVX2 com janela e divisão por faixas de posições no decode — `attention.rs`/`attention_split.rs`; GELU/SwiGLU e softcap vetorizados em AVX2; ver `docs/gemma4.md`).
 
 ### Prefill (fechar o gap de ~32%)
 
@@ -93,7 +97,7 @@ Arquivos alterados em `crates/lobster-core-cpu`:
    - Status: planejado.
 5. **Dispatch opcional de AVX-VNNI (`vpdpbusd`) em runtime:**
    - Aproveitar `avxvnni` do i5-13400F no prefill compute-bound, preservando fallback AVX2/FMA e escalar.
-   - Status: planejado.
+   - Status: **concluído** (GEMM Q4_K 8×8 e Q6_K 8×8 com `vpdpbusd` por padrão no prefill, com seleção em runtime e fallback AVX2+FMA; ver `docs/gemma4.md`). O GEMV de um token (decode) permanece AVX2/FMA porque está limitado por banda, não por computação.
 
 ### Medição pós-implementação (F16C + `SpinPool` lock-free + `mat_mul` F32 direto)
 

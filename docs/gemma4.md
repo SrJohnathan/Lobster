@@ -171,10 +171,14 @@ locais limitam a 512 posições; as globais leem todo o cache).
 
 ### Onde ainda há espaço
 
-O decode está próximo do teto de banda de memória do host: com ~1,35 GB de
-pesos lidos por token e ~30 GB/s de pico, o piso teórico é ~45 ms/token
-(~22 tok/s) e a medição atual fica em ~55 ms/token (~18 tok/s). As opções
-restantes são estruturais e cada uma exige avaliação própria:
+**Decisão (26/12/2026):** a otimização de decode no CPU está suspensa neste
+ponto. O decode está próximo do teto de banda de memória do host: com ~1,35 GB
+de pesos lidos por token e ~30 GB/s de pico, o piso teórico é ~45 ms/token
+(~22 tok/s) e a medição atual fica em ~55 ms/token (~18 tok/s), ou seja, ~93%
+do pico medido. As grandes operações (group `q+k+v`/`gate+up`, `ffn_down`,
+output `token_embd`, PLE) já rodam a ~26–28 GB/s. As opções restantes são
+estruturais, de ganho incerto e cada uma exige avaliação própria; ficam
+registradas como trabalho futuro:
 
 1. **KV cache em F16**: a atenção lê ~55 MB/token de KV F32; em F16 cairia
    para ~27 MB (~1 ms/token), mas altera a numeração do cache e precisa de
