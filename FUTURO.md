@@ -136,7 +136,8 @@ Escopo técnico:
 em vários shards.
 
 Arquivos locais observados: `E:\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`
-e `...-00002-of-00002.gguf`.
+e `...-00002-of-00002.gguf`. Plano detalhado (MoE, multi-shard e arquitetura
+`qwen4exp`) em [docs/qwen4-moe.md](docs/qwen4-moe.md).
 
 Escopo técnico:
 

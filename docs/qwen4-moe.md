@@ -1,0 +1,368 @@
+# Plano — MoE, multi-shard e Qwen4 35B-A3B (`qwen4exp`)
+
+Este documento planeja o suporte a **MoE** e à arquitetura **Qwen4 35B-A3B**
+(`general.architecture = "qwen4exp"`) em dois eixos:
+
+- **Parte A — infraestrutura genérica:** leitura de GGUF em vários shards
+  (o modelo local tem duas partes), tipos quantizados que o modelo usa e uma
+  camada MoE reutilizável (roteador, top-k, especialistas selecionados e
+  especialista compartilhado).
+- **Parte B — arquitetura Qwen4:** bloco híbrido com 30 camadas de atenção
+  linear (delta net) e 10 camadas de atenção completa com índice QSA,
+  hyper-connections, embeddings PLE por n-grama e a tabela de 11,52 GB no
+  segundo shard.
+
+Fora do escopo inicial: camada MTP (`nextn`, bloco 40), multimodal, GPU,
+contexto nativo de 1M tokens, tools/thinking/mídia no template e kernels
+específicos de alto desempenho antes de medir o caminho correto.
+
+## Arquivos locais e referência
+
+| Item | Caminho | Tamanho |
+| --- | --- | ---: |
+| Shard 1 | `E:\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` | 23,66 GB |
+| Shard 2 | `E:\Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf` | 11,52 GB |
+| Total | | 35,18 GB (32,8 GiB) |
+| Referência | `vendor/llama.cpp` commit `0fd7adf` | — |
+| Fonte da arquitetura | `vendor/llama.cpp/src/models/qwen4exp.cpp`, `llama-memory-hybrid-idx.cpp` | — |
+| Binário de referência | `vendor/llama.cpp/build-bench-static/bin/llama-bench.exe` | — |
+
+O llama.cpp já implementa `qwen4exp` (esqueleto, hyper-connections, QSA,
+PLE, delta net e MTP) e serve de referência de comportamento; não entra no
+motor. A máquina tem 63,8 GB de RAM (37,5 GB livres na coleta dos dados).
+
+## Dados observados no GGUF
+
+### Metadados principais
+
+| Chave | Valor |
+| --- | --- |
+| `qwen4exp.block_count` | 41 (40 do tronco + 1 MTP) |
+| `qwen4exp.embedding_length` | 2048 |
+| `qwen4exp.attention.head_count` / `head_count_kv` | 16 / 2 |
+| `qwen4exp.attention.key_length` / `value_length` | 256 / 256 |
+| `qwen4exp.context_length` | 1 048 576 |
+| `qwen4exp.rope.freq_base` / `dimension_count` / `dimension_sections` | 10 000 000 / 64 / `[11, 11, 10, 0]` |
+| `qwen4exp.attention.recurrent_layers` | `[bool; 41]` — 30 lineares + 11 completas (inclui MTP) |
+| `qwen4exp.attention.compress_ratios` | `4` nas camadas completas, `0` nas lineares |
+| `qwen4exp.expert_count` / `expert_used_count` | 256 / 8 |
+| `qwen4exp.expert_feed_forward_length` / `expert_shared_feed_forward_length` | 512 / 512 |
+| `qwen4exp.ssm.conv_kernel` / `state_size` / `group_count` / `time_step_rank` / `inner_size` | 4 / 128 / 16 / 32 / 4096 |
+| `qwen4exp.hyper_connection.count` / `low_rank` | 4 / 256 |
+| `qwen4exp.attention.indexer.head_count` / `key_length` / `top_k` | 4 / 128 / 2048 |
+| `qwen4exp.ple.layers` / `ngram_size` / `heads_per_ngram` / `conv_kernel` | `[1]` / 3 / 8 / 4 |
+| `qwen4exp.embedding_length_per_layer_input` | 128 |
+| `qwen4exp.ple.layer_multipliers` | `[23703573157769, 20109073645365, 8052911324071]` |
+| `qwen4exp.ple.head_offsets` / `head_vocab_sizes` | 16 valores cada (faixas de ~10M linhas) |
+| `qwen4exp.nextn_predict_layers` | 1 |
+| `tokenizer.ggml.model` / `pre` | `gpt2` / `qwen4` |
+| `tokenizer.ggml.tokens` / `merges` | 248 320 / 247 587 |
+
+### Camadas e tensores
+
+- 912 tensores no total (911 no shard 1, 1 no shard 2).
+- **Camadas lineares (30):** `0, 1, 2, 4, 5, 6, … 38`. Tensores:
+  `attn_qkv_gate` Q8_0 `[2048, 12288]`, `ssm_beta_alpha` Q8_0 `[2048, 64]`,
+  `ssm_conv1d` F32 `[4, 8192]`, `ssm_a`/`ssm_dt` F32 `[32]`,
+  `ssm_norm` F32 `[128]`, `ssm_out` Q8_0 `[4096, 2048]`.
+- **Camadas completas (10):** `3, 7, 11, 15, 19, 23, 27, 31, 35, 39`.
+  Tensores: `attn_q` Q8_0 `[2048, 8192]` (Q e gate intercalados por cabeça),
+  `attn_k`/`attn_v` `[2048, 512]`, `attn_q_norm`/`attn_k_norm` F32 `[256]`,
+  `attn_output` Q8_0 `[4096, 2048]`, `indexer.q_proj` BF16 `[2048, 512]`,
+  `indexer.k_proj` BF16 `[2048, 128]`, `indexer.q_norm`/`k_norm` F32 `[128]`.
+- **MoE em todas as camadas:** `ffn_gate_inp` F32 `[2048, 256]`,
+  `ffn_gate_exps` `[2048, 512, 256]`, `ffn_up_exps` `[2048, 512, 256]`,
+  `ffn_down_exps` `[512, 2048, 256]`; especialista compartilhado:
+  `ffn_gate_inp_shexp` F32 `[2048]`, `ffn_gate_shexp`/`ffn_up_shexp`
+  Q8_0 `[2048, 512]`, `ffn_down_shexp` Q8_0 `[512, 2048]`.
+- **Hyper-connections em todas as camadas:** `hc_attn_norm`/`hc_ffn_norm`
+  F32 `[8192]`, `hc_attn_up`/`hc_ffn_up` Q8_0 `[256, 8192]`,
+  `hc_attn_down_inject`/`hc_ffn_down_inject` Q8_0 `[8192, 260]`
+  (256 de baixo rank + 4 de injeção, combinados). No topo:
+  `output_hc_norm` F32 `[8192]`, `output_hc_down` Q8_0 `[8192, 256]`,
+  `output_hc_up` Q8_0 `[256, 8192]`, `output` Q8_0 `[2048, 248320]`.
+- **PLE (só camada 1):** `ple_conv1d` F16 `[4, 8192]`,
+  `ple_key` BF16 `[2048, 8192]`, `ple_value` BF16 `[2048, 2048]`,
+  `ple_norm_conv`/`ple_norm_key`/`ple_norm_query` F32 `[8192]`.
+- **Tabela PLE (shard 2, sozinha):** `per_layer_token_embd.weight` IQ4_NL
+  `[128, 160003584]` (11,52 GB).
+- **MTP (bloco 40):** camada completa + MoE + `nextn.eh_proj`, `nextn.enorm`,
+  `nextn.hnorm`, `nextn.hc_head_norm`, `nextn.hc_head_down`, `nextn.hc_head_up`.
+- **Globais do shard 1:** `token_embd` Q5_K `[2048, 248320]` (0,35 GB),
+  `output` Q8_0 (0,54 GB).
+
+Tipos dos pesos dos especialistas por camada:
+
+| Camadas | `ffn_gate_exps` / `ffn_up_exps` | `ffn_down_exps` |
+| --- | --- | --- |
+| 0–7 | IQ4_XS | Q5_K |
+| 8–31 | Q4_K | Q5_K |
+| 32–39 | Q5_K | Q6_K |
+| 40 (MTP) | Q5_K | Q5_K |
+
+Bytes por tipo (shard 1): Q5_K 9,80 GB, Q4_K 7,25 GB, Q8_0 2,40 GB,
+IQ4_XS 2,28 GB, Q6_K 1,76 GB, F32 0,09 GB, BF16 0,07 GB, F16 <0,01 GB.
+Shard 2: IQ4_NL 11,52 GB. Os especialistas somam ~20,7 GB; a tabela PLE,
+11,52 GB.
+
+### Algoritmos (do `qwen4exp.cpp`)
+
+- **Hyper-connections:** 4 fluxos residuais `[2048, 4]` em vez de uma norma
+  de camada. `build_hc_mix` faz RMSNorm agrupada por fluxo com gama
+  `[2048, 4]`, projeta baixo rank 256 → SiLU → up 8192, gate sigmoide e média
+  dos 4 fluxos para gerar a entrada do bloco; `hc_*_down_inject` gera o
+  rank baixo e a injeção (escala 1/4). `build_hc_combine` usa
+  `2 * sigmoid(inject)` por fluxo para espalhar a saída do bloco. O topo usa
+  `output_hc_norm/down/up` em vez de `output_norm`.
+- **MoE:** roteador `ffn_gate_inp` gera logits por especialista; softmax,
+  top-8, gate; FFN SiLU dos 8 escolhidos; especialista compartilhado somado
+  com gate próprio `sigmoid(x · ffn_gate_inp_shexp)`. Só os 8 escolhidos
+  precisam ser lidos do arquivo mapeado.
+- **Atenção linear (delta net):** projeta Q/K/V/Z (Q8_0), beta/alpha
+  (`ssm_beta_alpha`), `beta = sigmoid`, `gate = -exp(ssm_a) * softplus(alpha + ssm_dt)`;
+  conv causal depthwise (kernel 4) com histórico por sequência + SiLU; L2
+  norm em Q/K; recorrência delta-net com estado `[128, 128]` por cabeça de
+  valor (32 cabeças de valor, 16 de chave); norma gated com `ssm_norm` e `z`;
+  projeção `ssm_out`.
+- **Atenção completa QSA:** GQA 16/2, cabeça 256; Q e gate intercalados por
+  cabeça em `attn_q`; RMSNorm em Q/K (`q_norm`/`k_norm`), IMRoPE com seções
+  `[11, 11, 10, 0]`; gate sigmoide por cabeça na saída da atenção; `attn_output`.
+- **Índice QSA (compressão 4):** para cada bloco de 4 células, a chave indexada
+  é a média das 4 chaves cruas, seguida de RMSNorm e RoPE na posição do
+  primeiro membro; a query do indexador (4 cabeças × 128) pontua os blocos
+  com soma das cabeças retificadas e escala `1/sqrt(128)`; mantém os
+  `top_k / 4 = 512` melhores blocos (2 048 células) mais a cauda incompleta;
+  a atenção real roda só nas células selecionadas.
+- **PLE (camada 1):** hash de n-grama no host:
+  `mixed = xor_{j=0..n-1} token[j] * layer_multipliers[j]`,
+  `linha = mixed % head_vocab_sizes[h] + head_offsets[h]` para n = 2 e 3,
+  8 cabeças por n, 16 no total; EOS (ou predecessor ausente) reinicia a
+  janela. Junta 16 linhas de 128 valores da tabela IQ4_NL e forma um vetor
+  2048. `ple_key` e `ple_value` (BF16) geram chave/valor; norma agrupada por
+  fluxo, produto escalar por fluxo → `sign(s) * sqrt(|s| / sqrt(2048))` →
+  sigmoide (gate); valor com gate de 1 fluxo repetido nos 4; norma agrupada
+  `ple_norm_conv`; conv causal depthwise dilatada (kernel 4, dilação 3,
+  histórico por sequência) + SiLU; soma ao residual HC da camada 1.
+- **Tokenizer:** pré-tokenizador `qwen35` do llama.cpp (`unicode_split_qwen35`)
+  e `ignore_merges = true` (se o texto já existe no vocabulário, não aplica
+  merges); `clean_spaces = false`.
+
+## Lacunas atuais no Lobster
+
+| Área | Estado atual | Falta para o Qwen4 |
+| --- | --- | --- |
+| GGUF multi-shard | `GgufFile::open` lê um arquivo; ignora `split.*` | abrir conjunto de shards, validar e indexar tensores de todos |
+| Tipos quantizados | motor usa Q4_0, Q4_K, Q6_K, Q8_0 + F32/F16; `lobster-core-quant` tem dequant de referência de Q5_K; BF16 convertido para F16 em pesos pequenos | Q5_K no carregador e kernels; dequant + kernels de IQ4_XS e IQ4_NL |
+| Tokenizer | pré `gpt2`, `llama3`, `qwen2`, `gemma4` | `qwen4`/`qwen35` + `ignore_merges` |
+| Modelos | Llama/Qwen2 densos e Gemma 4 denso | MoE, hyper-connections, PLE, delta net, QSA + indexer, IMRoPE por seções |
+| Cache | KV `[kv, capacidade, head_dim]` | estados recorrentes das 30 lineares, histórico de conv, cache do indexador e histórico do PLE |
+| Template | `RoleTags` e `ChatMl` | template Qwen4 (Jinja com tools/thinking/mídia) |
+
+## Arquitetura proposta
+
+### Parte A — infraestrutura genérica
+
+1. **Multi-shard em `lobster-llm-gguf`** (`split.rs`, ~200 linhas):
+   - Novo tipo `GgufSet` com `open(path)` que aceita o primeiro shard
+     (detecta `-0000i-of-0000N.gguf`) ou um arquivo único (comportamento atual
+     preservado por `GgufFile::open`).
+   - Lê `split.no`/`split.count`, deriva os nomes e abre cada shard; valida
+     `split.no` contínuo, `split.count` igual em todos e
+     `split.tensors.count` igual à soma dos tensores; rejeita nomes
+     duplicados.
+   - Mantém os `GgufFile` vivos (cada um com seu mmap) e expõe busca de tensor
+     por nome que devolve fatia `SharedBytes` + informação do tensor; soma
+     também bytes/tensores para `inspect`.
+   - Erros específicos: shard ausente, contagem divergente, metadados de split
+     inválidos, tensor duplicado. Testes com arquivos GGUF sintéticos pequenos
+     de 2 shards e casos de corrupção.
+2. **Quantização em `lobster-core-quant`:**
+   - `iq4_nl.rs` (32 valores/18 bytes, tabela `kvalues_iq4nl`) e `iq4_xs.rs`
+     (256 valores/136 bytes, escalas F16 + escalas 6 bits + nibbles), porte de
+     referência do `ggml-quants.c` (MIT), com teste de layout e vetores de
+     referência gerados do llama.cpp (fixtures pequenas versionadas).
+   - Q5_K já tem dequantização de referência; expor dequantização/consumo por
+     bloco para os kernels.
+3. **Carregador de pesos e kernels CPU:**
+   - `lobster-llm-models/src/weights.rs`: aceitar Q5_K (matrizes), IQ4_XS
+     (especialistas) e IQ4_NL (tabela PLE) como tensores quantizados;
+     manter BF16→F16 para os pesos BF16 pequenos (`ple_key`, `ple_value`,
+     `indexer.*`).
+   - `lobster-core-cpu`: começar com kernels escalares de referência para
+     Q5_K e IQ4_XS (GEMV e GEMM) e gather de linha IQ4_NL; reutilizar o
+     caminho Q8_K/cache e o repack Q4_K/Q6_K já existentes. Otimização SIMD
+     só depois de medir (Q5_K tem 9,8 GB; IQ4_XS é só especialistas).
+4. **MoE genérico em `lobster-llm-models/src/moe.rs`** (~200 linhas):
+   - Roteador (matriz F32 `[n_embd, n_expert]`), softmax, top-k (8),
+     renormalização conforme `build_moe_ffn`; teste contra implementação
+     escalar independente.
+   - Especialistas como tensor 3D `[n_embd, n_ff, n_expert]`: selecionar as
+     linhas do especialista escolhido direto no mmap e aplicar gate/up/SiLU/
+     down; especialista compartilhado com gate sigmoide.
+   - Sem cópia total dos 20,7 GB de especialistas; nenhum repack na carga.
+
+### Parte B — modelo `qwen4exp` em `lobster-llm-models/src/qwen4/`
+
+| Módulo | Responsabilidade (≈300 linhas cada) |
+| --- | --- |
+| `config.rs` | `Qwen4Config`: lê e valida todos os metadados (contagens > 0, arrays de 41, seções de RoPE, `compress_ratio` igual nas camadas QSA e divisor de `top_k`, faixas PLE sem sobreposição, `hc >= 2`, camada PLE linear); resumo `LlamaConfig` para o runtime |
+| `weights.rs` | Mapa de tensores dos dois shards, opcionais (`down_inject` combinado ou separado, `gate_up_exps` combinado), recusa dos tensores MTP por ora sem erro |
+| `hc.rs` | Hyper-connections: `mix` (norm agrupada, rank baixo, gate, média), `combine` (2·sigmoid), cabeça final (`output_hc_*`) |
+| `delta_net.rs` | Camada linear: projeções QKVZ/beta/alpha, conv com histórico, L2 norm, recorrência delta net com estado, norma gated, `ssm_out` |
+| `qsa.rs` | Camada completa: GQA com gate por cabeça, Q/K norm, IMRoPE, atenção causal; depois o indexador (pool de 4, top-512, seleção de células + cauda) |
+| `ple.rs` | Hash n-grama no host, gather IQ4_NL do shard 2, `ple_key`/`ple_value`, gate, norma agrupada, conv dilatada, histórico |
+| `cache.rs` | Cache híbrido: KV só nas 10 camadas completas, cache do indexador (chaves cruas + agrupadas), estados/conv das 30 lineares, histórico PLE e tokens anteriores para o hash |
+| `math.rs` | Softmax, RMSNorm agrupada, L2 norm, SiLU, sigmoide, softplus, conv causal/depthwise, IMRoPE (seções) |
+| `model.rs` | Forward token e em lote: embedding → HC inicial → camadas (PLE na 1, HC mix/atenção/HC combine, HC mix/FFN/HC combine) → cabeça HC final → `output` |
+
+Integrações:
+
+- `lobster-llm-runtime/src/model_dispatch.rs`: variantes `Model::Qwen4` /
+  `Cache::Qwen4`; `Runtime::open`/`open_with_backend` passam a usar
+  `GgufSet::open`; o carregamento em `inspect`/`bench`/`generate`/`chat`
+  aceita o primeiro shard.
+- `lobster-llm-tokenizer`: `PreTokenizer::Qwen35` (porte de
+  `unicode_split_qwen35`, MIT) para `pre = "qwen4"`/`"qwen35"` e opção
+  `ignore_merges` no BPE; testes com pares texto→ids conferidos no llama.cpp.
+- Template: fallback Qwen4 no estilo ChatML (`<|im_start|>role\n...<|im_end|>\n`,
+  `<think></think>` no assistente); Jinja completo com tools/thinking/mídia
+  fica para uma fase posterior.
+
+### Memória e desempenho esperados
+
+- **Arquivo:** 35,18 GB mapeados por mmap (23,66 + 11,52 GB), sem cópia. O
+  shard 2 só é tocado no gather PLE (16 linhas de 128 valores por token).
+- **Pesos ativos por token (estimativa):** ~3,0–3,5 GB — ~2,4 GB de pesos
+  não-especialistas (atenção/SSM/HC/shared/router/embedding/output) mais
+  ~0,7 GB dos 8/256 especialistas. O decode será limitado por banda de
+  memória; com os ~30 GB/s medidos neste host, o piso fica perto de
+  ~10 tok/s por token único. Medir antes de otimizar.
+- **KV cache por token:** ~40 KB/token nas 10 camadas completas (K+V F32,
+  2 cabeças × 256) + ~10 KB/token do indexador; estados recorrentes
+  ~60 MB fixos. Em contexto curto (4k–16k) é pequeno; 1M exigiria ~50 GB.
+  O plano limita o contexto inicial a um valor configurável (ex.: 16k) e
+  documenta a escala.
+- **RAM de carga:** nenhuma cópia dos 20,7 GB de especialistas. Repack de
+  Q5_K/IQ4_XS só se medido e em cache limitado (ex.: LRU por especialista),
+  nunca na carga.
+
+## Fases
+
+Cada fase termina com `cargo fmt --check`, clippy, testes e atualização deste
+documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
+(`#[ignore]` + variável com o caminho do primeiro shard).
+
+### Fase A0 — Multi-shard e inspeção (1–2 dias)
+
+- `split.rs` em `lobster-llm-gguf` + `GgufSet`; `lobster inspect` no shard 1
+  mostra 912 tensores, 41 blocos e os dois arquivos (tamanhos/offset base).
+- Testes sintéticos de 1 e 2 shards, metadados divergentes, shard ausente e
+  tensor duplicado.
+- Critério: abrir os dois arquivos reais, localizar `per_layer_token_embd` no
+  shard 2 e os demais no shard 1; `cargo test` do crate passa.
+
+### Fase A1 — IQ4_NL, IQ4_XS e Q5_K no motor (2–3 dias)
+
+- Porte de referência `iq4_nl.rs` e `iq4_xs.rs`; testes com vetores gerados do
+  llama.cpp e bordas de escala; Q5_K no carregador de pesos e kernels
+  escalares de referência (GEMV/GEMM) no CPU; gather de linha IQ4_NL.
+- Critério: dequantização idêntica à referência dentro da tolerância
+  documentada; `mat_vec`/`mat_mul` Q5_K e IQ4_XS iguais à referência escalar;
+  benchmark micro registrado.
+
+### Fase A2 — MoE genérico (1–2 dias)
+
+- `moe.rs`: roteador, top-k, especialista compartilhado, seleção de
+  especialistas no tensor 3D; testes sintéticos (n_expert pequeno, empates,
+  softmax) e comparação com fórmula independente.
+- Critério: saída igual à referência escalar para 256/8 com pesos sintéticos;
+  leitura seletiva comprovada (só 8 especialistas tocados).
+
+### Fase B1 — Config, hyper-connections e esqueleto (2–3 dias)
+
+- `qwen4/config.rs`, `weights.rs`, `hc.rs`, `math.rs`; forward de um bloco
+  denso sintético (embedding → HC mix → bloco identidade → HC combine →
+  cabeça HC final).
+- Critério: validação de metadados reais (rejeitar arquivos corrompidos em
+  testes); saída do bloco HC bate com implementação escalar independente;
+  `cargo test` sem o modelo real.
+
+### Fase B2 — Atenção completa e QSA (3–5 dias)
+
+- `qsa.rs`: primeiro atenção GQA densa (sem índice) com gate por cabeça,
+  Q/K norm, IMRoPE por seções e KV cache; depois indexador (pool de 4,
+  top-512 + cauda, seleção de células).
+- Critério: camada de atenção sintética igual à referência; depois com o
+  modelo real, logits/top-1 de uma camada completa isolada (ou do modelo
+  mínimo com camadas lineares trocadas) comparados ao llama.cpp.
+
+### Fase B3 — Delta net / atenção linear (4–6 dias)
+
+- `delta_net.rs`: projeções, beta/alpha, conv causal com histórico, L2 norm,
+  recorrência delta net, norma gated, `ssm_out`; estado e conv no cache.
+- Critério: uma camada sintética igual à fórmula de referência; prefill em
+  lote e decode incremental produzem a mesma saída para a mesma sequência;
+  estado persiste entre chamadas.
+
+### Fase B4 — PLE n-grama e shard 2 (2–3 dias)
+
+- `ple.rs`: hash de n-grama, gather IQ4_NL, key/value BF16, gate, norma,
+  conv dilatada com histórico; só linhas necessárias lidas do shard 2.
+- Critério: índices de hash iguais ao `llm_graph_input_qwen4exp_ple` do
+  llama.cpp para sequências de teste (incluindo EOS e início de sequência);
+  saída da camada PLE sintética igual à referência; medição de páginas
+  tocadas do shard 2.
+
+### Fase B5 — Integração runtime/CLI/tokenizer/template (2–3 dias)
+
+- `model_dispatch`, `Runtime::open` com `GgufSet`, tokenizer `qwen4`
+  (`qwen35` + `ignore_merges`), template fallback, prefill em lote (chunks),
+  decode incremental.
+- Critério: `lobster generate` no GGUF real gera o mesmo texto greedy que o
+  llama.cpp para prompts fixos curtos; `lobster inspect`/`bench` funcionam com
+  o primeiro shard.
+
+### Fase B6 — Paridade, benchmark e desempenho (contínuo)
+
+- Comparação com llama.cpp no mesmo binário/hardware (prompts fixos de 16/64
+  tokens, `temp 0`), tolerâncias de logits documentadas, perfil por operação,
+  benchmarks de prefill/decode/carga/RSS; atualizar `FASES.md`, `README.md`,
+  `FUTURO.md`.
+- Só depois: SIMD/repack de Q5_K/IQ4_XS, cache de especialistas, GPU, MTP
+  (`nextn`), contexto longo, template completo.
+
+## Testes e validação
+
+- **Unitários sintéticos:** cada módulo (HC, delta net, QSA, indexer, PLE,
+  MoE, sharding, IQ4) contra uma referência escalar escrita no teste, com
+  tolerância explícita e documentada.
+- **Integração real (opt-in):** carregar os dois shards, comparar último token
+  greedy e top-k de logits com o llama.cpp em prompts fixos; medir memória
+  residente e páginas do shard 2. Usar `llama-bench.exe` já compilado
+  (`-m <shard1> -p 16 -n 8 -t 4 -ngl 0`) como referência de desempenho;
+  confirmar primeiro que o llama.cpp carrega o split corretamente.
+- **Erros:** shard ausente/corrompido, tensor faltando, metadados PLE/HC
+  inválidos, tipos não suportados — sempre erro recuperável, sem panic.
+- **Benchmarks instáveis** não entram como teste obrigatório de CI.
+
+## Riscos e decisões
+
+- **Complexidade da arquitetura:** implementar por blocos e validar cada um
+  isoladamente; se a paridade final divergir, comparar tensores intermediários
+  com uma cópia de depuração do código de referência (ferramenta externa, não
+  faz parte do motor).
+- **Indexador QSA:** a seleção depende do cache agrupado; validar primeiro com
+  atenção densa e só então ativar a seleção. O llama.cpp usa operações
+  fundidas (HC, conv 2D, top-k mask) que não são necessárias para a paridade
+  numérica.
+- **PLE:** tabela de 11,52 GB só no shard 2; depende da Fase A0 e do gather
+  IQ4_NL; acessos aleatórios podem ficar dominados por I/O em disco frio —
+  medir com cache quente antes de conclusões.
+- **Q5_K/IQ4_XS:** o decode fica limitado por banda; medir antes de investir
+  em kernels vetorizados.
+- **Template:** Jinja completo (tools/thinking/mídia) é um subprojeto; o
+  fallback cobre chat de texto simples.
+- **Memória:** não repackar os 20,7 GB de especialistas na carga; nenhuma
+  cópia total do modelo.
+- **Regra do projeto:** nenhum código C/C++ no motor; `vendor/llama.cpp` serve
+  só como referência de formato, fórmula e benchmark.
