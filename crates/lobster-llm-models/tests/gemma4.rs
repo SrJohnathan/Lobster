@@ -108,6 +108,34 @@ fn causal_batch_matches_incremental_and_validates_cache() {
 }
 
 #[test]
+fn chunked_prefill_prunes_shared_kv_layers_without_changing_logits() {
+    let file = write_temp(&fixture());
+    let model = Gemma4Model::from_gguf(&GgufFile::open(file.path()).unwrap()).unwrap();
+    let backend = CpuBackend::default();
+    // Acima de GEMMA4_PREFILL_CHUNK (128): o primeiro lote não tem logits e
+    // deve pular as camadas de KV compartilhado; o segundo mantém tudo.
+    let tokens: Vec<u32> = (0..130).map(|i| ((i * 3 + 1) % 5) as u32).collect();
+    let mut a = model.new_cache(130).unwrap();
+    let mut b = model.new_cache(130).unwrap();
+    let mut la = Tensor::zeros_f32(Shape::new(vec![5])).unwrap();
+    let mut lb = Tensor::zeros_f32(Shape::new(vec![5])).unwrap();
+    model.forward(&backend, &tokens, &mut a, &mut la).unwrap();
+    for &token in &tokens {
+        model.forward(&backend, &[token], &mut b, &mut lb).unwrap();
+    }
+    assert_eq!(a.len(), tokens.len());
+    assert_eq!(b.len(), tokens.len());
+    let max_diff = la
+        .as_f32()
+        .unwrap()
+        .iter()
+        .zip(lb.as_f32().unwrap())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff < 1e-4, "diferença máxima {max_diff}");
+}
+
+#[test]
 fn media_embeddings_advance_the_same_causal_cache() {
     let file = write_temp(&fixture());
     let model = Gemma4Model::from_gguf(&GgufFile::open(file.path()).unwrap()).unwrap();

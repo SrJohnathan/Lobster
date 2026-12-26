@@ -129,6 +129,12 @@ impl Gemma4Model {
         let s = &c.summary;
         let batch = tokens.len();
         let start_position = cache.len();
+        // Número de tokens ainda ativos e posição/índice do primeiro deles.
+        // Camadas com KV compartilhado não escrevem no cache, então o sufixo
+        // compartilhado só precisa do último token quando há logits.
+        let mut active = batch;
+        let mut active_start = start_position;
+        let mut token_offset = 0usize;
         let embd = s.n_embd;
         let mut scratch = BatchScratch::new();
 
@@ -191,44 +197,62 @@ impl Gemma4Model {
             let q_dim = s.n_heads * dim;
             let kv_dim = s.n_kv_heads * dim;
             let ffn = spec.ffn;
+            let own_kv = spec.kv_source == i;
+
+            // A partir da primeira camada com KV compartilhado não há mais
+            // escritas no cache. Em lotes intermediários (sem logits) o sufixo
+            // é dispensável; no lote final só o último token pode influenciar
+            // os logits, então reduzo o estado ativo a ele.
+            if !own_kv {
+                if logits.is_none() {
+                    break;
+                }
+                if active > 1 {
+                    let last = (batch - 1) * embd;
+                    x = x[last..last + embd].to_vec();
+                    active = 1;
+                    active_start = start_position + batch - 1;
+                    token_offset = batch - 1;
+                }
+            }
 
             // Atenção: normas, projeções em lote, RoPE/norma por cabeça.
             rms_copy_into(
                 &mut scratch.norm,
                 &x,
-                batch,
+                active,
                 embd,
                 Some(&layer.norm),
                 s.rms_epsilon,
             )?;
-            let norm_t = scratch.norm.get(batch, embd)?;
-            let q_t = scratch.q.get(batch, q_dim)?;
+            let norm_t = scratch.norm.get(active, embd)?;
+            let q_t = scratch.q.get(active, q_dim)?;
             linear_into(backend, &layer.q, norm_t, q_t)?;
-            let q = scratch.q.get_f32_mut(batch, q_dim)?;
-            for t in 0..batch {
+            let q = scratch.q.get_f32_mut(active, q_dim)?;
+            for t in 0..active {
                 let row = &mut q[t * q_dim..(t + 1) * q_dim];
                 for head in row.chunks_exact_mut(dim) {
                     math::rms(head, Some(&layer.q_norm), s.rms_epsilon);
                 }
-                let (sin, cos) = rope_for(&rope_cache[t], spec.local);
+                let (sin, cos) = rope_for(&rope_cache[token_offset + t], spec.local);
                 math::rope(row, dim, sin, cos);
             }
-            if spec.kv_source == i {
+            if own_kv {
                 let k_weight = layer
                     .k
                     .as_ref()
                     .ok_or(ModelError::InvalidConfig("K ausente"))?;
-                let norm_t = scratch.norm.get(batch, embd)?;
-                let k_t = scratch.k.get(batch, kv_dim)?;
+                let norm_t = scratch.norm.get(active, embd)?;
+                let k_t = scratch.k.get(active, kv_dim)?;
                 linear_into(backend, k_weight, norm_t, k_t)?;
                 match &layer.v {
                     Some(weight) => {
-                        let v_t = scratch.v.get(batch, kv_dim)?;
+                        let v_t = scratch.v.get(active, kv_dim)?;
                         linear_into(backend, weight, norm_t, v_t)?;
                     }
                     None => {
-                        let k_values = scratch.k.get_f32(batch, kv_dim)?;
-                        let v_values = scratch.v.get_f32_mut(batch, kv_dim)?;
+                        let k_values = scratch.k.get_f32(active, kv_dim)?;
+                        let v_values = scratch.v.get_f32_mut(active, kv_dim)?;
                         v_values.copy_from_slice(k_values);
                     }
                 }
@@ -236,9 +260,9 @@ impl Gemma4Model {
                     .k_norm
                     .as_ref()
                     .ok_or(ModelError::InvalidConfig("K norm ausente"))?;
-                let k = scratch.k.get_f32_mut(batch, kv_dim)?;
-                let v = scratch.v.get_f32_mut(batch, kv_dim)?;
-                for t in 0..batch {
+                let k = scratch.k.get_f32_mut(active, kv_dim)?;
+                let v = scratch.v.get_f32_mut(active, kv_dim)?;
+                for t in 0..active {
                     let k_row = &mut k[t * kv_dim..(t + 1) * kv_dim];
                     let v_row = &mut v[t * kv_dim..(t + 1) * kv_dim];
                     for head in k_row.chunks_exact_mut(dim) {
@@ -247,31 +271,31 @@ impl Gemma4Model {
                     for head in v_row.chunks_exact_mut(dim) {
                         math::rms(head, None, s.rms_epsilon);
                     }
-                    let (sin, cos) = rope_for(&rope_cache[t], spec.local);
+                    let (sin, cos) = rope_for(&rope_cache[token_offset + t], spec.local);
                     math::rope(k_row, dim, sin, cos);
-                    cache.write(i, start_position + t, k_row, v_row, s.n_kv_heads, dim)?;
+                    cache.write(i, active_start + t, k_row, v_row, s.n_kv_heads, dim)?;
                 }
             }
-            let q_t = scratch.q.get(batch, q_dim)?;
-            q_t.reshape(Shape::new(vec![batch, s.n_heads, dim]))?;
-            let attn_t = scratch.attn.get(batch, q_dim)?;
-            attn_t.reshape(Shape::new(vec![batch, s.n_heads, dim]))?;
+            let q_t = scratch.q.get(active, q_dim)?;
+            q_t.reshape(Shape::new(vec![active, s.n_heads, dim]))?;
+            let attn_t = scratch.attn.get(active, q_dim)?;
+            attn_t.reshape(Shape::new(vec![active, s.n_heads, dim]))?;
             let window = spec.local.then_some(c.window);
             backend.attention_batch_windowed(
                 q_t,
                 cache.keys(spec.kv_source)?,
                 cache.values(spec.kv_source)?,
-                start_position,
+                active_start,
                 window,
                 1.0,
                 attn_t,
             )?;
-            q_t.reshape(Shape::new(vec![batch, q_dim]))?;
-            attn_t.reshape(Shape::new(vec![batch, q_dim]))?;
-            let attn_t = scratch.attn.get(batch, q_dim)?;
-            let projected_t = scratch.projected.get(batch, embd)?;
+            q_t.reshape(Shape::new(vec![active, q_dim]))?;
+            attn_t.reshape(Shape::new(vec![active, q_dim]))?;
+            let attn_t = scratch.attn.get(active, q_dim)?;
+            let projected_t = scratch.projected.get(active, embd)?;
             linear_into(backend, &layer.attention_out, attn_t, projected_t)?;
-            let projected = scratch.projected.get_f32_mut(batch, embd)?;
+            let projected = scratch.projected.get_f32_mut(active, embd)?;
             rms_rows(projected, embd, Some(&layer.attention_post), s.rms_epsilon);
             for (a, b) in x.iter_mut().zip(&*projected) {
                 *a += *b;
@@ -281,20 +305,20 @@ impl Gemma4Model {
             rms_copy_into(
                 &mut scratch.norm,
                 &x,
-                batch,
+                active,
                 embd,
                 Some(&layer.ffn_norm),
                 s.rms_epsilon,
             )?;
-            let norm_t = scratch.norm.get(batch, embd)?;
-            let gate_t = scratch.gate.get(batch, ffn)?;
+            let norm_t = scratch.norm.get(active, embd)?;
+            let gate_t = scratch.gate.get(active, ffn)?;
             linear_into(backend, &layer.gate, norm_t, gate_t)?;
-            let norm_t = scratch.norm.get(batch, embd)?;
-            let up_t = scratch.up.get(batch, ffn)?;
+            let norm_t = scratch.norm.get(active, embd)?;
+            let up_t = scratch.up.get(active, ffn)?;
             linear_into(backend, &layer.up, norm_t, up_t)?;
-            let gate = scratch.gate.get_f32(batch, ffn)?;
-            let up = scratch.up.get_f32(batch, ffn)?;
-            let activated = scratch.activated.get_f32_mut(batch, ffn)?;
+            let gate = scratch.gate.get_f32(active, ffn)?;
+            let up = scratch.up.get_f32(active, ffn)?;
+            let activated = scratch.activated.get_f32_mut(active, ffn)?;
             // Com `ffn` múltiplo de 32 cada token percorre os mesmos blocos
             // vetoriais em lote ou isolado, mantendo paridade bit a bit; para
             // larguras menores o caminho escalar depende do alinhamento por
@@ -303,7 +327,7 @@ impl Gemma4Model {
                 if ffn % 32 == 0 {
                     math::gelu_mul(gate, up, activated);
                 } else {
-                    for t in 0..batch {
+                    for t in 0..active {
                         let range = t * ffn..(t + 1) * ffn;
                         math::gelu_mul(
                             &gate[range.clone()],
@@ -313,35 +337,36 @@ impl Gemma4Model {
                     }
                 }
             });
-            let activated_t = scratch.activated.get(batch, ffn)?;
-            let down_t = scratch.projected.get(batch, embd)?;
+            let activated_t = scratch.activated.get(active, ffn)?;
+            let down_t = scratch.projected.get(active, embd)?;
             linear_into(backend, &layer.down, activated_t, down_t)?;
-            let down = scratch.projected.get_f32_mut(batch, embd)?;
+            let down = scratch.projected.get_f32_mut(active, embd)?;
             rms_rows(down, embd, Some(&layer.ffn_post), s.rms_epsilon);
             for (a, b) in x.iter_mut().zip(&*down) {
                 *a += *b;
             }
 
             // PLE por camada: gate sobre `x`, GELU com o PLE e projeção de volta.
-            scratch.norm.get_f32_mut(batch, embd)?.copy_from_slice(&x);
-            let norm_t = scratch.norm.get(batch, embd)?;
-            let gate_ple_t = scratch.gate_ple.get(batch, c.per_layer)?;
+            scratch.norm.get_f32_mut(active, embd)?.copy_from_slice(&x);
+            let norm_t = scratch.norm.get(active, embd)?;
+            let gate_ple_t = scratch.gate_ple.get(active, c.per_layer)?;
             profile::ple_gate(|| linear_into(backend, &layer.input_gate, norm_t, gate_ple_t))?;
             let per_layer = c.per_layer;
-            let gate_ple = scratch.gate_ple.get_f32(batch, per_layer)?;
-            let gated = scratch.gated.get_f32_mut(batch, per_layer)?;
+            let gate_ple = scratch.gate_ple.get_f32(active, per_layer)?;
+            let gated = scratch.gated.get_f32_mut(active, per_layer)?;
             let ple = scratch.ple.get_f32(batch, ple_width)?;
-            for t in 0..batch {
-                let start = t * ple_width + i * per_layer;
+            for t in 0..active {
+                let source = token_offset + t;
+                let start = source * ple_width + i * per_layer;
                 let out_range = t * per_layer..(t + 1) * per_layer;
                 let ple_row = &ple[start..start + per_layer];
                 let gate_row = &gate_ple[out_range.clone()];
                 profile::gelu_ple(|| math::gelu_mul(gate_row, ple_row, &mut gated[out_range]));
             }
-            let gated_t = scratch.gated.get(batch, per_layer)?;
-            let projected_t = scratch.projected.get(batch, embd)?;
+            let gated_t = scratch.gated.get(active, per_layer)?;
+            let projected_t = scratch.projected.get(active, embd)?;
             profile::ple_out(|| linear_into(backend, &layer.projection, gated_t, projected_t))?;
-            let projected = scratch.projected.get_f32_mut(batch, embd)?;
+            let projected = scratch.projected.get_f32_mut(active, embd)?;
             rms_rows(projected, embd, Some(&layer.post_norm), s.rms_epsilon);
             for (a, b) in x.iter_mut().zip(&*projected) {
                 *a = (*a + *b) * layer.scale;
@@ -350,7 +375,8 @@ impl Gemma4Model {
         cache.commit_batch(batch);
 
         if let Some(logits) = logits {
-            let mut last = x[(batch - 1) * embd..batch * embd].to_vec();
+            let last_row = (active - 1) * embd;
+            let mut last = x[last_row..last_row + embd].to_vec();
             math::rms(&mut last, Some(&self.output_norm), s.rms_epsilon);
             let input = Tensor::from_f32(Shape::new(vec![embd]), last)?;
             backend.mat_vec(
