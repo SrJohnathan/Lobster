@@ -94,6 +94,24 @@ pub enum GgufError {
         /// Alinhamento exigido.
         alignment: u64,
     },
+    /// Metadados `split.*` ausentes, inválidos ou incoerentes com o nome do arquivo.
+    InvalidSplitMetadata(&'static str),
+    /// Um shard esperado do conjunto dividido não foi encontrado no disco.
+    SplitShardNotFound {
+        /// Índice do shard ausente (a partir de zero).
+        index: u64,
+    },
+    /// Campo de shard divergente entre os arquivos ou com o total declarado.
+    SplitMismatch {
+        /// Campo comparado.
+        what: &'static str,
+        /// Valor esperado.
+        expected: u64,
+        /// Valor encontrado.
+        found: u64,
+    },
+    /// Tensor solicitado não existe no conjunto de arquivos.
+    TensorNotFound(String),
     /// Os dados do tensor ultrapassam a seção de dados do arquivo.
     TensorOutOfBounds {
         /// Nome do tensor.
@@ -172,6 +190,21 @@ impl fmt::Display for GgufError {
                 f,
                 "tensor '{name}': offset {offset} não é múltiplo do alinhamento {alignment}"
             ),
+            Self::InvalidSplitMetadata(reason) => {
+                write!(f, "divisão em shards inválida: {reason}")
+            }
+            Self::SplitShardNotFound { index } => {
+                write!(f, "shard {index} não encontrado")
+            }
+            Self::SplitMismatch {
+                what,
+                expected,
+                found,
+            } => write!(
+                f,
+                "shard divergente em {what}: esperado {expected}, encontrado {found}"
+            ),
+            Self::TensorNotFound(name) => write!(f, "tensor não encontrado: {name}"),
             Self::TensorOutOfBounds {
                 name,
                 offset,

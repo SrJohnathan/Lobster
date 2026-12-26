@@ -252,7 +252,7 @@ Cada fase termina com `cargo fmt --check`, clippy, testes e atualização deste
 documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
 (`#[ignore]` + variável com o caminho do primeiro shard).
 
-### Fase A0 — Multi-shard e inspeção (1–2 dias)
+### Fase A0 — Multi-shard e inspeção (1–2 dias) — **concluída**
 
 - `split.rs` em `lobster-llm-gguf` + `GgufSet`; `lobster inspect` no shard 1
   mostra 912 tensores, 41 blocos e os dois arquivos (tamanhos/offset base).
@@ -260,6 +260,10 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   tensor duplicado.
 - Critério: abrir os dois arquivos reais, localizar `per_layer_token_embd` no
   shard 2 e os demais no shard 1; `cargo test` do crate passa.
+- **Resultado:** `GgufSet` em `crates/lobster-llm-gguf/src/split.rs` (nome do
+  shard é 1-based, `split.no` é 0-based), testes em `tests/split.rs` (11) e
+  `lobster inspect` no shard 1 mostra 912 tensores, 2 shards e a tabela PLE
+  no shard 2.
 
 ### Fase A1 — IQ4_NL, IQ4_XS e Q5_K no motor (2–3 dias)
 

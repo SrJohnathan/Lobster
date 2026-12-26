@@ -3,39 +3,59 @@
 use std::io::{self, Write};
 use std::path::Path;
 
-use lobster_llm_gguf::{GgufError, GgufFile, TensorInfo};
+use lobster_llm_gguf::{GgufError, GgufSet, TensorInfo};
 
-/// Abre o arquivo GGUF e imprime seu resumo na saída padrão.
+/// Abre o GGUF (único ou primeiro shard) e imprime seu resumo na saída padrão.
 ///
 /// Retorna [`GgufError`] para falhas de abertura, validação ou escrita.
 pub fn print(path: &Path) -> Result<(), GgufError> {
-    let file = GgufFile::open(path)?;
+    let set = GgufSet::open(path)?;
     let stdout = io::stdout();
     let mut out = stdout.lock();
 
     writeln!(out, "Arquivo: {}", path.display())?;
-    writeln!(out, "GGUF: v{}", file.version())?;
-    writeln!(out, "Alinhamento: {}", file.alignment())?;
-    writeln!(out, "Offset dos dados: {}", file.data_offset())?;
-    writeln!(out, "Metadados: {}", file.metadata().len())?;
-    writeln!(out, "Tensores: {}", file.tensors().len())?;
+    writeln!(out, "GGUF: v{}", set.version())?;
+    writeln!(out, "Alinhamento: {}", set.primary().alignment())?;
+    writeln!(out, "Offset dos dados: {}", set.primary().data_offset())?;
+    writeln!(out, "Metadados: {}", set.metadata().len())?;
+    writeln!(out, "Tensores: {}", set.tensors().count())?;
+
+    if set.is_split() {
+        writeln!(out, "Shards: {}", set.shard_count())?;
+        for (index, shard) in set.shards().iter().enumerate() {
+            let path = set
+                .shard_path(index)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            writeln!(
+                out,
+                "  shard {index}: {path} | {} tensores | offset dos dados {}",
+                shard.tensors().len(),
+                shard.data_offset()
+            )?;
+        }
+    }
 
     writeln!(out)?;
     writeln!(out, "Metadados:")?;
-    if file.metadata().is_empty() {
+    if set.metadata().is_empty() {
         writeln!(out, "  (nenhum)")?;
     }
-    for (key, value) in file.metadata().iter() {
+    for (key, value) in set.metadata().iter() {
         writeln!(out, "  {key} = {value}")?;
     }
 
     writeln!(out)?;
     writeln!(out, "Tensores:")?;
-    if file.tensors().is_empty() {
+    if set.tensors().next().is_none() {
         writeln!(out, "  (nenhum)")?;
     }
-    for tensor in file.tensors() {
-        writeln!(out, "  {}", format_tensor(tensor))?;
+    for (shard, tensor) in set.tensors() {
+        if set.is_split() {
+            writeln!(out, "  [shard {shard}] {}", format_tensor(tensor))?;
+        } else {
+            writeln!(out, "  {}", format_tensor(tensor))?;
+        }
     }
 
     Ok(())

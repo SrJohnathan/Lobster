@@ -76,6 +76,20 @@ impl ModelBuilder {
         self
     }
 
+    /// Adiciona um metadado `uint16`.
+    pub fn meta_u16(mut self, key: &str, value: u16) -> Self {
+        self.push_key(key, 2);
+        self.kv.extend_from_slice(&value.to_le_bytes());
+        self
+    }
+
+    /// Adiciona um metadado `int32`.
+    pub fn meta_i32(mut self, key: &str, value: i32) -> Self {
+        self.push_key(key, 5);
+        push_i32(&mut self.kv, value);
+        self
+    }
+
     /// Adiciona um metadado `string`.
     pub fn meta_str(mut self, key: &str, value: &str) -> Self {
         self.push_key(key, 8);
