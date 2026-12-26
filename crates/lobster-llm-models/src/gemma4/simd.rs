@@ -6,13 +6,16 @@
 
 use std::arch::x86_64::*;
 
+mod exp;
 mod gelu;
 mod rms;
 mod rope;
+mod softcap;
 
 pub(super) use gelu::gelu_mul;
 pub(super) use rms::rms;
 pub(super) use rope::rope;
+pub(super) use softcap::softcap;
 
 /// Indica se a CPU suporta AVX2 e FMA (detecção em runtime).
 pub(super) fn available() -> bool {

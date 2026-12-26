@@ -4,7 +4,10 @@ use lobster_core_backend::Backend;
 use lobster_core_tensor::Tensor;
 use lobster_llm_gguf::GgufFile;
 
-use crate::{ModelError, weights::load_tensor};
+use crate::{
+    ModelError,
+    weights::{load_bf16_compact, load_tensor},
+};
 
 use super::{Gemma4Cache, Gemma4Config, math, per_layer::TokenTable};
 
@@ -80,7 +83,7 @@ impl Gemma4Model {
         let output_norm = load_tensor(gguf, "output_norm.weight", &[s.n_embd])?.to_f32();
         let per_token = TokenTable::load(gguf, s.n_vocab, ple_width)?;
         let per_projection =
-            load_tensor(gguf, "per_layer_model_proj.weight", &[ple_width, s.n_embd])?;
+            load_bf16_compact(gguf, "per_layer_model_proj.weight", &[ple_width, s.n_embd])?;
         let per_norm =
             load_tensor(gguf, "per_layer_proj_norm.weight", &[config.per_layer])?.to_f32();
         let rope_factors = if gguf.tensor("rope_freqs.weight").is_some() {

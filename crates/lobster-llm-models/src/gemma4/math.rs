@@ -37,6 +37,122 @@ pub(super) fn linear_into(
     })
 }
 
+/// Copia a saída F32 de um tensor para o buffer reutilizável do chamador.
+fn copy_output(tensor: &Tensor, out: &mut Vec<f32>) -> Result<(), ModelError> {
+    let data = tensor
+        .as_f32()
+        .ok_or(ModelError::InvalidConfig("saída linear deve ser F32"))?;
+    out.clear();
+    out.extend_from_slice(data);
+    Ok(())
+}
+
+/// Valida as dimensões de uma projeção informada como `(peso, saída)`.
+fn check_dims(weight: &Tensor, input_len: usize) -> Result<[usize; 2], ModelError> {
+    let dims = weight.shape().dims();
+    if dims.len() != 2 || dims[1] != input_len {
+        return Err(ModelError::InvalidConfig(
+            "produto linear Gemma 4 incompatível",
+        ));
+    }
+    Ok([dims[0], dims[1]])
+}
+
+/// Executa duas projeções com a mesma entrada em um único despacho do backend.
+///
+/// Entradas relevantes: dois pesos `[linhas, colunas]` compatíveis com
+/// `input`; os buffers de saída são redimensionados por cópia. Erros:
+/// dimensões incompatíveis ou saída não F32.
+pub(super) fn linear2_into(
+    workspace: &mut super::model::LinearWorkspace,
+    backend: &dyn Backend,
+    weight_a: &Tensor,
+    weight_b: &Tensor,
+    input: &[f32],
+    out_a: &mut Vec<f32>,
+    out_b: &mut Vec<f32>,
+) -> Result<(), ModelError> {
+    profile::linear(|| {
+        let [rows_a, cols] = check_dims(weight_a, input.len())?;
+        let [rows_b, cols_b] = check_dims(weight_b, input.len())?;
+        if cols_b != cols {
+            return Err(ModelError::InvalidConfig(
+                "produto linear Gemma 4 incompatível",
+            ));
+        }
+        let (input_t, output_a, output_b) = workspace.pair2(cols, rows_a, rows_b)?;
+        input_t
+            .as_f32_mut()
+            .ok_or(ModelError::InvalidConfig("entrada linear deve ser F32"))?
+            .copy_from_slice(input);
+        backend.mat_vec_group(input_t, &mut [(weight_a, output_a), (weight_b, output_b)])?;
+        copy_output(output_a, out_a)?;
+        copy_output(output_b, out_b)
+    })
+}
+
+/// Executa três projeções com a mesma entrada em um único despacho do backend.
+///
+/// Entradas relevantes: três pesos `[linhas, colunas]` compatíveis com
+/// `input`; os buffers de saída são redimensionados por cópia. Erros:
+/// dimensões incompatíveis ou saída não F32.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn linear3_into(
+    workspace: &mut super::model::LinearWorkspace,
+    backend: &dyn Backend,
+    weight_a: &Tensor,
+    weight_b: &Tensor,
+    weight_c: &Tensor,
+    input: &[f32],
+    out_a: &mut Vec<f32>,
+    out_b: &mut Vec<f32>,
+    out_c: &mut Vec<f32>,
+) -> Result<(), ModelError> {
+    profile::linear(|| {
+        let [rows_a, cols] = check_dims(weight_a, input.len())?;
+        let [rows_b, cols_b] = check_dims(weight_b, input.len())?;
+        let [rows_c, cols_c] = check_dims(weight_c, input.len())?;
+        if cols_b != cols || cols_c != cols {
+            return Err(ModelError::InvalidConfig(
+                "produto linear Gemma 4 incompatível",
+            ));
+        }
+        let (input_t, output_a, output_b, output_c) =
+            workspace.pair3(cols, rows_a, rows_b, rows_c)?;
+        input_t
+            .as_f32_mut()
+            .ok_or(ModelError::InvalidConfig("entrada linear deve ser F32"))?
+            .copy_from_slice(input);
+        backend.mat_vec_group(
+            input_t,
+            &mut [
+                (weight_a, output_a),
+                (weight_b, output_b),
+                (weight_c, output_c),
+            ],
+        )?;
+        copy_output(output_a, out_a)?;
+        copy_output(output_b, out_b)?;
+        copy_output(output_c, out_c)
+    })
+}
+
+/// Aplica o softcap de logits `cap * tanh(v / cap)` em todo o slice.
+///
+/// `cap` precisa ser positivo e finito. Usa AVX2/FMA quando disponível e a
+/// mesma fórmula escalar como referência.
+pub(super) fn softcap(values: &mut [f32], cap: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if super::simd::available() {
+        // SAFETY: AVX2/FMA detectados e `cap > 0` garantido pelo modelo.
+        unsafe { super::simd::softcap(values, cap) };
+        return;
+    }
+    for v in values {
+        *v = cap * (*v / cap).tanh();
+    }
+}
+
 // RMSNorm é aplicado separadamente a cada cabeça ou segmento PLE.
 pub(super) fn rms(input: &mut [f32], weight: Option<&[f32]>, epsilon: f32) {
     profile::rms(|| {

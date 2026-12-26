@@ -388,9 +388,7 @@ impl Gemma4Model {
                 let values = logits
                     .as_f32_mut()
                     .ok_or(ModelError::InvalidConfig("logits devem ser F32"))?;
-                for v in values {
-                    *v = c.softcap * (*v / c.softcap).tanh();
-                }
+                math::softcap(values, c.softcap);
             }
         }
         Ok(())

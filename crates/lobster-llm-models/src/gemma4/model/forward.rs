@@ -86,46 +86,48 @@ impl Gemma4Model {
             scratch.norm.clear();
             scratch.norm.extend_from_slice(&scratch.x);
             math::rms(&mut scratch.norm, Some(&layer.norm), s.rms_epsilon);
-            math::linear_into(
-                &mut scratch.linear,
-                backend,
-                &layer.q,
-                &scratch.norm,
-                &mut scratch.q,
-            )?;
-            for head in scratch.q.chunks_exact_mut(dim) {
-                math::rms(head, Some(&layer.q_norm), s.rms_epsilon);
-            }
             let (sin, cos) = if spec.local {
                 (&scratch.sin_local[..], &scratch.cos_local[..])
             } else {
                 (&scratch.sin_global[..], &scratch.cos_global[..])
             };
-            math::rope(&mut scratch.q, dim, sin, cos);
             if spec.kv_source == i {
                 let k_weight = layer
                     .k
                     .as_ref()
                     .ok_or(ModelError::InvalidConfig("K ausente"))?;
-                math::linear_into(
-                    &mut scratch.linear,
-                    backend,
-                    k_weight,
-                    &scratch.norm,
-                    &mut scratch.k,
-                )?;
-                if let Some(weight) = &layer.v {
-                    math::linear_into(
-                        &mut scratch.linear,
-                        backend,
-                        weight,
-                        &scratch.norm,
-                        &mut scratch.v,
-                    )?;
-                } else {
-                    scratch.v.clear();
-                    scratch.v.extend_from_slice(&scratch.k);
+                match &layer.v {
+                    Some(v_weight) => {
+                        math::linear3_into(
+                            &mut scratch.linear,
+                            backend,
+                            &layer.q,
+                            k_weight,
+                            v_weight,
+                            &scratch.norm,
+                            &mut scratch.q,
+                            &mut scratch.k,
+                            &mut scratch.v,
+                        )?;
+                    }
+                    None => {
+                        math::linear2_into(
+                            &mut scratch.linear,
+                            backend,
+                            &layer.q,
+                            k_weight,
+                            &scratch.norm,
+                            &mut scratch.q,
+                            &mut scratch.k,
+                        )?;
+                        scratch.v.clear();
+                        scratch.v.extend_from_slice(&scratch.k);
+                    }
                 }
+                for head in scratch.q.chunks_exact_mut(dim) {
+                    math::rms(head, Some(&layer.q_norm), s.rms_epsilon);
+                }
+                math::rope(&mut scratch.q, dim, sin, cos);
                 let k_norm = layer
                     .k_norm
                     .as_ref()
@@ -138,6 +140,18 @@ impl Gemma4Model {
                 }
                 math::rope(&mut scratch.k, dim, sin, cos);
                 cache.write(i, position, &scratch.k, &scratch.v, s.n_kv_heads, dim)?;
+            } else {
+                math::linear_into(
+                    &mut scratch.linear,
+                    backend,
+                    &layer.q,
+                    &scratch.norm,
+                    &mut scratch.q,
+                )?;
+                for head in scratch.q.chunks_exact_mut(dim) {
+                    math::rms(head, Some(&layer.q_norm), s.rms_epsilon);
+                }
+                math::rope(&mut scratch.q, dim, sin, cos);
             }
             let window = spec.local.then_some(c.window);
             let query = Tensor::from_f32(
@@ -177,18 +191,13 @@ impl Gemma4Model {
             scratch.norm.clear();
             scratch.norm.extend_from_slice(&scratch.x);
             math::rms(&mut scratch.norm, Some(&layer.ffn_norm), s.rms_epsilon);
-            math::linear_into(
+            math::linear2_into(
                 &mut scratch.linear,
                 backend,
                 &layer.gate,
-                &scratch.norm,
-                &mut scratch.gate,
-            )?;
-            math::linear_into(
-                &mut scratch.linear,
-                backend,
                 &layer.up,
                 &scratch.norm,
+                &mut scratch.gate,
                 &mut scratch.up,
             )?;
             scratch.activated.resize(scratch.gate.len(), 0.0);
@@ -256,9 +265,7 @@ impl Gemma4Model {
                 let values = logits
                     .as_f32_mut()
                     .ok_or(ModelError::InvalidConfig("logits devem ser F32"))?;
-                for v in values {
-                    *v = c.softcap * (*v / c.softcap).tanh();
-                }
+                math::softcap(values, c.softcap);
             }
         }
         cache.commit();

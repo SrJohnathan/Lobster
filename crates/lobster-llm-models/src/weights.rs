@@ -97,11 +97,12 @@ impl LlamaWeights {
 /// forma do Core é invertida para `[linhas, colunas]` em row-major. Tensores
 /// quantizados são validados como matrizes com colunas múltiplas do bloco e
 /// copiados em bytes, sem dequantização antecipada.
-pub(crate) fn load_tensor(
-    gguf: &GgufFile,
+// Valida nome, forma e devolve os metadados e bytes crus de um tensor.
+fn tensor_parts<'a>(
+    gguf: &'a GgufFile,
     name: &str,
     expected_dims: &[usize],
-) -> Result<Tensor, ModelError> {
+) -> Result<(&'a lobster_llm_gguf::TensorInfo, Shape, usize, &'a [u8]), ModelError> {
     let info = gguf
         .tensor(name)
         .ok_or_else(|| ModelError::MissingTensor(name.to_owned()))?;
@@ -118,21 +119,49 @@ pub(crate) fn load_tensor(
             actual: actual_dims,
         });
     }
-
     let shape = Shape::new(expected_dims.to_vec());
     let elements = shape.element_count()?;
     let bytes = gguf.tensor_data(info)?;
+    Ok((info, shape, elements, bytes))
+}
+
+// Verifica a quantidade de bytes de um tensor BF16.
+fn check_bf16_length(name: &str, elements: usize, bytes: &[u8]) -> Result<(), ModelError> {
+    let expected = elements
+        .checked_mul(2)
+        .ok_or(ModelError::InvalidConfig("tamanho BF16 excede usize"))?;
+    if bytes.len() != expected {
+        return Err(ModelError::TensorDataLength {
+            name: name.to_owned(),
+            expected,
+            actual: bytes.len(),
+        });
+    }
+    Ok(())
+}
+
+// Converte BF16 para F16 quando todos os valores são exatamente representáveis;
+// fora da faixa F16 ou com bits que arredondariam, retorna `None` para manter F32.
+fn bf16_exact_f16(bytes: &[u8]) -> Option<Vec<F16>> {
+    bytes
+        .chunks_exact(2)
+        .map(|chunk| {
+            let raw = u16::from_le_bytes([chunk[0], chunk[1]]);
+            let value = f32::from_bits(u32::from(raw) << 16);
+            let narrowed = F16::from_f32(value);
+            (narrowed.to_f32().to_bits() == value.to_bits()).then_some(narrowed)
+        })
+        .collect()
+}
+
+pub(crate) fn load_tensor(
+    gguf: &GgufFile,
+    name: &str,
+    expected_dims: &[usize],
+) -> Result<Tensor, ModelError> {
+    let (info, shape, elements, bytes) = tensor_parts(gguf, name, expected_dims)?;
     if info.ggml_type() == GgmlType::BF16 {
-        let expected = elements
-            .checked_mul(2)
-            .ok_or(ModelError::InvalidConfig("tamanho BF16 excede usize"))?;
-        if bytes.len() != expected {
-            return Err(ModelError::TensorDataLength {
-                name: name.to_owned(),
-                expected,
-                actual: bytes.len(),
-            });
-        }
+        check_bf16_length(name, elements, bytes)?;
         // BF16 corresponde aos 16 bits superiores de um F32 IEEE 754.
         let values = bytes
             .chunks_exact(2)
@@ -188,6 +217,36 @@ pub(crate) fn load_tensor(
     }
 }
 
+/// Carrega um tensor BF16 preferindo armazenamento F16 exato.
+///
+/// Entradas relevantes: nome e dimensões esperadas. Valores BF16 que cabem
+/// exatamente em F16 são guardados em F16 (metade dos bytes lidos no decode);
+/// qualquer valor fora da faixa F16 ou que arredondaria permanece F32, o que
+/// mantém o resultado idêntico ao BF16 original. Tensores de outros tipos são
+/// delegados a [`load_tensor`]. Erros: tensor ausente, forma ou tamanho inválido.
+pub(crate) fn load_bf16_compact(
+    gguf: &GgufFile,
+    name: &str,
+    expected_dims: &[usize],
+) -> Result<Tensor, ModelError> {
+    let info = gguf
+        .tensor(name)
+        .ok_or_else(|| ModelError::MissingTensor(name.to_owned()))?;
+    if info.ggml_type() != GgmlType::BF16 {
+        return load_tensor(gguf, name, expected_dims);
+    }
+    let (_info, shape, elements, bytes) = tensor_parts(gguf, name, expected_dims)?;
+    check_bf16_length(name, elements, bytes)?;
+    if let Some(data) = bf16_exact_f16(bytes) {
+        return Ok(Tensor::from_f16(shape, data)?);
+    }
+    let values = bytes
+        .chunks_exact(2)
+        .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
+        .collect();
+    Ok(Tensor::from_f32(shape, values)?)
+}
+
 /// Carrega um vetor opcional (ex.: viés de projeção); ausente retorna `None`.
 fn load_optional_vector(
     gguf: &GgufFile,
@@ -232,4 +291,34 @@ fn load_quantized(
     Ok(Tensor::from_quantized_shared(
         dtype, shape, source, offset, len,
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Codifica valores F32 nos 16 bits superiores (BF16 truncado).
+    fn bf16_bytes(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| ((value.to_bits() >> 16) as u16).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn bf16_compacta_em_f16_quando_exato() {
+        let values = [0.0f32, -0.0, 0.5, -0.25, 65280.0, 1.0 / 128.0];
+        let bytes = bf16_bytes(&values);
+        let data = bf16_exact_f16(&bytes).expect("valores exatos em F16");
+        for (stored, original) in data.iter().zip(values) {
+            assert_eq!(stored.to_f32().to_bits(), original.to_bits());
+        }
+    }
+
+    #[test]
+    fn bf16_permanece_f32_fora_da_faixa_f16() {
+        for value in [100_000.0f32, 1.0e-20] {
+            assert!(bf16_exact_f16(&bf16_bytes(&[value])).is_none());
+        }
+    }
 }
