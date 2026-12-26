@@ -140,16 +140,17 @@ fn check_bf16_length(name: &str, elements: usize, bytes: &[u8]) -> Result<(), Mo
     Ok(())
 }
 
-// Converte BF16 para F16 quando todos os valores são exatamente representáveis;
-// fora da faixa F16 ou com bits que arredondariam, retorna `None` para manter F32.
-fn bf16_exact_f16(bytes: &[u8]) -> Option<Vec<F16>> {
+// Converte BF16 para F16 quando todos os valores são finitos e cabem na faixa
+// F16. Valores normais são exatos (BF16 tem 7 bits de mantissa, F16 tem 10);
+// apenas subnormais abaixo de 2^-14 arredondam com erro absoluto <= 3e-8.
+// Infinitos, NaN ou valores acima de 65504 retornam `None` para manter F32.
+fn bf16_to_f16(bytes: &[u8]) -> Option<Vec<F16>> {
     bytes
         .chunks_exact(2)
         .map(|chunk| {
             let raw = u16::from_le_bytes([chunk[0], chunk[1]]);
             let value = f32::from_bits(u32::from(raw) << 16);
-            let narrowed = F16::from_f32(value);
-            (narrowed.to_f32().to_bits() == value.to_bits()).then_some(narrowed)
+            (value.is_finite() && value.abs() <= 65_504.0).then(|| F16::from_f32(value))
         })
         .collect()
 }
@@ -217,13 +218,14 @@ pub(crate) fn load_tensor(
     }
 }
 
-/// Carrega um tensor BF16 preferindo armazenamento F16 exato.
+/// Carrega um tensor BF16 preferindo armazenamento compacto F16.
 ///
-/// Entradas relevantes: nome e dimensões esperadas. Valores BF16 que cabem
-/// exatamente em F16 são guardados em F16 (metade dos bytes lidos no decode);
-/// qualquer valor fora da faixa F16 ou que arredondaria permanece F32, o que
-/// mantém o resultado idêntico ao BF16 original. Tensores de outros tipos são
-/// delegados a [`load_tensor`]. Erros: tensor ausente, forma ou tamanho inválido.
+/// Entradas relevantes: nome e dimensões esperadas. Valores BF16 finitos
+/// dentro da faixa F16 são guardados em F16 (metade dos bytes lidos no decode);
+/// valores normais permanecem exatos e subnormais erram no máximo 3e-8.
+/// Valores não finitos ou acima de 65504 permanecem F32. Tensores de outros
+/// tipos são delegados a [`load_tensor`]. Erros: tensor ausente, forma ou
+/// tamanho inválido.
 pub(crate) fn load_bf16_compact(
     gguf: &GgufFile,
     name: &str,
@@ -237,7 +239,7 @@ pub(crate) fn load_bf16_compact(
     }
     let (_info, shape, elements, bytes) = tensor_parts(gguf, name, expected_dims)?;
     check_bf16_length(name, elements, bytes)?;
-    if let Some(data) = bf16_exact_f16(bytes) {
+    if let Some(data) = bf16_to_f16(bytes) {
         return Ok(Tensor::from_f16(shape, data)?);
     }
     let values = bytes
@@ -306,19 +308,22 @@ mod tests {
     }
 
     #[test]
-    fn bf16_compacta_em_f16_quando_exato() {
+    fn bf16_compacta_em_f16_na_faixa() {
         let values = [0.0f32, -0.0, 0.5, -0.25, 65280.0, 1.0 / 128.0];
         let bytes = bf16_bytes(&values);
-        let data = bf16_exact_f16(&bytes).expect("valores exatos em F16");
+        let data = bf16_to_f16(&bytes).expect("valores exatos em F16");
         for (stored, original) in data.iter().zip(values) {
             assert_eq!(stored.to_f32().to_bits(), original.to_bits());
         }
+        // Subnormal minúsculo sob F16 vira zero com erro absoluto desprezível.
+        let tiny = bf16_to_f16(&bf16_bytes(&[1.0e-20])).expect("subnormal");
+        assert!(tiny[0].to_f32().abs() < 1e-7);
     }
 
     #[test]
     fn bf16_permanece_f32_fora_da_faixa_f16() {
-        for value in [100_000.0f32, 1.0e-20] {
-            assert!(bf16_exact_f16(&bf16_bytes(&[value])).is_none());
+        for value in [100_000.0f32, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert!(bf16_to_f16(&bf16_bytes(&[value])).is_none());
         }
     }
 }
