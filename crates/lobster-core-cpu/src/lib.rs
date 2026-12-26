@@ -12,6 +12,8 @@ mod cpu;
 #[cfg(target_arch = "x86_64")]
 mod dense_batch;
 #[cfg(target_arch = "x86_64")]
+mod dense_batch_f16;
+#[cfg(target_arch = "x86_64")]
 mod dense_batch_f32;
 #[cfg(target_arch = "x86_64")]
 mod dense_simd;

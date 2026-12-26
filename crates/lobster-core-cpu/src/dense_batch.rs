@@ -37,12 +37,18 @@ pub(crate) fn mat_mul(
         return false;
     };
     let y = y_buf.as_mut_ptr();
-    if let Weight::F32(w) = weights
-        && dense_blocked_enabled()
-    {
+    if dense_blocked_enabled() {
         let target = SharedPtr::new(y);
-        super::dense_batch_f32::mat_mul(w, x, &target, rows, cols, batch, backend.pool());
-        return true;
+        match weights {
+            Weight::F32(w) => {
+                super::dense_batch_f32::mat_mul(w, x, &target, rows, cols, batch, backend.pool());
+                return true;
+            }
+            Weight::F16(w) => {
+                super::dense_batch_f16::mat_mul(w, x, &target, rows, cols, batch, backend.pool());
+                return true;
+            }
+        }
     }
     if let Some(pool) = backend.pool() {
         let workers = pool.threads();

@@ -249,6 +249,65 @@ pub(crate) fn load_bf16_compact(
     Ok(Tensor::from_f32(shape, values)?)
 }
 
+// Tolerância absoluta aceita ao compactar F32 em F16: subnormais F16 (abaixo
+// de 2^-14) arredondam com erro <= 2^-25; valores normais precisam ser
+// exatos, o que rejeita F32 genéricos e preserva a correção bit a bit.
+const F32_F16_TOLERANCE: f32 = 1.0 / 33_554_432.0;
+
+// Converte F32 para F16 quando todos os valores são finitos, cabem na faixa
+// F16 e o arredondamento não ultrapassa a tolerância; caso contrário `None`.
+fn f32_to_f16_lossless(bytes: &[u8]) -> Option<Vec<F16>> {
+    bytes
+        .chunks_exact(4)
+        .map(|chunk| {
+            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if !value.is_finite() || value.abs() > 65_504.0 {
+                return None;
+            }
+            let half = F16::from_f32(value);
+            let error = (half.to_f32() - value).abs();
+            (error <= F32_F16_TOLERANCE).then_some(half)
+        })
+        .collect()
+}
+
+/// Carrega um tensor F32 preferindo armazenamento compacto F16.
+///
+/// Tensores F32 cujos valores são todos finitos, cabem na faixa F16 e o
+/// arredondamento F16 não ultrapassa 2^-25 em módulo são guardados em F16
+/// (metade dos bytes lidos no decode). Isso cobre pesos originalmente BF16
+/// gravados como F32, mantendo o resultado idêntico exceto por subnormais
+/// F16. Qualquer outro tensor F32 permanece F32. Tensores de outros tipos
+/// são delegados a [`load_tensor`]. Erros: tensor ausente, forma ou tamanho
+/// inválido.
+pub(crate) fn load_f32_compact(
+    gguf: &GgufFile,
+    name: &str,
+    expected_dims: &[usize],
+) -> Result<Tensor, ModelError> {
+    let info = gguf
+        .tensor(name)
+        .ok_or_else(|| ModelError::MissingTensor(name.to_owned()))?;
+    if info.ggml_type() != GgmlType::F32 {
+        return load_tensor(gguf, name, expected_dims);
+    }
+    let (_info, shape, elements, bytes) = tensor_parts(gguf, name, expected_dims)?;
+    let expected = elements
+        .checked_mul(4)
+        .ok_or(ModelError::InvalidConfig("tamanho F32 excede usize"))?;
+    if bytes.len() != expected {
+        return Err(ModelError::TensorDataLength {
+            name: name.to_owned(),
+            expected,
+            actual: bytes.len(),
+        });
+    }
+    if let Some(data) = f32_to_f16_lossless(bytes) {
+        return Ok(Tensor::from_f16(shape, data)?);
+    }
+    load_tensor(gguf, name, expected_dims)
+}
+
 /// Carrega um vetor opcional (ex.: viés de projeção); ausente retorna `None`.
 fn load_optional_vector(
     gguf: &GgufFile,
@@ -324,6 +383,45 @@ mod tests {
     fn bf16_permanece_f32_fora_da_faixa_f16() {
         for value in [100_000.0f32, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
             assert!(bf16_to_f16(&bf16_bytes(&[value])).is_none());
+        }
+    }
+
+    // Codifica valores F32 little-endian (4 bytes cada).
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn f32_compacta_em_f16_quando_exato_ou_subnormal() {
+        // Valores BF16-exatos (caso real de inp_gate/proj) permanecem exatos;
+        // construídos via bits para evitar literais de precisão excessiva.
+        let values = [
+            f32::from_bits(0x3A89_0000),
+            f32::from_bits(0xB7E5_0000),
+            f32::from_bits(0x3DCD_0000),
+            f32::from_bits(0xBDF7_0000),
+            0.5f32,
+            -0.25,
+        ];
+        let data = f32_to_f16_lossless(&f32_bytes(&values)).expect("valores exatos em F16");
+        for (stored, original) in data.iter().zip(values) {
+            assert_eq!(stored.to_f32().to_bits(), original.to_bits());
+        }
+        // Subnormal F16 arredonda com erro <= 2^-25 e ainda é aceito.
+        let tiny = f32_to_f16_lossless(&f32_bytes(&[1.0e-8])).expect("subnormal aceito");
+        assert!((tiny[0].to_f32() - 1.0e-8).abs() <= F32_F16_TOLERANCE);
+    }
+
+    #[test]
+    fn f32_generico_permanece_f32() {
+        // 0.1 não é representável em F16 (erro > 2^-25): mantém F32.
+        assert!(f32_to_f16_lossless(&f32_bytes(&[0.1f32])).is_none());
+        // Fora da faixa F16 ou não finitos também permanecem F32.
+        for value in [70_000.0f32, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert!(f32_to_f16_lossless(&f32_bytes(&[value])).is_none());
         }
     }
 }

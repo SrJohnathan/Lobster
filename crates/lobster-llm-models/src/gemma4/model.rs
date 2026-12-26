@@ -6,7 +6,7 @@ use lobster_llm_gguf::GgufFile;
 
 use crate::{
     ModelError,
-    weights::{load_bf16_compact, load_tensor},
+    weights::{load_bf16_compact, load_f32_compact, load_tensor},
 };
 
 use super::{Gemma4Cache, Gemma4Config, math, per_layer::TokenTable};
@@ -126,6 +126,11 @@ impl Gemma4Model {
             let load = |name: &str, shape: &[usize]| {
                 load_tensor(gguf, &format!("blk.{i}.{name}.weight"), shape)
             };
+            // PLE gate/projection são F32 no GGUF mas valores BF16; compacta
+            // em F16 quando exato para metade do tráfego de decode.
+            let load_compact = |name: &str, shape: &[usize]| {
+                load_f32_compact(gguf, &format!("blk.{i}.{name}.weight"), shape)
+            };
             let own_kv = c.kv_source == i;
             let k = if own_kv {
                 Some(load("attn_k", &[kv_dim, s.n_embd])?)
@@ -164,8 +169,8 @@ impl Gemma4Model {
                 up: load("ffn_up", &[c.ffn, s.n_embd])?,
                 down: load("ffn_down", &[s.n_embd, c.ffn])?,
                 ffn_post: load("post_ffw_norm", &[s.n_embd])?.to_f32(),
-                input_gate: load("inp_gate", &[config.per_layer, s.n_embd])?,
-                projection: load("proj", &[s.n_embd, config.per_layer])?,
+                input_gate: load_compact("inp_gate", &[config.per_layer, s.n_embd])?,
+                projection: load_compact("proj", &[s.n_embd, config.per_layer])?,
                 post_norm: load("post_norm", &[s.n_embd])?.to_f32(),
                 scale,
             });
