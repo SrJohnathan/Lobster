@@ -1,9 +1,10 @@
 //! Tipos de blocos quantizados, layouts, leitura e dequantização de referência.
 //!
 //! Pertence ao Lobster Core e não depende de nenhum outro crate do workspace,
-//! nem de componentes da camada LLM. Implementa os quatro formatos iniciais do
-//! GGUF — Q8_0, Q4_0, Q4_K e Q6_K — com layout portado de `ggml-common.h` e
-//! `ggml-quants.c` do llama.cpp (licença MIT), além de `F16` para escalas.
+//! nem de componentes da camada LLM. Implementa os formatos do GGUF — Q8_0,
+//! Q4_0, Q4_K, Q5_K, Q6_K, IQ4_NL e IQ4_XS — com layout portado de
+//! `ggml-common.h` e `ggml-quants.c` do llama.cpp (licença MIT), além de `F16`
+//! para escalas.
 //!
 //! As funções `dequantize_block` decodificam um bloco para um buffer fixo e
 //! são usadas pelos kernels de inferência para consumir os bytes quantizados
@@ -14,6 +15,8 @@
 
 mod error;
 mod f16;
+pub mod iq4_nl;
+pub mod iq4_xs;
 pub mod q4_0;
 pub mod q4_k;
 pub mod q5_k;

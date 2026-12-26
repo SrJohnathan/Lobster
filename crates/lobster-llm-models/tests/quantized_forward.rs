@@ -26,7 +26,7 @@ fn load(model: &QuantModel) -> (NamedTempFile, LlamaModel) {
 /// `LOBSTER_Q8_0_INTEGER=0`); o erro de quantização se acumula pelas camadas.
 /// Os demais formatos e CPUs sem AVX2 usam a decodificação F32 exata.
 fn tolerance(dtype: DType) -> f32 {
-    if matches!(dtype, DType::Q4_K | DType::Q6_K) {
+    if matches!(dtype, DType::Q4_K | DType::Q5_K | DType::Q6_K) {
         return 0.03;
     }
     #[cfg(target_arch = "x86_64")]
@@ -53,7 +53,13 @@ fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32, label: &str) {
 
 #[test]
 fn forward_quantizado_bate_com_referencia() {
-    for dtype in [DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q6_K] {
+    for dtype in [
+        DType::Q8_0,
+        DType::Q4_0,
+        DType::Q4_K,
+        DType::Q5_K,
+        DType::Q6_K,
+    ] {
         let quant_model = QuantModel::new(dtype);
         let (_file, model) = load(&quant_model);
         let backend = CpuBackend::default();

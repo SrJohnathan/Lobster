@@ -1,7 +1,7 @@
 //! Decodificação de linhas de embedding (densas ou quantizadas).
 
 use lobster_core_backend::BackendError;
-use lobster_core_quant::{q4_0, q4_k, q6_k, q8_0};
+use lobster_core_quant::{iq4_nl, iq4_xs, q4_0, q4_k, q5_k, q6_k, q8_0};
 use lobster_core_tensor::{DType, Tensor};
 
 use crate::slice::{Slice, SliceMut};
@@ -67,11 +67,29 @@ fn write_row(
             base,
             q4_k::dequantize_block,
         ),
+        DType::Q5_K => copy_dequantized::<{ q5_k::BLOCK_BYTES }, { q5_k::BLOCK_VALUES }>(
+            row,
+            out,
+            base,
+            q5_k::dequantize_block,
+        ),
         DType::Q6_K => copy_dequantized::<{ q6_k::BLOCK_BYTES }, { q6_k::BLOCK_VALUES }>(
             row,
             out,
             base,
             q6_k::dequantize_block,
+        ),
+        DType::IQ4_NL => copy_dequantized::<{ iq4_nl::BLOCK_BYTES }, { iq4_nl::BLOCK_VALUES }>(
+            row,
+            out,
+            base,
+            iq4_nl::dequantize_block,
+        ),
+        DType::IQ4_XS => copy_dequantized::<{ iq4_xs::BLOCK_BYTES }, { iq4_xs::BLOCK_VALUES }>(
+            row,
+            out,
+            base,
+            iq4_xs::dequantize_block,
         ),
         DType::F32 | DType::F16 => {
             return Err(BackendError::UnsupportedDType { op: OP, dtype });

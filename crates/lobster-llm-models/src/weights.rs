@@ -34,8 +34,9 @@ pub(crate) struct LlamaWeights {
 impl LlamaWeights {
     /// Carrega e valida todos os tensores obrigatórios do modelo.
     ///
-    /// Aceita tensores F32, F16 e os formatos quantizados Q8_0, Q4_0, Q4_K e
-    /// Q6_K; outros tipos retornam [`ModelError::UnsupportedTensorType`].
+    /// Aceita tensores F32, F16 e os formatos quantizados Q8_0, Q4_0, Q4_K,
+    /// Q5_K, Q6_K, IQ4_NL e IQ4_XS; outros tipos retornam
+    /// [`ModelError::UnsupportedTensorType`].
     pub(crate) fn load(gguf: &GgufFile, config: &LlamaConfig) -> Result<Self, ModelError> {
         let q_dim = config.n_heads * config.head_dim;
         let kv_dim = config.n_kv_heads * config.head_dim;
@@ -176,7 +177,10 @@ pub(crate) fn load_tensor(
         GgmlType::Q8_0 => DType::Q8_0,
         GgmlType::Q4_0 => DType::Q4_0,
         GgmlType::Q4_K => DType::Q4_K,
+        GgmlType::Q5_K => DType::Q5_K,
         GgmlType::Q6_K => DType::Q6_K,
+        GgmlType::IQ4_NL => DType::IQ4_NL,
+        GgmlType::IQ4_XS => DType::IQ4_XS,
         other => {
             return Err(ModelError::UnsupportedTensorType {
                 name: name.to_owned(),

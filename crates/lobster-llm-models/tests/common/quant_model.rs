@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use lobster_core_quant::{q4_0, q4_k, q6_k, q8_0};
+use lobster_core_quant::{q4_0, q4_k, q5_k, q6_k, q8_0};
 use lobster_core_tensor::DType;
 
 use super::builder::ModelBuilder;
@@ -170,7 +170,11 @@ fn ggml_type_id(dtype: DType) -> i32 {
         DType::Q4_0 => 2,
         DType::Q8_0 => 8,
         DType::Q4_K => 12,
+        DType::Q5_K => 13,
         DType::Q6_K => 14,
+        // IQ4_NL (20) e IQ4_XS (23) não têm quantizador de referência aqui.
+        DType::IQ4_NL => 20,
+        DType::IQ4_XS => 23,
     }
 }
 
@@ -180,6 +184,7 @@ fn quantize_row(dtype: DType, values: &[f32], output: &mut [u8]) -> Result<(), S
         DType::Q8_0 => q8_0::quantize_row(values, output),
         DType::Q4_0 => q4_0::quantize_row(values, output),
         DType::Q4_K => q4_k::quantize_row(values, output),
+        DType::Q5_K => q5_k::quantize_row(values, output),
         DType::Q6_K => q6_k::quantize_row(values, output),
         other => return Err(format!("tipo não quantizado: {}", other.as_str())),
     };
@@ -192,6 +197,7 @@ fn dequantize_row(dtype: DType, data: &[u8], output: &mut [f32]) -> Result<(), S
         DType::Q8_0 => q8_0::dequantize_row(data, output),
         DType::Q4_0 => q4_0::dequantize_row(data, output),
         DType::Q4_K => q4_k::dequantize_row(data, output),
+        DType::Q5_K => q5_k::dequantize_row(data, output),
         DType::Q6_K => q6_k::dequantize_row(data, output),
         other => return Err(format!("tipo não quantizado: {}", other.as_str())),
     };

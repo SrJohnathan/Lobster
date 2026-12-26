@@ -1,6 +1,6 @@
 //! Testes de ida e volta e validação das rotinas de quantização.
 
-use lobster_core_quant::{QuantError, q4_0, q4_k, q6_k, q8_0};
+use lobster_core_quant::{QuantError, q4_0, q4_k, q5_k, q6_k, q8_0};
 
 type DequantFn = fn(&[u8], &mut [f32]) -> Result<(), QuantError>;
 type QuantFn = fn(&[f32], &mut [u8]) -> Result<(), QuantError>;
@@ -26,7 +26,7 @@ impl Format {
     }
 }
 
-fn formats() -> [Format; 4] {
+fn formats() -> [Format; 5] {
     [
         Format {
             name: "Q8_0",
@@ -54,6 +54,15 @@ fn formats() -> [Format; 4] {
             rms_ratio: 0.06,
             dequantize: q4_k::dequantize_row,
             quantize: q4_k::quantize_row,
+        },
+        Format {
+            name: "Q5_K",
+            block_values: q5_k::BLOCK_VALUES,
+            block_bytes: q5_k::BLOCK_BYTES,
+            max_error_ratio: 0.1,
+            rms_ratio: 0.04,
+            dequantize: q5_k::dequantize_row,
+            quantize: q5_k::quantize_row,
         },
         Format {
             name: "Q6_K",
@@ -87,12 +96,14 @@ fn tamanhos_de_bloco_correspondem_ao_formato_gguf() {
         ("Q8_0", q8_0::BLOCK_VALUES, q8_0::BLOCK_BYTES),
         ("Q4_0", q4_0::BLOCK_VALUES, q4_0::BLOCK_BYTES),
         ("Q4_K", q4_k::BLOCK_VALUES, q4_k::BLOCK_BYTES),
+        ("Q5_K", q5_k::BLOCK_VALUES, q5_k::BLOCK_BYTES),
         ("Q6_K", q6_k::BLOCK_VALUES, q6_k::BLOCK_BYTES),
     ] {
         let expected = match name {
             "Q8_0" => (32, 34),
             "Q4_0" => (32, 18),
             "Q4_K" => (256, 144),
+            "Q5_K" => (256, 176),
             "Q6_K" => (256, 210),
             other => panic!("formato inesperado: {other}"),
         };

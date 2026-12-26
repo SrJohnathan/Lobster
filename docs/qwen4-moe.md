@@ -265,7 +265,7 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   `lobster inspect` no shard 1 mostra 912 tensores, 2 shards e a tabela PLE
   no shard 2.
 
-### Fase A1 — IQ4_NL, IQ4_XS e Q5_K no motor (2–3 dias)
+### Fase A1 — IQ4_NL, IQ4_XS e Q5_K no motor (2–3 dias) — **concluída**
 
 - Porte de referência `iq4_nl.rs` e `iq4_xs.rs`; testes com vetores gerados do
   llama.cpp e bordas de escala; Q5_K no carregador de pesos e kernels
@@ -273,6 +273,19 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
 - Critério: dequantização idêntica à referência dentro da tolerância
   documentada; `mat_vec`/`mat_mul` Q5_K e IQ4_XS iguais à referência escalar;
   benchmark micro registrado.
+- **Resultado:** `iq4_nl.rs` (32/18 B), `iq4_xs.rs` (256/136 B) e Q5_K com
+  linha/quantização de referência em `lobster-core-quant`; vetores gerados por
+  implementação independente em Python (`tests/reference_vectors_moe.rs`) e
+  ida/volta de Q5_K em `tests/quantize.rs`. `DType` ganhou `Q5_K`, `IQ4_NL` e
+  `IQ4_XS`; carregador (`weights.rs`), `mat_vec`/`mat_mul`, `embedding` e
+  `dot_row` aceitam os três. Testes: `moe_quant.rs` (mat_vec, mat_mul, gather
+  de linha IQ4_NL de 128 valores), `quant.rs`/`embedding.rs` com Q5_K e
+  `quantized_forward.rs` com Q5_K.
+- **Micro (1 thread, `[512, 2048]`, `examples/bench_moe_quant.rs`):** Q4_K
+  0,020 ms (28,9 GB/s, kernel AVX2 Q8_K); Q5_K 1,037 ms (0,69 GB/s); IQ4_XS
+  0,825 ms (0,68 GB/s); IQ4_NL 0,649 ms (0,91 GB/s). Os novos tipos ainda usam
+  o caminho escalar F32; SIMD/repack fica para a Fase B6, depois de medir.
+  GPU (Vulkan/WGPU) continua sem suporte a esses tipos.
 
 ### Fase A2 — MoE genérico (1–2 dias)
 

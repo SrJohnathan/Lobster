@@ -1,6 +1,6 @@
 //! Decodificação de tensores quantizados com os formatos do core-quant.
 
-use lobster_core_quant::{q4_0, q4_k, q6_k, q8_0};
+use lobster_core_quant::{iq4_nl, iq4_xs, q4_0, q4_k, q5_k, q6_k, q8_0};
 
 use crate::DType;
 
@@ -25,10 +25,25 @@ pub(crate) fn dequantize_to(dtype: DType, data: &[u8], output: &mut [f32]) {
             output,
             q4_k::dequantize_block,
         ),
+        DType::Q5_K => dequantize_blocks::<{ q5_k::BLOCK_BYTES }, { q5_k::BLOCK_VALUES }>(
+            data,
+            output,
+            q5_k::dequantize_block,
+        ),
         DType::Q6_K => dequantize_blocks::<{ q6_k::BLOCK_BYTES }, { q6_k::BLOCK_VALUES }>(
             data,
             output,
             q6_k::dequantize_block,
+        ),
+        DType::IQ4_NL => dequantize_blocks::<{ iq4_nl::BLOCK_BYTES }, { iq4_nl::BLOCK_VALUES }>(
+            data,
+            output,
+            iq4_nl::dequantize_block,
+        ),
+        DType::IQ4_XS => dequantize_blocks::<{ iq4_xs::BLOCK_BYTES }, { iq4_xs::BLOCK_VALUES }>(
+            data,
+            output,
+            iq4_xs::dequantize_block,
         ),
         DType::F32 | DType::F16 => {}
     }
@@ -58,11 +73,29 @@ pub(crate) fn get_f32(dtype: DType, data: &[u8], index: usize) -> Option<f32> {
             lane,
             q4_k::dequantize_block,
         ),
+        DType::Q5_K => block_value::<{ q5_k::BLOCK_BYTES }, { q5_k::BLOCK_VALUES }>(
+            data,
+            block_index,
+            lane,
+            q5_k::dequantize_block,
+        ),
         DType::Q6_K => block_value::<{ q6_k::BLOCK_BYTES }, { q6_k::BLOCK_VALUES }>(
             data,
             block_index,
             lane,
             q6_k::dequantize_block,
+        ),
+        DType::IQ4_NL => block_value::<{ iq4_nl::BLOCK_BYTES }, { iq4_nl::BLOCK_VALUES }>(
+            data,
+            block_index,
+            lane,
+            iq4_nl::dequantize_block,
+        ),
+        DType::IQ4_XS => block_value::<{ iq4_xs::BLOCK_BYTES }, { iq4_xs::BLOCK_VALUES }>(
+            data,
+            block_index,
+            lane,
+            iq4_xs::dequantize_block,
         ),
         DType::F32 | DType::F16 => None,
     }

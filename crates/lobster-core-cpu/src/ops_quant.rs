@@ -11,7 +11,7 @@ use crate::repack_cache::RepackedQ4K;
 use crate::shared_ptr::SharedPtr;
 use crate::slice::{Slice, SliceMut};
 use lobster_core_backend::BackendError;
-use lobster_core_quant::{q4_0, q4_k, q6_k, q8_0};
+use lobster_core_quant::{iq4_nl, iq4_xs, q4_0, q4_k, q5_k, q6_k, q8_0};
 use lobster_core_tensor::{DType, F16, Tensor};
 
 /// Indica se o formato usa o caminho inteiro Q8_K com AVX2/FMA.
@@ -338,10 +338,25 @@ pub(crate) fn dot_row(row_data: &[u8], x: &[f32], dtype: DType) -> f32 {
             x,
             q4_k::dequantize_block,
         ),
+        DType::Q5_K => dot_blocks_f32::<{ q5_k::BLOCK_BYTES }, { q5_k::BLOCK_VALUES }>(
+            row_data,
+            x,
+            q5_k::dequantize_block,
+        ),
         DType::Q6_K => dot_blocks_f32::<{ q6_k::BLOCK_BYTES }, { q6_k::BLOCK_VALUES }>(
             row_data,
             x,
             q6_k::dequantize_block,
+        ),
+        DType::IQ4_NL => dot_blocks_f32::<{ iq4_nl::BLOCK_BYTES }, { iq4_nl::BLOCK_VALUES }>(
+            row_data,
+            x,
+            iq4_nl::dequantize_block,
+        ),
+        DType::IQ4_XS => dot_blocks_f32::<{ iq4_xs::BLOCK_BYTES }, { iq4_xs::BLOCK_VALUES }>(
+            row_data,
+            x,
+            iq4_xs::dequantize_block,
         ),
         DType::F32 | DType::F16 => unreachable!("dot_row chamado apenas para tipos quantizados"),
     }

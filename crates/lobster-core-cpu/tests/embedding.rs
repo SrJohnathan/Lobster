@@ -2,10 +2,16 @@
 
 use lobster_core_backend::Backend;
 use lobster_core_cpu::CpuBackend;
-use lobster_core_quant::{q4_0, q4_k, q6_k, q8_0};
+use lobster_core_quant::{q4_0, q4_k, q5_k, q6_k, q8_0};
 use lobster_core_tensor::{DType, Shape, Tensor};
 
-const FORMATS: [DType; 4] = [DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q6_K];
+const FORMATS: [DType; 5] = [
+    DType::Q8_0,
+    DType::Q4_0,
+    DType::Q4_K,
+    DType::Q5_K,
+    DType::Q6_K,
+];
 
 fn quantize(dtype: DType, values: &[f32]) -> Vec<u8> {
     let mut data = vec![0u8; values.len() / dtype.block_values() * dtype.block_bytes()];
@@ -13,6 +19,7 @@ fn quantize(dtype: DType, values: &[f32]) -> Vec<u8> {
         DType::Q8_0 => q8_0::quantize_row(values, &mut data),
         DType::Q4_0 => q4_0::quantize_row(values, &mut data),
         DType::Q4_K => q4_k::quantize_row(values, &mut data),
+        DType::Q5_K => q5_k::quantize_row(values, &mut data),
         DType::Q6_K => q6_k::quantize_row(values, &mut data),
         other => panic!("formato não quantizado: {}", other.as_str()),
     };
