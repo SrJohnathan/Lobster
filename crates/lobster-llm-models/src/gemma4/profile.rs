@@ -13,7 +13,12 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static LINEAR: AtomicU64 = AtomicU64::new(0);
 static RMS: AtomicU64 = AtomicU64::new(0);
 static ROPE: AtomicU64 = AtomicU64::new(0);
-static GELU: AtomicU64 = AtomicU64::new(0);
+static GELU_FFN: AtomicU64 = AtomicU64::new(0);
+static GELU_PLE: AtomicU64 = AtomicU64::new(0);
+static PLE_PROJ: AtomicU64 = AtomicU64::new(0);
+static PLE_GATE: AtomicU64 = AtomicU64::new(0);
+static PLE_OUT: AtomicU64 = AtomicU64::new(0);
+static PLE_MIX: AtomicU64 = AtomicU64::new(0);
 static PLE_Q5: AtomicU64 = AtomicU64::new(0);
 
 /// Liga o perfil para o processo atual.
@@ -59,9 +64,34 @@ pub(super) fn rope<T>(f: impl FnOnce() -> T) -> T {
     time(&ROPE, f)
 }
 
-/// Mede a aplicação de GELU sobre gate/up e sobre o PLE.
-pub(super) fn gelu<T>(f: impl FnOnce() -> T) -> T {
-    time(&GELU, f)
+/// Mede a aplicação de GELU no FFN (`gate`/`up`).
+pub(super) fn gelu_ffn<T>(f: impl FnOnce() -> T) -> T {
+    time(&GELU_FFN, f)
+}
+
+/// Mede a aplicação de GELU no PLE (`inp_gate` × PLE).
+pub(super) fn gelu_ple<T>(f: impl FnOnce() -> T) -> T {
+    time(&GELU_PLE, f)
+}
+
+/// Mede a projeção inicial do PLE (`per_layer_model_proj`).
+pub(super) fn ple_proj<T>(f: impl FnOnce() -> T) -> T {
+    time(&PLE_PROJ, f)
+}
+
+/// Mede o `input_gate` por camada do PLE.
+pub(super) fn ple_gate<T>(f: impl FnOnce() -> T) -> T {
+    time(&PLE_GATE, f)
+}
+
+/// Mede a projeção de volta por camada do PLE (`proj`).
+pub(super) fn ple_out<T>(f: impl FnOnce() -> T) -> T {
+    time(&PLE_OUT, f)
+}
+
+/// Mede a mistura por camada do PLE (escala, RMS e combinação com a tabela).
+pub(super) fn ple_mix<T>(f: impl FnOnce() -> T) -> T {
+    time(&PLE_MIX, f)
 }
 
 /// Mede a decodificação da linha Q5_K da tabela PLE.
@@ -75,7 +105,12 @@ pub fn take() -> Vec<(&'static str, u64)> {
         ("linear", &LINEAR),
         ("rms", &RMS),
         ("rope", &ROPE),
-        ("gelu", &GELU),
+        ("gelu_ffn", &GELU_FFN),
+        ("gelu_ple", &GELU_PLE),
+        ("ple_proj", &PLE_PROJ),
+        ("ple_gate", &PLE_GATE),
+        ("ple_out", &PLE_OUT),
+        ("ple_mix", &PLE_MIX),
         ("ple_q5", &PLE_Q5),
     ]
     .into_iter()

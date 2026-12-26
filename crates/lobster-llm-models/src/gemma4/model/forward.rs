@@ -192,7 +192,9 @@ impl Gemma4Model {
                 &mut scratch.up,
             )?;
             scratch.activated.resize(scratch.gate.len(), 0.0);
-            profile::gelu(|| math::gelu_mul(&scratch.gate, &scratch.up, &mut scratch.activated));
+            profile::gelu_ffn(|| {
+                math::gelu_mul(&scratch.gate, &scratch.up, &mut scratch.activated);
+            });
             math::linear_into(
                 &mut scratch.linear,
                 backend,
@@ -205,29 +207,33 @@ impl Gemma4Model {
                 *a += *b;
             }
 
-            math::linear_into(
-                &mut scratch.linear,
-                backend,
-                &layer.input_gate,
-                &scratch.x,
-                &mut scratch.gate_ple,
-            )?;
+            profile::ple_gate(|| {
+                math::linear_into(
+                    &mut scratch.linear,
+                    backend,
+                    &layer.input_gate,
+                    &scratch.x,
+                    &mut scratch.gate_ple,
+                )
+            })?;
             let start = i * c.per_layer;
             scratch.gated.resize(scratch.gate_ple.len(), 0.0);
-            profile::gelu(|| {
+            profile::gelu_ple(|| {
                 math::gelu_mul(
                     &scratch.gate_ple,
                     &scratch.ple[start..start + c.per_layer],
                     &mut scratch.gated,
                 );
             });
-            math::linear_into(
-                &mut scratch.linear,
-                backend,
-                &layer.projection,
-                &scratch.gated,
-                &mut scratch.projected,
-            )?;
+            profile::ple_out(|| {
+                math::linear_into(
+                    &mut scratch.linear,
+                    backend,
+                    &layer.projection,
+                    &scratch.gated,
+                    &mut scratch.projected,
+                )
+            })?;
             math::rms(
                 &mut scratch.projected,
                 Some(&layer.post_norm),
@@ -270,22 +276,24 @@ impl Gemma4Model {
     ) -> Result<(), ModelError> {
         let c = &self.config;
         let mut table = self.per_token.row(backend, token)?;
-        math::linear_into(workspace, backend, &self.per_projection, x, out)?;
+        profile::ple_proj(|| math::linear_into(workspace, backend, &self.per_projection, x, out))?;
         let scale = (c.summary.n_embd as f32).sqrt().recip();
         let inv_sqrt_two = std::f32::consts::FRAC_1_SQRT_2;
         let table_scale = (c.per_layer as f32).sqrt() * inv_sqrt_two;
-        for (chunk, row) in out
-            .chunks_exact_mut(c.per_layer)
-            .zip(table.chunks_exact_mut(c.per_layer))
-        {
-            for v in chunk.iter_mut() {
-                *v *= scale;
+        profile::ple_mix(|| {
+            for (chunk, row) in out
+                .chunks_exact_mut(c.per_layer)
+                .zip(table.chunks_exact_mut(c.per_layer))
+            {
+                for v in chunk.iter_mut() {
+                    *v *= scale;
+                }
+                math::rms(chunk, Some(&self.per_norm), c.summary.rms_epsilon);
+                for (p, t) in chunk.iter_mut().zip(row) {
+                    *p = *p * inv_sqrt_two + *t * table_scale;
+                }
             }
-            math::rms(chunk, Some(&self.per_norm), c.summary.rms_epsilon);
-            for (p, t) in chunk.iter_mut().zip(row) {
-                *p = *p * inv_sqrt_two + *t * table_scale;
-            }
-        }
+        });
         Ok(())
     }
 }

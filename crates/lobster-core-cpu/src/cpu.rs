@@ -8,7 +8,7 @@ use lobster_core_tensor::{DType, Tensor};
 
 use crate::pool::SpinPool;
 use crate::q6_k_8x8_cache::{Q6KRepackCache, RepackedQ6K};
-use crate::q8_cache::Q8Cache;
+use crate::q8_cache::{Q8Cache, Q8CacheStats};
 use crate::repack_budget::{RepackBudget, RepackStatus};
 use crate::repack_cache::{RepackCache, RepackedQ4K};
 use crate::repacked::RepackedWeight;
@@ -119,6 +119,20 @@ impl CpuBackend {
     ) -> Option<Arc<Vec<crate::q8k::BlockQ8K>>> {
         self.q8_cache
             .blocks(input, dtype, batch, cols, unsigned_q8, self.pool.as_deref())
+    }
+
+    /// Estatísticas do cache Q8_K (hits, misses e tempo de quantização).
+    ///
+    /// Contadores são sempre acumulados; os tempos de quantização/derivação
+    /// só são medidos com `LOBSTER_Q8_CACHE_PROFILE=1`.
+    #[must_use]
+    pub fn q8_cache_stats(&self) -> Q8CacheStats {
+        self.q8_cache.stats()
+    }
+
+    /// Zera as estatísticas do cache Q8_K.
+    pub fn reset_q8_cache_stats(&self) {
+        self.q8_cache.reset_stats();
     }
 
     /// Prepara ativações Q8_0 para o caminho inteiro.

@@ -245,24 +245,53 @@ impl Backend for TimingBackend<'_> {
 }
 
 /// Nome da medição de produto, separado pelo tipo e forma do peso.
+///
+/// As formas do Gemma 4 E2B (Q4_K/Q6_K e densos F32) são separadas por
+/// projeção para o perfil por operação; as formas do TinyLlama mantêm os nomes
+/// históricos.
 pub fn mat_op(kind: &'static str, weight: &Tensor) -> &'static str {
-    match (kind, weight.dtype()) {
-        ("mat_vec", DType::Q4_K) => "mat_vec_q4k",
-        ("mat_vec", DType::Q6_K) => "mat_vec_q6k",
-        ("mat_vec", DType::F32) => match weight.shape().dims() {
-            [1536, 8960] => "mat_vec_ple_proj",
-            [1536, 256] => "mat_vec_inp_gate",
-            [256, 1536] => "mat_vec_proj",
-            _ => "mat_vec_f32",
+    let dims = weight.shape().dims();
+    match (kind, weight.dtype(), dims) {
+        // --- Gemma 4: Q4_K ---
+        ("mat_vec", DType::Q4_K, [262144, 1536]) => "mv_q4k_output",
+        ("mat_vec", DType::Q4_K, [2048 | 4096, 1536]) => "mv_q4k_attn_q",
+        ("mat_vec", DType::Q4_K, [256 | 512, 1536]) => "mv_q4k_attn_kv",
+        ("mat_vec", DType::Q4_K, [1536, 2048 | 4096]) => "mv_q4k_attn_out",
+        ("mat_vec", DType::Q4_K, [6144 | 12288, 1536]) => "mv_q4k_ffn_gate_up",
+        ("mat_vec", DType::Q4_K, [1536, 6144 | 12288]) => "mv_q4k_ffn_down",
+        ("mat_mul", DType::Q4_K, [2048 | 4096, 1536]) => "mm_q4k_attn_q",
+        ("mat_mul", DType::Q4_K, [256 | 512, 1536]) => "mm_q4k_attn_kv",
+        ("mat_mul", DType::Q4_K, [1536, 2048 | 4096]) => "mm_q4k_attn_out",
+        ("mat_mul", DType::Q4_K, [6144 | 12288, 1536]) => "mm_q4k_ffn_gate_up",
+        ("mat_mul", DType::Q4_K, [1536, 6144 | 12288]) => "mm_q4k_ffn_down",
+        // --- Gemma 4: Q6_K ---
+        ("mat_vec", DType::Q6_K, [256 | 512, 1536]) => "mv_q6k_attn_v",
+        ("mat_vec", DType::Q6_K, [1536, 6144 | 12288]) => "mv_q6k_ffn_down",
+        ("mat_mul", DType::Q6_K, [256 | 512, 1536]) => "mm_q6k_attn_v",
+        ("mat_mul", DType::Q6_K, [1536, 6144 | 12288]) => "mm_q6k_ffn_down",
+        // --- Gemma 4: densos F32 (per_layer_model_proj é BF16 convertido) ---
+        (kind @ ("mat_vec" | "mat_mul"), DType::F32, [8960, 1536]) => match kind {
+            "mat_vec" => "mv_ple_proj",
+            _ => "mm_ple_proj",
         },
-        ("mat_mul", DType::Q4_K) => "mat_mul_q4k",
-        ("mat_mul", DType::Q6_K) => "mat_mul_q6k",
-        ("mat_vec", _) => match weight.shape().dims() {
-            [32000, 2048] => "mat_vec_output",
-            [2048, 5632] => "mat_vec_down",
-            [2048, 2048] => "mat_vec_o",
-            _ => "mat_vec_other",
+        (kind @ ("mat_vec" | "mat_mul"), DType::F32, [256, 1536]) => match kind {
+            "mat_vec" => "mv_ple_gate",
+            _ => "mm_ple_gate",
         },
+        (kind @ ("mat_vec" | "mat_mul"), DType::F32, [1536, 256]) => match kind {
+            "mat_vec" => "mv_ple_out",
+            _ => "mm_ple_out",
+        },
+        // --- TinyLlama (histórico) ---
+        ("mat_vec", DType::Q4_K, _) => "mat_vec_q4k",
+        ("mat_vec", DType::Q6_K, _) => "mat_vec_q6k",
+        ("mat_vec", DType::F32, _) => "mat_vec_f32",
+        ("mat_mul", DType::Q4_K, _) => "mat_mul_q4k",
+        ("mat_mul", DType::Q6_K, _) => "mat_mul_q6k",
+        ("mat_vec", _, [32000, 2048]) => "mat_vec_output",
+        ("mat_vec", _, [2048, 5632]) => "mat_vec_down",
+        ("mat_vec", _, [2048, 2048]) => "mat_vec_o",
+        ("mat_vec", _, _) => "mat_vec_other",
         _ => "mat_mul_other",
     }
 }
@@ -321,7 +350,7 @@ pub fn print_report(
         prompt_len as f64 / (prefill_median / 1000.0),
         gen_tokens as f64 / (decode_median / 1000.0)
     );
-    println!("operacao           fase     chamadas_med  ms_mediana  us_por_chamada");
+    println!("operacao               fase     chamadas_med  ms_mediana  us_por_chamada");
     for (phase, ops) in [("prefill", prefill_ops), ("decode", decode_ops)] {
         for (op, values) in ops {
             let mut ms = values
@@ -337,7 +366,7 @@ pub fn print_report(
             ) as u64;
             let median_ms = median(&mut ms);
             let avg_us = median_ms * 1000.0 / calls.max(1) as f64;
-            println!("{op:<18} {phase:<8} {calls:>12} {median_ms:>11.3} {avg_us:>14.2}");
+            println!("{op:<22} {phase:<8} {calls:>12} {median_ms:>11.3} {avg_us:>14.2}");
         }
     }
 }

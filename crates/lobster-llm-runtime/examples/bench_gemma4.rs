@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use common::{RunResult, TimingBackend, arg, argmax, print_report};
-use lobster_core_cpu::CpuBackend;
+use lobster_core_cpu::{CpuBackend, Q8CacheStats};
 use lobster_core_tensor::{Shape, Tensor};
 use lobster_llm_gguf::GgufFile;
 use lobster_llm_models::{Gemma4Model, gemma4_profile_enable, gemma4_profile_take};
@@ -121,11 +121,13 @@ fn main() {
     gemma4_profile_enable();
     let mut cache = model.new_cache(context).expect("cache");
     let mut logits = Tensor::zeros_f32(Shape::new(vec![vocab])).expect("logits");
+    cpu.reset_q8_cache_stats();
     let prefill_start = Instant::now();
     model
         .forward(&cpu, &prompt, &mut cache, &mut logits)
         .expect("prefill do perfil");
     let prefill_total_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+    let prefill_q8 = cpu.q8_cache_stats();
     let prefill_profile = gemma4_profile_take();
     print_profile(
         "perfil_prefill",
@@ -133,6 +135,8 @@ fn main() {
         prefill_total_ms,
         &prefill_profile,
     );
+    print_q8("q8_prefill", prompt_len, &prefill_q8);
+    cpu.reset_q8_cache_stats();
     let start = Instant::now();
     let mut next = argmax(&logits);
     for _ in 0..gen_tokens {
@@ -142,11 +146,32 @@ fn main() {
         next = argmax(&logits);
     }
     let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let decode_q8 = cpu.q8_cache_stats();
     print_profile(
         "perfil_decode",
         gen_tokens,
         total_ms,
         &gemma4_profile_take(),
+    );
+    print_q8("q8_decode", gen_tokens, &decode_q8);
+}
+
+// Imprime hits/misses e o tempo de quantização do cache Q8_K da fase.
+fn print_q8(label: &str, tokens: usize, stats: &Q8CacheStats) {
+    let calls = stats.hits + stats.misses;
+    let hit_rate = if calls == 0 {
+        0.0
+    } else {
+        100.0 * stats.hits as f64 / calls as f64
+    };
+    println!(
+        "{label} ({tokens} tokens): hits={} misses={} derivadas={} taxa={hit_rate:.1}% quantizacao={:.2} ms derivacao={:.2} ms ({:.2} ms/token)",
+        stats.hits,
+        stats.misses,
+        stats.derived,
+        stats.quantize_ns as f64 / 1e6,
+        stats.derive_ns as f64 / 1e6,
+        (stats.quantize_ns + stats.derive_ns) as f64 / 1e6 / tokens.max(1) as f64
     );
 }
 

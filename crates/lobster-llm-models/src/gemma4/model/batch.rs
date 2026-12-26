@@ -14,7 +14,7 @@ use super::Gemma4Model;
 use super::batch_scratch::ScratchTensor;
 
 /// Tokens processados por lote no prefill do Gemma 4.
-pub(super) const GEMMA4_PREFILL_CHUNK: usize = 64;
+pub(super) const GEMMA4_PREFILL_CHUNK: usize = 128;
 
 /// Tamanho efetivo do bloco de prefill.
 ///
@@ -148,25 +148,27 @@ impl Gemma4Model {
         scratch.norm.get_f32_mut(batch, embd)?.copy_from_slice(&x);
         let ple_input = scratch.norm.get(batch, embd)?;
         let ple_output = scratch.ple.get(batch, ple_width)?;
-        linear_into(backend, &self.per_projection, ple_input, ple_output)?;
+        profile::ple_proj(|| linear_into(backend, &self.per_projection, ple_input, ple_output))?;
         let scale = (embd as f32).sqrt().recip();
         let inv_sqrt_two = std::f32::consts::FRAC_1_SQRT_2;
         let table_scale = (c.per_layer as f32).sqrt() * inv_sqrt_two;
         let ple = scratch.ple.get_f32_mut(batch, ple_width)?;
         for (token, projected) in ple.chunks_exact_mut(ple_width).enumerate() {
             let mut table = self.per_token.row(backend, tokens[token] as usize)?;
-            for (chunk, row) in projected
-                .chunks_exact_mut(c.per_layer)
-                .zip(table.chunks_exact_mut(c.per_layer))
-            {
-                for value in chunk.iter_mut() {
-                    *value *= scale;
+            profile::ple_mix(|| {
+                for (chunk, row) in projected
+                    .chunks_exact_mut(c.per_layer)
+                    .zip(table.chunks_exact_mut(c.per_layer))
+                {
+                    for value in chunk.iter_mut() {
+                        *value *= scale;
+                    }
+                    math::rms(chunk, Some(&self.per_norm), s.rms_epsilon);
+                    for (p, t) in chunk.iter_mut().zip(row) {
+                        *p = *p * inv_sqrt_two + *t * table_scale;
+                    }
                 }
-                math::rms(chunk, Some(&self.per_norm), s.rms_epsilon);
-                for (p, t) in chunk.iter_mut().zip(row) {
-                    *p = *p * inv_sqrt_two + *t * table_scale;
-                }
-            }
+            });
         }
 
         // Seno e cosseno do RoPE por posição do lote (reutilizados nas 35 camadas).
@@ -293,14 +295,22 @@ impl Gemma4Model {
             let gate = scratch.gate.get_f32(batch, ffn)?;
             let up = scratch.up.get_f32(batch, ffn)?;
             let activated = scratch.activated.get_f32_mut(batch, ffn)?;
-            profile::gelu(|| {
-                for t in 0..batch {
-                    let range = t * ffn..(t + 1) * ffn;
-                    math::gelu_mul(
-                        &gate[range.clone()],
-                        &up[range.clone()],
-                        &mut activated[range],
-                    );
+            // Com `ffn` múltiplo de 32 cada token percorre os mesmos blocos
+            // vetoriais em lote ou isolado, mantendo paridade bit a bit; para
+            // larguras menores o caminho escalar depende do alinhamento por
+            // token, então aplicamos o GELU token a token.
+            profile::gelu_ffn(|| {
+                if ffn % 32 == 0 {
+                    math::gelu_mul(gate, up, activated);
+                } else {
+                    for t in 0..batch {
+                        let range = t * ffn..(t + 1) * ffn;
+                        math::gelu_mul(
+                            &gate[range.clone()],
+                            &up[range.clone()],
+                            &mut activated[range],
+                        );
+                    }
                 }
             });
             let activated_t = scratch.activated.get(batch, ffn)?;
@@ -316,7 +326,7 @@ impl Gemma4Model {
             scratch.norm.get_f32_mut(batch, embd)?.copy_from_slice(&x);
             let norm_t = scratch.norm.get(batch, embd)?;
             let gate_ple_t = scratch.gate_ple.get(batch, c.per_layer)?;
-            linear_into(backend, &layer.input_gate, norm_t, gate_ple_t)?;
+            profile::ple_gate(|| linear_into(backend, &layer.input_gate, norm_t, gate_ple_t))?;
             let per_layer = c.per_layer;
             let gate_ple = scratch.gate_ple.get_f32(batch, per_layer)?;
             let gated = scratch.gated.get_f32_mut(batch, per_layer)?;
@@ -326,11 +336,11 @@ impl Gemma4Model {
                 let out_range = t * per_layer..(t + 1) * per_layer;
                 let ple_row = &ple[start..start + per_layer];
                 let gate_row = &gate_ple[out_range.clone()];
-                profile::gelu(|| math::gelu_mul(gate_row, ple_row, &mut gated[out_range]));
+                profile::gelu_ple(|| math::gelu_mul(gate_row, ple_row, &mut gated[out_range]));
             }
             let gated_t = scratch.gated.get(batch, per_layer)?;
             let projected_t = scratch.projected.get(batch, embd)?;
-            linear_into(backend, &layer.projection, gated_t, projected_t)?;
+            profile::ple_out(|| linear_into(backend, &layer.projection, gated_t, projected_t))?;
             let projected = scratch.projected.get_f32_mut(batch, embd)?;
             rms_rows(projected, embd, Some(&layer.post_norm), s.rms_epsilon);
             for (a, b) in x.iter_mut().zip(&*projected) {
