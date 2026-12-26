@@ -29,12 +29,49 @@ pub(crate) unsafe fn q4_k_8x8_q8_k_gemm4_avx2(
     q8: &[&[BlockQ8K]; 4],
     out: &mut [[f32; 8]; 4],
 ) {
-    if f16c_available() {
+    if super::q4_k_8x8_gemm_vnni::vnni_enabled() {
+        // SAFETY: o despacho VNNI verifica AVX2/FMA/VNNI e F16C em runtime.
+        unsafe { super::q4_k_8x8_gemm_vnni::gemm4_avxvnni(group, blocks, q8, out) };
+    } else if f16c_available() {
         // SAFETY: `f16c_available()` confirmou AVX2, FMA e F16C em runtime.
         unsafe { q4_k_8x8_q8_k_gemm4_f16c(group, blocks, q8, out) };
     } else {
         // SAFETY: o chamador garantiu AVX2 e FMA em runtime.
         unsafe { q4_k_8x8_q8_k_gemm4_scalar(group, blocks, q8, out) };
+    }
+}
+
+/// Produto de 8 linhas Q4_K repackadas com 16 tokens Q8_K.
+///
+/// Usa o tile VNNI de 16 tokens quando AVX-VNNI está disponível; sem VNNI,
+/// mantém o GEMM4 AVX2/FMA chamado em quatro grupos de 4 tokens.
+///
+/// # Safety
+///
+/// Requer CPU com AVX2 e FMA (verificado pelo chamador via `available()`),
+/// `group.len() == blocks * 1152` e cada `q8[t].len() >= blocks`.
+pub(crate) unsafe fn q4_k_8x8_q8_k_gemm16_avx2(
+    group: &[u8],
+    blocks: usize,
+    q8: &[&[BlockQ8K]; 16],
+    out: &mut [[f32; 8]; 16],
+) {
+    if super::q4_k_8x8_gemm_vnni::vnni_enabled() {
+        // SAFETY: o despacho VNNI verifica AVX2/FMA/VNNI e F16C em runtime.
+        unsafe {
+            super::q4_k_8x8_gemm16_vnni::q4_k_8x8_q8_k_gemm16_avxvnni(group, blocks, q8, out)
+        };
+        return;
+    }
+    for rp in 0..4 {
+        let base = rp * 4;
+        let q8_4 = [q8[base], q8[base + 1], q8[base + 2], q8[base + 3]];
+        let mut values = [[0.0f32; 8]; 4];
+        // SAFETY: AVX2+FMA verificados pelo chamador; blocos completos.
+        unsafe {
+            q4_k_8x8_q8_k_gemm4_avx2(group, blocks, &q8_4, &mut values);
+        }
+        out[base..base + 4].copy_from_slice(&values);
     }
 }
 

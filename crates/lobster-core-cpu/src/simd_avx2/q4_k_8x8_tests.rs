@@ -104,6 +104,55 @@ fn gemm4_8x8_bate_com_gemv_por_token() {
 }
 
 #[test]
+fn gemm4_vnni_bate_com_avx2_e_referencia() {
+    if !available() || !vnni_available() {
+        return;
+    }
+    let cols = 1024;
+    let blocks = cols / q4_k::BLOCK_VALUES;
+    let (original, repacked) = quantized_group(0x7171, cols);
+    let mut q8_blocks: Vec<Vec<BlockQ8K>> = Vec::new();
+    for seed in [0x5101u64, 0x5202, 0x5303, 0x5404] {
+        let mut q8 = Vec::new();
+        quantize_row(&values(seed, cols), &mut q8);
+        q8_blocks.push(q8);
+    }
+    let refs: [&[BlockQ8K]; 4] = [&q8_blocks[0], &q8_blocks[1], &q8_blocks[2], &q8_blocks[3]];
+    let mut vnni = [[0.0f32; 8]; 4];
+    let mut avx2 = [[0.0f32; 8]; 4];
+    // SAFETY: os dois recursos foram detectados e os blocos estão completos.
+    unsafe {
+        if f16c_available() {
+            q4_k_8x8_gemm_vnni::gemm4_vnni_f16c(&repacked, blocks, &refs, &mut vnni);
+        } else {
+            q4_k_8x8_gemm_vnni::gemm4_vnni_scalar(&repacked, blocks, &refs, &mut vnni);
+        }
+        q4_k_8x8_gemm::q4_k_8x8_q8_k_gemm4_scalar(&repacked, blocks, &refs, &mut avx2);
+    }
+    let row_bytes = blocks * q4_k::BLOCK_BYTES;
+    for token in 0..4 {
+        for row in 0..8 {
+            let expected = q8k_ref::dot_q4_k_q8_k(
+                &original[row * row_bytes..(row + 1) * row_bytes],
+                refs[token],
+            );
+            assert_close(
+                vnni[token][row],
+                avx2[token][row],
+                1e-5,
+                &format!("vnni vs avx2 token {token} linha {row}"),
+            );
+            assert_close(
+                vnni[token][row],
+                expected,
+                1e-4,
+                &format!("vnni vs referência token {token} linha {row}"),
+            );
+        }
+    }
+}
+
+#[test]
 fn gemv_rejeita_tokens_com_blocos_insuficientes_em_debug() {
     // A checagem de limites em `debug_assert` não faz parte da API pública;
     // este teste garante apenas que o kernel aceita a quantidade declarada.
@@ -173,5 +222,55 @@ fn f16c_e_scalar_concordam_no_gemv_e_no_gemm4() {
                 &format!("gemm4 f16c vs scalar token {token} linha {row}"),
             );
         }
+    }
+}
+
+#[test]
+fn gemm16_8x8_bate_com_gemm4_e_referencia() {
+    if !available() {
+        return;
+    }
+    let cols = 512;
+    let blocks = cols / q4_k::BLOCK_VALUES;
+    let (original, repacked) = quantized_group(0x3232, cols);
+    let mut q8_blocks: Vec<Vec<BlockQ8K>> = Vec::new();
+    for index in 0..16u64 {
+        let mut q8 = Vec::new();
+        quantize_row(&values(0x6100 + index, cols), &mut q8);
+        q8_blocks.push(q8);
+    }
+    let refs: [&[BlockQ8K]; 16] = std::array::from_fn(|t| q8_blocks[t].as_slice());
+    let mut out = [[0.0f32; 8]; 16];
+    // SAFETY: `available()` confirmou AVX2/FMA e os blocos estão completos.
+    unsafe { q4_k_8x8_q8_k_gemm16_avx2(&repacked, blocks, &refs, &mut out) };
+    for rp in 0..4 {
+        let base = rp * 4;
+        let refs4 = [refs[base], refs[base + 1], refs[base + 2], refs[base + 3]];
+        let mut values = [[0.0f32; 8]; 4];
+        // SAFETY: mesmas precondições do GEMM16.
+        unsafe { q4_k_8x8_q8_k_gemm4_avx2(&repacked, blocks, &refs4, &mut values) };
+        for r in 0..4 {
+            for row in 0..8 {
+                assert_close(
+                    out[base + r][row],
+                    values[r][row],
+                    2e-5,
+                    &format!("gemm16 vs gemm4 token {} linha {row}", base + r),
+                );
+            }
+        }
+    }
+    for (row, value) in out[3].iter().enumerate() {
+        let start = row * blocks * q4_k::BLOCK_BYTES;
+        let expected = q8k_ref::dot_q4_k_q8_k(
+            &original[start..start + blocks * q4_k::BLOCK_BYTES],
+            refs[3],
+        );
+        assert_close(
+            *value,
+            expected,
+            1e-4,
+            &format!("gemm16 vs referência linha {row}"),
+        );
     }
 }

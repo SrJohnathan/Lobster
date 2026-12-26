@@ -14,18 +14,20 @@ fn reference(
     head_dim: usize,
     capacity: usize,
     start_position: usize,
+    window: Option<usize>,
     scale: f32,
 ) -> Vec<f32> {
     let group = n_heads / n_kv;
     let mut output = vec![0.0f32; batch * n_heads * head_dim];
     for token in 0..batch {
         let seq_len = start_position + token + 1;
+        let first = window.map_or(0, |limit| seq_len.saturating_sub(limit));
         for h in 0..n_heads {
-            let kv_base = (h / group) * capacity * head_dim;
+            let kv_base = ((h / group) * capacity + first) * head_dim;
             let q_base = (token * n_heads + h) * head_dim;
-            let mut scores: Vec<f32> = (0..seq_len)
+            let mut scores: Vec<f32> = (first..seq_len)
                 .map(|position| {
-                    let k_base = kv_base + position * head_dim;
+                    let k_base = kv_base + (position - first) * head_dim;
                     let dot: f32 = (0..head_dim)
                         .map(|dim| query[q_base + dim] * keys[k_base + dim])
                         .sum();
@@ -77,7 +79,7 @@ fn atencao_vetorizada_concorda_com_referencia() {
         let keys = fixture(n_kv * capacity * head_dim, 0x200 + head_dim as u64);
         let values = fixture(n_kv * capacity * head_dim, 0x300 + head_dim as u64);
         let expected = reference(
-            &query, &keys, &values, batch, n_heads, n_kv, head_dim, capacity, start, 0.37,
+            &query, &keys, &values, batch, n_heads, n_kv, head_dim, capacity, start, None, 0.37,
         );
         let mut output = vec![0.0f32; expected.len()];
         // SAFETY: AVX2/FMA detectados e os buffers cobrem as formas.
@@ -126,6 +128,7 @@ fn query_unica_usa_seq_len_completo() {
         head_dim,
         capacity,
         seq_len - 1,
+        None,
         0.125,
     );
     let mut output = vec![0.0f32; expected.len()];
@@ -151,5 +154,48 @@ fn query_unica_usa_seq_len_completo() {
             (actual - reference).abs() <= tolerance,
             "{actual} vs {reference}"
         );
+    }
+}
+
+#[test]
+fn grupo_mqa_com_janela_concorda_com_referencia() {
+    if !crate::simd_avx2::available() {
+        return;
+    }
+    // Caso do Gemma 4: oito cabeças de consulta compartilham uma cabeça KV.
+    for head_dim in [3usize, 17, 64] {
+        let (n_heads, n_kv, capacity, batch, start, window) =
+            (8usize, 1usize, 12usize, 4usize, 7usize, Some(5usize));
+        let query = fixture(batch * n_heads * head_dim, 0x700 + head_dim as u64);
+        let keys = fixture(n_kv * capacity * head_dim, 0x800 + head_dim as u64);
+        let values = fixture(n_kv * capacity * head_dim, 0x900 + head_dim as u64);
+        let expected = reference(
+            &query, &keys, &values, batch, n_heads, n_kv, head_dim, capacity, start, window, 0.21,
+        );
+        let mut output = vec![0.0f32; expected.len()];
+        // SAFETY: AVX2/FMA detectados e os buffers cobrem as formas.
+        unsafe {
+            attention_batch_f32(
+                &query,
+                &keys,
+                &values,
+                &mut output,
+                batch,
+                n_heads,
+                n_kv,
+                head_dim,
+                capacity,
+                start,
+                window,
+                0.21,
+            );
+        }
+        for (index, (actual, reference)) in output.iter().zip(&expected).enumerate() {
+            let tolerance = 2e-5 * (1.0 + reference.abs());
+            assert!(
+                (actual - reference).abs() <= tolerance,
+                "head_dim={head_dim} índice {index}: {actual} vs {reference}"
+            );
+        }
     }
 }

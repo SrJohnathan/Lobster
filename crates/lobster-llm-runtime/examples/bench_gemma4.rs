@@ -117,14 +117,22 @@ fn main() {
         &decode_ops,
     );
 
-    // Perfil detalhado do decode: categorias do modelo fora do backend.
+    // Perfil detalhado: categorias do modelo fora do backend no prefill e no decode.
     gemma4_profile_enable();
     let mut cache = model.new_cache(context).expect("cache");
     let mut logits = Tensor::zeros_f32(Shape::new(vec![vocab])).expect("logits");
+    let prefill_start = Instant::now();
     model
         .forward(&cpu, &prompt, &mut cache, &mut logits)
         .expect("prefill do perfil");
-    let _ = gemma4_profile_take();
+    let prefill_total_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+    let prefill_profile = gemma4_profile_take();
+    print_profile(
+        "perfil_prefill",
+        prompt_len,
+        prefill_total_ms,
+        &prefill_profile,
+    );
     let start = Instant::now();
     let mut next = argmax(&logits);
     for _ in 0..gen_tokens {
@@ -134,20 +142,29 @@ fn main() {
         next = argmax(&logits);
     }
     let total_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let profile = gemma4_profile_take();
-    println!("perfil_decode ({gen_tokens} tokens, total {total_ms:.1} ms):");
+    print_profile(
+        "perfil_decode",
+        gen_tokens,
+        total_ms,
+        &gemma4_profile_take(),
+    );
+}
+
+// Imprime os contadores do modelo e o tempo restante fora deles.
+fn print_profile(label: &str, tokens: usize, total_ms: f64, profile: &[(&str, u64)]) {
+    println!("{label} ({tokens} tokens, total {total_ms:.1} ms):");
     let mut sum_ms = 0.0;
-    for (name, nanos) in &profile {
+    for (name, nanos) in profile {
         let ms = *nanos as f64 / 1e6;
         sum_ms += ms;
         println!(
             "  {name:<10} {ms:>8.2} ms  ({:.2} ms/token)",
-            ms / gen_tokens as f64
+            ms / tokens as f64
         );
     }
+    let rest = total_ms - sum_ms;
     println!(
-        "  resto      {:>8.2} ms  ({:.2} ms/token)",
-        total_ms - sum_ms,
-        (total_ms - sum_ms) / gen_tokens as f64
+        "  resto      {rest:>8.2} ms  ({:.2} ms/token)",
+        rest / tokens as f64
     );
 }

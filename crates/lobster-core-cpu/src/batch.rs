@@ -59,10 +59,20 @@ pub(crate) fn mat_mul(
                 backend.q8_0_packed(weight).as_deref(),
             );
         }
-        let q8 = backend.q8_blocks(input, weight.dtype(), batch, cols);
+        // O Q6_K repackado usa ativação Q8_K deslocada para `u8`; os demais
+        // caminhos (Q4_K e fallback bruto) usam a codificação assinada.
+        let packed_candidate = if crate::ops_quant::use_q8k_kernel(weight.dtype()) {
+            backend.repacked_weight(weight)
+        } else {
+            None
+        };
+        let unsigned_q8 = packed_candidate
+            .as_ref()
+            .is_some_and(|packed| packed.uses_unsigned_q8());
+        let q8 = backend.q8_blocks(input, weight.dtype(), batch, cols, unsigned_q8);
         let q8_slice = q8.as_deref().map(Vec::as_slice);
         let packed = if q8_slice.is_some() {
-            backend.repacked_q4k(weight)
+            packed_candidate
         } else {
             None
         };

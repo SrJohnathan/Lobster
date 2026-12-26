@@ -40,6 +40,13 @@ pub(super) fn linear_into(
 // RMSNorm é aplicado separadamente a cada cabeça ou segmento PLE.
 pub(super) fn rms(input: &mut [f32], weight: Option<&[f32]>, epsilon: f32) {
     profile::rms(|| {
+        #[cfg(target_arch = "x86_64")]
+        if super::simd::available() {
+            // SAFETY: AVX2/FMA detectados e o peso, quando presente, tem o
+            // mesmo comprimento da entrada (contrato dos chamadores).
+            unsafe { super::simd::rms(input, weight, epsilon) };
+            return;
+        }
         let mean = input.iter().map(|v| v * v).sum::<f32>() / input.len() as f32;
         let scale = (mean + epsilon).sqrt().recip();
         for (i, value) in input.iter_mut().enumerate() {

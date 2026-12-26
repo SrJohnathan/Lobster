@@ -195,7 +195,7 @@ pub(crate) fn mat_vec_parallel(
     Ok(())
 }
 
-/// Produto matriz-vetor com peso Q4_K repackado em 8×8 (kernels AVX2).
+/// Produto matriz-vetor com peso quantizado repackado em 8×8 (kernels AVX2).
 ///
 /// O chamador garante AVX2/FMA (repack só é criado nesse caso), forma
 /// compatível e `q8` com um bloco por bloco de coluna.

@@ -33,12 +33,20 @@ pub(crate) fn mat_mul(
     } else {
         return false;
     };
-    let (Some(x), Some(y)) = (input.as_f32(), output.as_f32_mut()) else {
+    let (Some(x), Some(y_buf)) = (input.as_f32(), output.as_f32_mut()) else {
         return false;
     };
+    let y = y_buf.as_mut_ptr();
+    if let Weight::F32(w) = weights
+        && dense_blocked_enabled()
+    {
+        let target = SharedPtr::new(y);
+        super::dense_batch_f32::mat_mul(w, x, &target, rows, cols, batch, backend.pool());
+        return true;
+    }
     if let Some(pool) = backend.pool() {
         let workers = pool.threads();
-        let target = SharedPtr::new(y.as_mut_ptr());
+        let target = SharedPtr::new(y);
         pool.execute(move |worker| {
             let chunk = batch.div_ceil(workers);
             let start = (worker * chunk).min(batch);
@@ -48,9 +56,19 @@ pub(crate) fn mat_mul(
             fill(weights, x, out, cols, rows, start);
         });
     } else {
-        fill(weights, x, y, cols, rows, 0);
+        // SAFETY: sem pool, o chamador é o único escritor de `batch * rows`.
+        let out = unsafe { std::slice::from_raw_parts_mut(y, batch * rows) };
+        fill(weights, x, out, cols, rows, 0);
     }
     true
+}
+
+// `LOBSTER_DENSE_BLOCKED=0` força o caminho antigo (token a token) para A/B.
+fn dense_blocked_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("LOBSTER_DENSE_BLOCKED").as_deref() != Some(std::ffi::OsStr::new("0"))
+    })
 }
 
 // Cada linha de entrada produz uma linha de saída contígua.

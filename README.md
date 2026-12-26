@@ -15,7 +15,7 @@ de GPU. A validação de cada plataforma ainda está em andamento.
 - Inferência Llama e Qwen2, com suporte ao Gemma 4 E2B denso (prefill em lote, atenção e GELU/RoPE vetorizados no CPU).
 - Geração de texto, chat, amostragem e streaming.
 - Entrada visual inicial para Gemma 4 E2B e LLaVA 1.5 com mmproj compatível.
-- CPU com caminhos escalares e SIMD (AVX2/FMA/F16C e AVX-VNNI opcional): Q8_0 inteiro com repack 8×8 e GEMM de 4 tokens, K-quants com Q8_K, atenção com janela (AVX2 + paralela por cabeças), SwiGLU/GELU/RoPE vetorizados, `mat_vec` denso AVX2 e pool próprio.
+- CPU com caminhos escalares e SIMD (AVX2/FMA/F16C e AVX-VNNI quando disponível): Q8_0 inteiro com repack 8×8 e GEMM de 4 tokens, K-quants com Q8_K e repack 8×8 (Q4_K/Q6_K) no prefill, atenção com janela (AVX2 + paralela por cabeças), SwiGLU/GELU/RoPE vetorizados, `mat_vec` denso AVX2 e pool próprio.
 - Backends opcionais Vulkan e WGPU, CLI e servidor HTTP compatível com a API OpenAI.
 
 Os formatos, arquiteturas e backends têm níveis diferentes de validação.
@@ -60,25 +60,30 @@ modelo e backend. A comparação com llama.cpp depende da configuração e do
 hardware utilizados.
 
 Em `x86_64` com AVX2/FMA, pesos Q8_0 usam por padrão o produto inteiro
-(ativações quantizadas em Q8_0, como o llama.cpp), com repack 8×8 preparado
-na carga e GEMM de 4 tokens no prefill; AVX-VNNI é usado quando disponível.
-Isso difere ~1,4% nos logits do caminho F32 exato e adiciona uma cópia
-privada dos pesos elegíveis em RAM. Q4_K e Q8_0 compartilham um orçamento
-único de repack (padrão: metade da RAM disponível; a carga guarda estado,
-bytes usados, limite e motivo em `repack_stats()` e só imprime no stderr com
-`LOBSTER_REPACK_LOG=1`; modelos grandes ficam sem repack automaticamente). Para voltar ao caminho F32 use
+(ativações quantizadas em Q8_0, como o llama.cpp). Q4_K, Q6_K e Q8_0 têm
+repack 8×8 preparado na carga e GEMM de 4 tokens no prefill, com AVX-VNNI
+quando disponível: Q4_K e Q8_0 mantêm o tamanho original do peso; o Q6_K
+repackado é expandido (~30,5% maior) e usado só no prefill — no decode um
+token, o Q6_K bruto é mais barato em banda e permanece no kernel AVX2. Os
+três repacks compartilham um orçamento único (padrão: metade da RAM
+disponível; a carga guarda estado, bytes usados, limite e motivo em
+`repack_stats()` e só imprime no stderr com `LOBSTER_REPACK_LOG=1`; modelos
+grandes ficam sem repack automaticamente). O Q8_0 inteiro difere ~1,4% nos
+logits do caminho F32 exato. Para voltar o Q8_0 ao caminho F32 use
 `LOBSTER_Q8_0_INTEGER=0`; para desligar todos os repacks use
-`LOBSTER_REPACK=0` (ou `LOBSTER_REPACK_MAX_MB=0`); para desligar só o Q8_0
-use `LOBSTER_Q8_0_REPACK=0`; para ajustar o orçamento use
-`LOBSTER_REPACK_MAX_MB=<MiB>`; para desligar VNNI use `LOBSTER_Q8_0_VNNI=0`.
+`LOBSTER_REPACK=0` (ou `LOBSTER_REPACK_MAX_MB=0`); para desligar só um deles
+use `LOBSTER_Q8_0_REPACK=0` ou `LOBSTER_Q6_K_REPACK=0`; para ajustar o
+orçamento use `LOBSTER_REPACK_MAX_MB=<MiB>`; para desligar VNNI use
+`LOBSTER_Q8_0_VNNI=0`, `LOBSTER_Q4_K_VNNI=0` ou `LOBSTER_Q6_K_VNNI=0`.
 O fallback permanece ativo em CPUs sem AVX2.
 Detalhes e medições (com llama.cpp compilado com AVX-VNNI) em
-[docs/q8-llama-gap.md](docs/q8-llama-gap.md) e
-[docs/q8-0-integer.md](docs/q8-0-integer.md).
+[docs/q8-llama-gap.md](docs/q8-llama-gap.md),
+[docs/q8-0-integer.md](docs/q8-0-integer.md) e
+[docs/gemma4.md](docs/gemma4.md).
 
-Há também um experimento AVX-VNNI para produtos Q6_K × Q8_K. Ele fica
-desativado por padrão porque o microbenchmark local favoreceu AVX2. Para
-experimentá-lo, defina `LOBSTER_CPU_VNNI=1` antes de iniciar o processo.
+O kernel Q6_K bruto (decode) mantém um experimento AVX-VNNI desativado por
+padrão porque o microbenchmark local favoreceu AVX2; para experimentá-lo,
+defina `LOBSTER_CPU_VNNI=1` antes de iniciar o processo.
 
 ## Uso rápido
 

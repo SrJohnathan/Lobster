@@ -81,8 +81,11 @@ impl Backend for CpuBackend {
                     self.q8_0_packed(weight).as_deref(),
                 );
             }
-            let q8 = self.q8_blocks(input, weight.dtype(), 1, cols);
+            let q8 = self.q8_blocks(input, weight.dtype(), 1, cols, false);
             let q8_slice = q8.as_deref().map(Vec::as_slice);
+            // No decode, só o Q4_K repackado compensa: o bloco Q6_K 8×8
+            // expandido tem ~30% mais bytes e perde para o kernel bruto
+            // limitado por banda. O Q6_K repackado fica para o prefill.
             let packed = if q8_slice.is_some() {
                 self.repacked_q4k(weight)
             } else {
@@ -360,6 +363,12 @@ impl Backend for CpuBackend {
                     missing = missing.saturating_add(bytes);
                 }
             }
+            if let Some(bytes) = self.repacked_q6k_bytes(weight) {
+                eligible = eligible.saturating_add(bytes);
+                if !self.repacked_q6k_cached(weight) {
+                    missing = missing.saturating_add(bytes);
+                }
+            }
             #[cfg(target_arch = "x86_64")]
             if let Some(bytes) = self.q8_0_repack_bytes(weight) {
                 eligible = eligible.saturating_add(bytes);
@@ -383,6 +392,7 @@ impl Backend for CpuBackend {
                 // O repack é opcional: formas inelegíveis seguem no caminho
                 // original sem erro.
                 let _ = self.repacked_q4k(weight);
+                let _ = self.repacked_q6k(weight);
                 #[cfg(target_arch = "x86_64")]
                 let _ = self.q8_0_packed(weight);
             }

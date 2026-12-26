@@ -11,35 +11,42 @@ use crate::ModelError;
 
 use super::super::{Gemma4Cache, math, profile};
 use super::Gemma4Model;
+use super::batch_scratch::ScratchTensor;
 
 /// Tokens processados por lote no prefill do Gemma 4.
 pub(super) const GEMMA4_PREFILL_CHUNK: usize = 64;
-
-// Produto linear em lote: `input` tem forma `[batch, colunas]` e o resultado
-// `[batch, linhas]` volta como `Vec<f32>`.
-fn linear(backend: &dyn Backend, weight: &Tensor, input: &Tensor) -> Result<Vec<f32>, ModelError> {
-    let dims = weight.shape().dims();
-    if dims.len() != 2 {
-        return Err(ModelError::InvalidConfig("peso linear Gemma 4 inválido"));
-    }
-    let batch = input.shape().dims()[0];
-    let mut output = Tensor::zeros_f32(Shape::new(vec![batch, dims[0]]))?;
-    backend.mat_mul(weight, input, &mut output)?;
-    output
-        .into_f32()
-        .ok_or(ModelError::InvalidConfig("saída linear deve ser F32"))
-}
-
-// Tensor `[batch, width]` a partir de um buffer F32 já preenchido.
-fn rows_tensor(data: Vec<f32>, batch: usize, width: usize) -> Result<Tensor, ModelError> {
-    Ok(Tensor::from_f32(Shape::new(vec![batch, width]), data)?)
-}
 
 // Aplica RMSNorm por linha em `data` com `width` valores por linha.
 fn rms_rows(data: &mut [f32], width: usize, weight: Option<&[f32]>, epsilon: f32) {
     for row in data.chunks_exact_mut(width) {
         math::rms(row, weight, epsilon);
     }
+}
+
+// Copia `src` para o rascunho de norma e aplica RMSNorm por linha.
+fn rms_copy_into(
+    scratch: &mut ScratchTensor,
+    src: &[f32],
+    batch: usize,
+    width: usize,
+    weight: Option<&[f32]>,
+    epsilon: f32,
+) -> Result<(), ModelError> {
+    let dst = scratch.get_f32_mut(batch, width)?;
+    dst.copy_from_slice(src);
+    rms_rows(dst, width, weight, epsilon);
+    Ok(())
+}
+
+// Produto linear em lote gravando no rascunho de saída.
+fn linear_into(
+    backend: &dyn Backend,
+    weight: &Tensor,
+    input: &Tensor,
+    output: &mut Tensor,
+) -> Result<(), ModelError> {
+    backend.mat_mul(weight, input, output)?;
+    Ok(())
 }
 
 // Seno e cosseno do RoPE de uma posição do lote (local e global).
@@ -59,6 +66,41 @@ fn rope_for(tables: &RopeTables, local: bool) -> (&[f32], &[f32]) {
     }
 }
 
+/// Rascunhos reutilizados por todas as camadas de um lote de prefill.
+struct BatchScratch {
+    norm: ScratchTensor,
+    q: ScratchTensor,
+    k: ScratchTensor,
+    v: ScratchTensor,
+    attn: ScratchTensor,
+    projected: ScratchTensor,
+    gate: ScratchTensor,
+    up: ScratchTensor,
+    activated: ScratchTensor,
+    ple: ScratchTensor,
+    gate_ple: ScratchTensor,
+    gated: ScratchTensor,
+}
+
+impl BatchScratch {
+    const fn new() -> Self {
+        Self {
+            norm: ScratchTensor::new(),
+            q: ScratchTensor::new(),
+            k: ScratchTensor::new(),
+            v: ScratchTensor::new(),
+            attn: ScratchTensor::new(),
+            projected: ScratchTensor::new(),
+            gate: ScratchTensor::new(),
+            up: ScratchTensor::new(),
+            activated: ScratchTensor::new(),
+            ple: ScratchTensor::new(),
+            gate_ple: ScratchTensor::new(),
+            gated: ScratchTensor::new(),
+        }
+    }
+}
+
 impl Gemma4Model {
     // Executa um lote de até `GEMMA4_PREFILL_CHUNK` tokens a partir de `cache.len()`.
     pub(super) fn forward_batch(
@@ -73,6 +115,7 @@ impl Gemma4Model {
         let batch = tokens.len();
         let start_position = cache.len();
         let embd = s.n_embd;
+        let mut scratch = BatchScratch::new();
 
         // Embeddings do lote, com a mesma escala aplicada no caminho unitário.
         let mut x_tensor = Tensor::zeros_f32(Shape::new(vec![batch, embd]))?;
@@ -87,12 +130,14 @@ impl Gemma4Model {
 
         // PLE: projeção do embedding em lote + linha da tabela por token.
         let ple_width = c.per_layer * s.n_layers;
-        let x_tensor = rows_tensor(x.clone(), batch, embd)?;
-        let mut ple = linear(backend, &self.per_projection, &x_tensor)?;
-        drop(x_tensor);
+        scratch.norm.get_f32_mut(batch, embd)?.copy_from_slice(&x);
+        let ple_input = scratch.norm.get(batch, embd)?;
+        let ple_output = scratch.ple.get(batch, ple_width)?;
+        linear_into(backend, &self.per_projection, ple_input, ple_output)?;
         let scale = (embd as f32).sqrt().recip();
         let inv_sqrt_two = std::f32::consts::FRAC_1_SQRT_2;
         let table_scale = (c.per_layer as f32).sqrt() * inv_sqrt_two;
+        let ple = scratch.ple.get_f32_mut(batch, ple_width)?;
         for (token, projected) in ple.chunks_exact_mut(ple_width).enumerate() {
             let mut table = self.per_token.row(backend, tokens[token] as usize)?;
             for (chunk, row) in projected
@@ -131,10 +176,18 @@ impl Gemma4Model {
             let ffn = spec.ffn;
 
             // Atenção: normas, projeções em lote, RoPE/norma por cabeça.
-            let mut norm = x.clone();
-            rms_rows(&mut norm, embd, Some(&layer.norm), s.rms_epsilon);
-            let norm_tensor = rows_tensor(norm, batch, embd)?;
-            let mut q = linear(backend, &layer.q, &norm_tensor)?;
+            rms_copy_into(
+                &mut scratch.norm,
+                &x,
+                batch,
+                embd,
+                Some(&layer.norm),
+                s.rms_epsilon,
+            )?;
+            let norm_t = scratch.norm.get(batch, embd)?;
+            let q_t = scratch.q.get(batch, q_dim)?;
+            linear_into(backend, &layer.q, norm_t, q_t)?;
+            let q = scratch.q.get_f32_mut(batch, q_dim)?;
             for t in 0..batch {
                 let row = &mut q[t * q_dim..(t + 1) * q_dim];
                 for head in row.chunks_exact_mut(dim) {
@@ -148,15 +201,26 @@ impl Gemma4Model {
                     .k
                     .as_ref()
                     .ok_or(ModelError::InvalidConfig("K ausente"))?;
-                let mut k = linear(backend, k_weight, &norm_tensor)?;
-                let mut v = match &layer.v {
-                    Some(weight) => linear(backend, weight, &norm_tensor)?,
-                    None => k.clone(),
-                };
+                let norm_t = scratch.norm.get(batch, embd)?;
+                let k_t = scratch.k.get(batch, kv_dim)?;
+                linear_into(backend, k_weight, norm_t, k_t)?;
+                match &layer.v {
+                    Some(weight) => {
+                        let v_t = scratch.v.get(batch, kv_dim)?;
+                        linear_into(backend, weight, norm_t, v_t)?;
+                    }
+                    None => {
+                        let k_values = scratch.k.get_f32(batch, kv_dim)?;
+                        let v_values = scratch.v.get_f32_mut(batch, kv_dim)?;
+                        v_values.copy_from_slice(k_values);
+                    }
+                }
                 let k_norm = layer
                     .k_norm
                     .as_ref()
                     .ok_or(ModelError::InvalidConfig("K norm ausente"))?;
+                let k = scratch.k.get_f32_mut(batch, kv_dim)?;
+                let v = scratch.v.get_f32_mut(batch, kv_dim)?;
                 for t in 0..batch {
                     let k_row = &mut k[t * kv_dim..(t + 1) * kv_dim];
                     let v_row = &mut v[t * kv_dim..(t + 1) * kv_dim];
@@ -171,62 +235,77 @@ impl Gemma4Model {
                     cache.write(i, start_position + t, k_row, v_row, s.n_kv_heads, dim)?;
                 }
             }
-            drop(norm_tensor);
-            let mut q3 = rows_tensor(q, batch, q_dim)?;
-            q3.reshape(Shape::new(vec![batch, s.n_heads, dim]))?;
-            let mut attn = Tensor::zeros_f32(Shape::new(vec![batch, s.n_heads, dim]))?;
+            let q_t = scratch.q.get(batch, q_dim)?;
+            q_t.reshape(Shape::new(vec![batch, s.n_heads, dim]))?;
+            let attn_t = scratch.attn.get(batch, q_dim)?;
+            attn_t.reshape(Shape::new(vec![batch, s.n_heads, dim]))?;
             let window = spec.local.then_some(c.window);
             backend.attention_batch_windowed(
-                &q3,
+                q_t,
                 cache.keys(spec.kv_source)?,
                 cache.values(spec.kv_source)?,
                 start_position,
                 window,
                 1.0,
-                &mut attn,
+                attn_t,
             )?;
-            attn.reshape(Shape::new(vec![batch, q_dim]))?;
-            let mut projected = linear(backend, &layer.attention_out, &attn)?;
-            rms_rows(
-                &mut projected,
-                embd,
-                Some(&layer.attention_post),
-                s.rms_epsilon,
-            );
-            for (a, b) in x.iter_mut().zip(&projected) {
+            q_t.reshape(Shape::new(vec![batch, q_dim]))?;
+            attn_t.reshape(Shape::new(vec![batch, q_dim]))?;
+            let attn_t = scratch.attn.get(batch, q_dim)?;
+            let projected_t = scratch.projected.get(batch, embd)?;
+            linear_into(backend, &layer.attention_out, attn_t, projected_t)?;
+            let projected = scratch.projected.get_f32_mut(batch, embd)?;
+            rms_rows(projected, embd, Some(&layer.attention_post), s.rms_epsilon);
+            for (a, b) in x.iter_mut().zip(&*projected) {
                 *a += *b;
             }
 
             // FFN: gate/up em lote, GELU por token, down em lote.
-            let mut norm = x.clone();
-            rms_rows(&mut norm, embd, Some(&layer.ffn_norm), s.rms_epsilon);
-            let norm_tensor = rows_tensor(norm, batch, embd)?;
-            let gate = linear(backend, &layer.gate, &norm_tensor)?;
-            let up = linear(backend, &layer.up, &norm_tensor)?;
-            let mut activated = vec![0.0f32; batch * ffn];
-            for t in 0..batch {
-                let range = t * ffn..(t + 1) * ffn;
-                profile::gelu(|| {
+            rms_copy_into(
+                &mut scratch.norm,
+                &x,
+                batch,
+                embd,
+                Some(&layer.ffn_norm),
+                s.rms_epsilon,
+            )?;
+            let norm_t = scratch.norm.get(batch, embd)?;
+            let gate_t = scratch.gate.get(batch, ffn)?;
+            linear_into(backend, &layer.gate, norm_t, gate_t)?;
+            let norm_t = scratch.norm.get(batch, embd)?;
+            let up_t = scratch.up.get(batch, ffn)?;
+            linear_into(backend, &layer.up, norm_t, up_t)?;
+            let gate = scratch.gate.get_f32(batch, ffn)?;
+            let up = scratch.up.get_f32(batch, ffn)?;
+            let activated = scratch.activated.get_f32_mut(batch, ffn)?;
+            profile::gelu(|| {
+                for t in 0..batch {
+                    let range = t * ffn..(t + 1) * ffn;
                     math::gelu_mul(
                         &gate[range.clone()],
                         &up[range.clone()],
                         &mut activated[range],
-                    )
-                });
-            }
-            let activated_tensor = rows_tensor(activated, batch, ffn)?;
-            let mut down = linear(backend, &layer.down, &activated_tensor)?;
-            rms_rows(&mut down, embd, Some(&layer.ffn_post), s.rms_epsilon);
-            for (a, b) in x.iter_mut().zip(&down) {
+                    );
+                }
+            });
+            let activated_t = scratch.activated.get(batch, ffn)?;
+            let down_t = scratch.projected.get(batch, embd)?;
+            linear_into(backend, &layer.down, activated_t, down_t)?;
+            let down = scratch.projected.get_f32_mut(batch, embd)?;
+            rms_rows(down, embd, Some(&layer.ffn_post), s.rms_epsilon);
+            for (a, b) in x.iter_mut().zip(&*down) {
                 *a += *b;
             }
 
             // PLE por camada: gate sobre `x`, GELU com o PLE e projeção de volta.
-            let x_tensor = rows_tensor(x.clone(), batch, embd)?;
-            let gate_ple = linear(backend, &layer.input_gate, &x_tensor)?;
-            drop(x_tensor);
+            scratch.norm.get_f32_mut(batch, embd)?.copy_from_slice(&x);
+            let norm_t = scratch.norm.get(batch, embd)?;
+            let gate_ple_t = scratch.gate_ple.get(batch, c.per_layer)?;
+            linear_into(backend, &layer.input_gate, norm_t, gate_ple_t)?;
             let per_layer = c.per_layer;
-            let mut gated = vec![0.0f32; batch * per_layer];
+            let gate_ple = scratch.gate_ple.get_f32(batch, per_layer)?;
+            let gated = scratch.gated.get_f32_mut(batch, per_layer)?;
+            let ple = scratch.ple.get_f32(batch, ple_width)?;
             for t in 0..batch {
                 let start = t * ple_width + i * per_layer;
                 let out_range = t * per_layer..(t + 1) * per_layer;
@@ -234,10 +313,12 @@ impl Gemma4Model {
                 let gate_row = &gate_ple[out_range.clone()];
                 profile::gelu(|| math::gelu_mul(gate_row, ple_row, &mut gated[out_range]));
             }
-            let gated_tensor = rows_tensor(gated, batch, per_layer)?;
-            let mut projected = linear(backend, &layer.projection, &gated_tensor)?;
-            rms_rows(&mut projected, embd, Some(&layer.post_norm), s.rms_epsilon);
-            for (a, b) in x.iter_mut().zip(&projected) {
+            let gated_t = scratch.gated.get(batch, per_layer)?;
+            let projected_t = scratch.projected.get(batch, embd)?;
+            linear_into(backend, &layer.projection, gated_t, projected_t)?;
+            let projected = scratch.projected.get_f32_mut(batch, embd)?;
+            rms_rows(projected, embd, Some(&layer.post_norm), s.rms_epsilon);
+            for (a, b) in x.iter_mut().zip(&*projected) {
                 *a = (*a + *b) * layer.scale;
             }
         }

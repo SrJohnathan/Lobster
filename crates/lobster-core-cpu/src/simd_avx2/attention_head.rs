@@ -63,7 +63,7 @@ unsafe fn dot(q: *const f32, k: *const f32, head_dim: usize) -> f32 {
 ///
 /// Requer CPU com AVX2/FMA e `scores` legível e gravável em `0..seq_len`.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn softmax(scores: *mut f32, seq_len: usize) {
+pub(super) unsafe fn softmax(scores: *mut f32, seq_len: usize) {
     // SAFETY: todas as leituras e escritas ficam em `0..seq_len`.
     unsafe {
         let mut max_score = f32::NEG_INFINITY;

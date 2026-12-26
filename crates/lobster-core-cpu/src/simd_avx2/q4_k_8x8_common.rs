@@ -102,28 +102,74 @@ unsafe fn unpack_mins_scales(chunk_ptr: *const u8) -> __m128i {
     _mm_set_epi32(u3 as i32, u2 as i32, u1 as i32, u0 as i32)
 }
 
+/// Desempacota os dois pares `(escalas, mínimos)` de 12 bytes do sub-bloco.
+///
+/// # Safety
+/// Requer AVX2/FMA; `block_ptr` aponta para 1152 bytes e `sb < 4`.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn unpack_scale_pairs(block_ptr: *const u8, sb: usize) -> (__m128i, __m128i) {
+    // SAFETY: `SCALES_OFFSET + sb * 24 + 24 <= 128 <= 1152`.
+    unsafe {
+        let base = block_ptr.add(SCALES_OFFSET + sb * 24);
+        (unpack_mins_scales(base), unpack_mins_scales(base.add(12)))
+    }
+}
+
+/// Extrai os mínimos dos dois sub-blocos na ordem de lanes dos kernels.
+///
+/// # Safety
+/// Requer AVX2/FMA.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mins_from_scale_pairs(ms0: __m128i, ms1: __m128i) -> __m256i {
+    _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(
+        _mm_shuffle_epi32::<78>(ms0),
+        _mm_shuffle_epi32::<78>(ms1),
+    ))
+}
+
 /// Decodifica as escalas e mínimos do par de sub-blocos `sb` (0..4).
 ///
 /// Retorna `(escalas_do_1o, escalas_do_2o, mins_dos_dois)` já na ordem de
-/// lanes dos kernels.
+/// lanes dos kernels AVX2 (duas cópias i16 por linha, uma por par de colunas).
 ///
 /// # Safety
 /// Requer AVX2/FMA; `block_ptr` aponta para 1152 bytes e `sb < 4`.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 pub(super) unsafe fn decode_scales(block_ptr: *const u8, sb: usize) -> (__m256i, __m256i, __m256i) {
-    // SAFETY: `SCALES_OFFSET + sb * 24 + 24 <= 128 <= 1152`.
-    let (ms0, ms1) = unsafe {
-        let base = block_ptr.add(SCALES_OFFSET + sb * 24);
-        (unpack_mins_scales(base), unpack_mins_scales(base.add(12)))
-    };
+    // SAFETY: repassado pelo chamador; `sb < 4`.
+    let (ms0, ms1) = unsafe { unpack_scale_pairs(block_ptr, sb) };
     let scalemask = _mm_setr_epi8(0, 0, 4, 4, 1, 1, 5, 5, 2, 2, 6, 6, 3, 3, 7, 7);
     let scales0 = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(ms0, scalemask));
     let scales1 = _mm256_cvtepu8_epi16(_mm_shuffle_epi8(ms1, scalemask));
-    let mins = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(
-        _mm_shuffle_epi32::<78>(ms0),
-        _mm_shuffle_epi32::<78>(ms1),
-    ));
+    // SAFETY: os pares foram desempacotados dentro dos limites do bloco.
+    let mins = unsafe { mins_from_scale_pairs(ms0, ms1) };
+    (scales0, scales1, mins)
+}
+
+/// Decodifica escalas i32 (uma por linha) e mínimos para o caminho VNNI.
+///
+/// O `vpdpbusd` acumula um i32 por linha em cada dword, então as escalas não
+/// precisam ser duplicadas em pares i16 como no caminho AVX2.
+///
+/// # Safety
+/// Requer AVX2/FMA; `block_ptr` aponta para 1152 bytes e `sb < 4`.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub(super) unsafe fn decode_scales_i32(
+    block_ptr: *const u8,
+    sb: usize,
+) -> (__m256i, __m256i, __m256i) {
+    // SAFETY: repassado pelo chamador; `sb < 4`.
+    let (ms0, ms1) = unsafe { unpack_scale_pairs(block_ptr, sb) };
+    // Ordem das lanes de saída: linhas [0, 4, 1, 5, 2, 6, 3, 7].
+    let scalemask = _mm_setr_epi8(0, 4, 1, 5, 2, 6, 3, 7, 0, 0, 0, 0, 0, 0, 0, 0);
+    let scales0 = _mm256_cvtepu8_epi32(_mm_shuffle_epi8(ms0, scalemask));
+    let scales1 = _mm256_cvtepu8_epi32(_mm_shuffle_epi8(ms1, scalemask));
+    // SAFETY: os pares foram desempacotados dentro dos limites do bloco.
+    let mins = unsafe { mins_from_scale_pairs(ms0, ms1) };
     (scales0, scales1, mins)
 }
 

@@ -7,9 +7,11 @@ use lobster_core_backend::BackendError;
 use lobster_core_tensor::{DType, Tensor};
 
 use crate::pool::SpinPool;
+use crate::q6_k_8x8_cache::{Q6KRepackCache, RepackedQ6K};
 use crate::q8_cache::Q8Cache;
 use crate::repack_budget::{RepackBudget, RepackStatus};
 use crate::repack_cache::{RepackCache, RepackedQ4K};
+use crate::repacked::RepackedWeight;
 
 /// Trabalho mínimo (`linhas * colunas * lote`) para acionar o caminho paralelo.
 ///
@@ -18,10 +20,10 @@ use crate::repack_cache::{RepackCache, RepackedQ4K};
 /// ~3M de operações o ganho já compensa e em 5632×2048 o paralelo é ~2× mais rápido.
 pub(crate) const PARALLEL_MIN_WORK: usize = 3_000_000;
 
-/// Estatísticas dos repacks de pesos em 8×8 (Q4_K e Q8_0) e do orçamento.
+/// Estatísticas dos repacks de pesos em 8×8 (Q4_K, Q6_K e Q8_0) e do orçamento.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepackStats {
-    /// Quantidade de pesos repackados mantidos no cache (Q4_K + Q8_0).
+    /// Quantidade de pesos repackados mantidos no cache (Q4_K + Q6_K + Q8_0).
     pub weights: usize,
     /// Bytes de RAM ocupados pelas cópias repackadas.
     pub bytes: usize,
@@ -36,8 +38,8 @@ pub struct RepackStats {
 /// O caminho padrão (`threads = 1`) é o escalar de referência, sem threads. Com
 /// `with_threads(n)`, as operações de matriz distribuem linhas em um pool
 /// persistente com espera ativa curta; os kernels SIMD são selecionados em
-/// tempo de execução quando disponíveis e os pesos Q4_K/Q8_0 são repackados
-/// em 8×8 dentro de um orçamento único de memória.
+/// tempo de execução quando disponíveis e os pesos Q4_K/Q6_K/Q8_0 são
+/// repackados em 8×8 dentro de um orçamento único de memória.
 #[derive(Clone)]
 pub struct CpuBackend {
     threads: usize,
@@ -46,6 +48,7 @@ pub struct CpuBackend {
     #[cfg(target_arch = "x86_64")]
     q8_0_cache: Arc<crate::q8_0_int::Cache>,
     repack_cache: Arc<RepackCache>,
+    q6_repack_cache: Arc<Q6KRepackCache>,
     repack_budget: Arc<RepackBudget>,
 }
 
@@ -67,8 +70,8 @@ impl CpuBackend {
 
     /// Cria um backend com threads e um orçamento explícito de repack em bytes.
     ///
-    /// O limite vale para as cópias Q4_K e Q8_0 somadas; é útil para embutir o
-    /// backend com um teto próprio ou em testes de orçamento.
+    /// O limite vale para as cópias Q4_K, Q6_K e Q8_0 somadas; é útil para
+    /// embutir o backend com um teto próprio ou em testes de orçamento.
     ///
     /// # Errors
     ///
@@ -87,7 +90,7 @@ impl CpuBackend {
         ))
     }
 
-    // Monta o backend compartilhando o mesmo orçamento entre Q4_K e Q8_0.
+    // Monta o backend compartilhando o mesmo orçamento entre Q4_K, Q6_K e Q8_0.
     fn with_pool(threads: usize, pool: Option<Arc<SpinPool>>, budget: RepackBudget) -> Self {
         let budget = Arc::new(budget);
         Self {
@@ -97,19 +100,25 @@ impl CpuBackend {
             #[cfg(target_arch = "x86_64")]
             q8_0_cache: Arc::new(crate::q8_0_int::Cache::new(Arc::clone(&budget))),
             repack_cache: Arc::new(RepackCache::new(Arc::clone(&budget))),
+            q6_repack_cache: Arc::new(Q6KRepackCache::new(Arc::clone(&budget))),
             repack_budget: budget,
         }
     }
 
     /// Retorna os blocos Q8_K em cache para a ativação atual.
+    ///
+    /// `unsigned_q8` seleciona a codificação com quants deslocados para `u8`,
+    /// usada pelos kernels Q6_K repackados.
     pub(crate) fn q8_blocks(
         &self,
         input: &Tensor,
         dtype: DType,
         batch: usize,
         cols: usize,
+        unsigned_q8: bool,
     ) -> Option<Arc<Vec<crate::q8k::BlockQ8K>>> {
-        self.q8_cache.blocks(input, dtype, batch, cols)
+        self.q8_cache
+            .blocks(input, dtype, batch, cols, unsigned_q8, self.pool.as_deref())
     }
 
     /// Prepara ativações Q8_0 para o caminho inteiro.
@@ -164,7 +173,42 @@ impl CpuBackend {
         self.repack_cache.is_cached(weight)
     }
 
-    /// Orçamento único compartilhado pelos repacks Q4_K e Q8_0.
+    /// Retorna o peso Q6_K repackado em 8×8, quando o kernel AVX2 está
+    /// disponível e a forma do tensor é elegível.
+    pub(crate) fn repacked_q6k(&self, weight: &Tensor) -> Option<Arc<RepackedQ6K>> {
+        if !repack_available() {
+            return None;
+        }
+        self.q6_repack_cache.get_or_repack(weight, self.pool())
+    }
+
+    /// Bytes da cópia repackada Q6_K quando o peso é elegível ao layout 8×8.
+    pub(crate) fn repacked_q6k_bytes(&self, weight: &Tensor) -> Option<usize> {
+        if !repack_available() {
+            return None;
+        }
+        self.q6_repack_cache.eligible_bytes(weight)
+    }
+
+    /// Indica se o peso Q6_K já está repackado no cache.
+    pub(crate) fn repacked_q6k_cached(&self, weight: &Tensor) -> bool {
+        self.q6_repack_cache.is_cached(weight)
+    }
+
+    /// Retorna o peso repackado no layout 8×8 adequado ao tipo do tensor.
+    pub(crate) fn repacked_weight(&self, weight: &Tensor) -> Option<Arc<dyn RepackedWeight>> {
+        match weight.dtype() {
+            DType::Q4_K => self
+                .repacked_q4k(weight)
+                .map(|packed| packed as Arc<dyn RepackedWeight>),
+            DType::Q6_K => self
+                .repacked_q6k(weight)
+                .map(|packed| packed as Arc<dyn RepackedWeight>),
+            _ => None,
+        }
+    }
+
+    /// Orçamento único compartilhado pelos repacks Q4_K, Q6_K e Q8_0.
     pub(crate) fn repack_budget(&self) -> &RepackBudget {
         &self.repack_budget
     }
@@ -172,11 +216,12 @@ impl CpuBackend {
     /// Estatísticas dos repacks em 8×8 e do orçamento de memória.
     #[must_use]
     pub fn repack_stats(&self) -> RepackStats {
-        let mut weights = self.repack_cache.weights_count();
         #[cfg(target_arch = "x86_64")]
-        {
-            weights += self.q8_0_cache.weights_count();
-        }
+        let weights = self.repack_cache.weights_count()
+            + self.q6_repack_cache.weights_count()
+            + self.q8_0_cache.weights_count();
+        #[cfg(not(target_arch = "x86_64"))]
+        let weights = self.repack_cache.weights_count() + self.q6_repack_cache.weights_count();
         let status = self
             .repack_budget
             .report()
@@ -215,7 +260,7 @@ impl fmt::Debug for CpuBackend {
     }
 }
 
-/// Indica se o repack 8×8 pode ser usado nesta CPU (AVX2+FMA em `x86_64`).
+/// Indica se o repack 8×8 (Q4_K/Q6_K) pode ser usado nesta CPU (AVX2+FMA em `x86_64`).
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn repack_available() -> bool {
     crate::simd_avx2::available()

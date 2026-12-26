@@ -11,9 +11,14 @@ mod q4_k;
 mod q4_k_8x8;
 mod q4_k_8x8_common;
 mod q4_k_8x8_gemm;
+mod q4_k_8x8_gemm16_vnni;
+mod q4_k_8x8_gemm_vnni;
 mod q4_k_group4;
 mod q6_k;
+mod q6_k_8x8_common;
+mod q6_k_8x8_gemm;
 mod q6_k_group4;
+mod q8k_quant;
 
 use std::arch::x86_64::*;
 
@@ -24,10 +29,12 @@ pub(crate) use legacy::legacy_dot;
 pub(crate) use math::swiglu_f32;
 pub(crate) use q4_k::q4_k_q8_k_avx2;
 pub(crate) use q4_k_8x8::q4_k_8x8_q8_k_avx2;
-pub(crate) use q4_k_8x8_gemm::q4_k_8x8_q8_k_gemm4_avx2;
+pub(crate) use q4_k_8x8_gemm::{q4_k_8x8_q8_k_gemm4_avx2, q4_k_8x8_q8_k_gemm16_avx2};
 pub(crate) use q4_k_group4::q4_k_q8_k_group4_avx2;
 pub(crate) use q6_k::q6_k_q8_k_avx2;
+pub(crate) use q6_k_8x8_gemm::q6_k_8x8_q8_k_gemm4_avx2;
 pub(crate) use q6_k_group4::q6_k_q8_k_group4_avx2;
+pub(crate) use q8k_quant::quantize_block_avx2;
 
 /// Indica se a CPU suporta AVX2 e FMA (detecção em runtime).
 pub(crate) fn available() -> bool {
@@ -136,6 +143,10 @@ pub(super) const K6_SHUFFLE: [u8; 128] = [
 #[cfg(test)]
 #[path = "q4_k_8x8_tests.rs"]
 mod tests_8x8;
+
+#[cfg(test)]
+#[path = "q6_k_8x8_tests.rs"]
+mod tests_q6_8x8;
 
 #[cfg(test)]
 mod tests {

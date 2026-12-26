@@ -3,7 +3,7 @@
 //! O cache é indexado pelo identificador de conteúdo do tensor (estável para
 //! tensores quantizados) e guarda uma única cópia repackada por peso. O tensor
 //! original continua no mmap do GGUF e não é lido de novo depois do repack.
-//! A reserva de memória usa o [`RepackBudget`] compartilhado com o Q8_0.
+//! A reserva de memória usa o [`RepackBudget`] compartilhado com Q6_K e Q8_0.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

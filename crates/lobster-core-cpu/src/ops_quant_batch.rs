@@ -6,7 +6,7 @@ use crate::ops_quant_batch_fill::{fill_group_direct, fill_group_direct_ptr, fill
 use crate::ops_quant_batch_fill::{fill_row_direct, fill_row_temp, write_transposed_f16};
 use crate::pool::SpinPool;
 use crate::q8k::{self, BlockQ8K};
-use crate::repack_cache::RepackedQ4K;
+use crate::repacked::RepackedWeight;
 use crate::shared_ptr::SharedPtr;
 use lobster_core_backend::BackendError;
 use lobster_core_tensor::{DType, Tensor};
@@ -20,7 +20,7 @@ pub(crate) fn mat_mul(
     input: &Tensor,
     output: &mut Tensor,
     q8_cached: Option<&[BlockQ8K]>,
-    _packed: Option<&RepackedQ4K>,
+    packed: Option<&dyn RepackedWeight>,
 ) -> Result<(), BackendError> {
     let matrix = QuantMatrix::new(weight)?;
     let (batch, cols) = validate_batch_input(input, matrix.cols)?;
@@ -29,15 +29,16 @@ pub(crate) fn mat_mul(
     }
     let (owned, borrowed) = activations(input);
     let x: &[f32] = borrowed.unwrap_or(&owned);
+    let unsigned_q8 = uses_unsigned_q8(packed, matrix.rows, matrix.cols);
     let q8_owned = if q8_cached.is_none() {
-        prepare_q8_batch(x, batch, cols, matrix.dtype)
+        prepare_q8_batch(x, batch, cols, matrix.dtype, unsigned_q8)
     } else {
         None
     };
     let q8 = q8_cached.or(q8_owned.as_deref());
     let rows = matrix.rows;
     #[cfg(target_arch = "x86_64")]
-    if let (Some(packed), Some(blocks)) = (_packed, q8)
+    if let (Some(packed), Some(blocks)) = (packed, q8)
         && packed.rows() == rows
         && packed.columns() == matrix.cols
     {
@@ -100,7 +101,7 @@ pub(crate) fn mat_mul_parallel(
     output: &mut Tensor,
     pool: &SpinPool,
     q8_cached: Option<&[BlockQ8K]>,
-    _packed: Option<&RepackedQ4K>,
+    packed: Option<&dyn RepackedWeight>,
 ) -> Result<(), BackendError> {
     let matrix = QuantMatrix::new(weight)?;
     let (batch, cols) = validate_batch_input(input, matrix.cols)?;
@@ -109,15 +110,16 @@ pub(crate) fn mat_mul_parallel(
     }
     let (owned, borrowed) = activations(input);
     let x: &[f32] = borrowed.unwrap_or(&owned);
+    let unsigned_q8 = uses_unsigned_q8(packed, matrix.rows, matrix.cols);
     let q8_owned = if q8_cached.is_none() {
-        prepare_q8_batch(x, batch, cols, matrix.dtype)
+        prepare_q8_batch(x, batch, cols, matrix.dtype, unsigned_q8)
     } else {
         None
     };
     let q8_slice = q8_cached.or(q8_owned.as_deref());
     let rows = matrix.rows;
     #[cfg(target_arch = "x86_64")]
-    if let (Some(packed), Some(blocks)) = (_packed, q8_slice)
+    if let (Some(packed), Some(blocks)) = (packed, q8_slice)
         && packed.rows() == rows
         && packed.columns() == matrix.cols
     {
@@ -198,15 +200,33 @@ fn validate_batch_input(
     Ok((batch, cols))
 }
 
+/// Indica se o peso repackado, com a forma da matriz, usa Q8_K deslocado.
+fn uses_unsigned_q8(packed: Option<&dyn RepackedWeight>, rows: usize, cols: usize) -> bool {
+    packed.is_some_and(|packed| {
+        packed.uses_unsigned_q8() && packed.rows() == rows && packed.columns() == cols
+    })
+}
+
 /// Quantiza cada linha de ativações em Q8_K quando o kernel AVX2 vai atuar.
-fn prepare_q8_batch(x: &[f32], batch: usize, cols: usize, dtype: DType) -> Option<Vec<BlockQ8K>> {
+fn prepare_q8_batch(
+    x: &[f32],
+    batch: usize,
+    cols: usize,
+    dtype: DType,
+    unsigned_q8: bool,
+) -> Option<Vec<BlockQ8K>> {
     if !use_q8k_kernel(dtype) {
         return None;
     }
     debug_assert_eq!(cols % 256, 0, "K-quant exige colunas múltiplas de 256");
     let mut blocks = Vec::with_capacity(batch * (cols / 256));
     for t in 0..batch {
-        q8k::quantize_row_into(&x[t * cols..(t + 1) * cols], &mut blocks);
+        let row = &x[t * cols..(t + 1) * cols];
+        if unsigned_q8 {
+            q8k::quantize_row_unsigned_into(row, &mut blocks);
+        } else {
+            q8k::quantize_row_into(row, &mut blocks);
+        }
     }
     Some(blocks)
 }

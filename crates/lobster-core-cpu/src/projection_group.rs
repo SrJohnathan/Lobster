@@ -82,7 +82,7 @@ pub(crate) fn execute(
         .iter()
         .any(|(weight, _)| use_q8k_kernel(weight.dtype()))
     {
-        cpu.q8_blocks(input, DType::Q4_K, 1, cols)
+        cpu.q8_blocks(input, DType::Q4_K, 1, cols, false)
     } else {
         None
     };
@@ -90,6 +90,8 @@ pub(crate) fn execute(
     let mut projections = Vec::with_capacity(products.len());
     for (weight, output) in products {
         let matrix = QuantMatrix::new(weight)?;
+        // Decode (`mat_vec_group`): só Q4_K usa o repack GEMV; Q6_K segue no
+        // kernel bruto, mais barato em banda para um token.
         #[cfg(target_arch = "x86_64")]
         let packed = cpu.repacked_q4k(weight);
         let values = output.as_f32_mut().expect("saída F32 elegível");

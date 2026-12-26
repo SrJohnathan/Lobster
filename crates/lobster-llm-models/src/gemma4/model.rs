@@ -9,6 +9,7 @@ use crate::{ModelError, weights::load_tensor};
 use super::{Gemma4Cache, Gemma4Config, math, per_layer::TokenTable};
 
 mod batch;
+mod batch_scratch;
 mod forward;
 mod scratch;
 

@@ -1,10 +1,11 @@
-//! Orçamento único de memória para as cópias repackadas (Q4_K e Q8_0).
+//! Orçamento único de memória para as cópias repackadas (Q4_K, Q6_K e Q8_0).
 //!
-//! O repack troca a leitura direta dos pesos no mmap por uma cópia privada de
-//! mesmo tamanho. Q4_K e Q8_0 compartilham o mesmo limite, que por padrão é
-//! metade da memória física disponível; `LOBSTER_REPACK_MAX_MB` (ou o alias
-//! legado `LOBSTER_Q8_0_REPACK_MAX_MB`) sobrescreve o valor em MiB e `0`
-//! desliga os repacks. `LOBSTER_REPACK=0` também desliga todos.
+//! O repack troca a leitura direta dos pesos no mmap por uma cópia privada
+//! (Q6_K usa o layout expandido, ~30% maior). Q4_K, Q6_K e Q8_0 compartilham
+//! o mesmo limite, que por padrão é metade da memória física disponível;
+//! `LOBSTER_REPACK_MAX_MB` (ou o alias legado `LOBSTER_Q8_0_REPACK_MAX_MB`)
+//! sobrescreve o valor em MiB e `0` desliga os repacks. `LOBSTER_REPACK=0`
+//! também desliga todos.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

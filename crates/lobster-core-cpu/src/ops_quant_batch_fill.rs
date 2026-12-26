@@ -4,14 +4,14 @@
 use crate::ops_quant::dot_row_with;
 use crate::q8k::BlockQ8K;
 #[cfg(target_arch = "x86_64")]
-use crate::repack_cache::RepackedQ4K;
+use crate::repacked::RepackedWeight;
 use crate::shared_ptr::SharedPtr;
 use lobster_core_tensor::{DType, F16, Tensor};
 
 /// Escreve os resultados do grupo 8×8 direto em `out[t * rows + group * 8..]`.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn fill_group_direct(
-    packed: &RepackedQ4K,
+    packed: &dyn RepackedWeight,
     group: usize,
     blocks: &[BlockQ8K],
     batch: usize,
@@ -30,7 +30,7 @@ pub(crate) fn fill_group_direct(
 /// deste worker e está dentro da alocação de `base` (`batch * rows`).
 #[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn fill_group_direct_ptr(
-    packed: &RepackedQ4K,
+    packed: &dyn RepackedWeight,
     group: usize,
     blocks: &[BlockQ8K],
     batch: usize,
@@ -52,7 +52,7 @@ pub(crate) unsafe fn fill_group_direct_ptr(
 /// Preenche `slots[row * batch + t]` para saída F16 (caminho de fallback).
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn fill_group_temp(
-    packed: &RepackedQ4K,
+    packed: &dyn RepackedWeight,
     group: usize,
     blocks: &[BlockQ8K],
     batch: usize,
@@ -71,13 +71,28 @@ pub(crate) fn fill_group_temp(
     }
 }
 
-/// Aplica GEMM4/GEMV no grupo 8×8 e entrega cada bloco de tokens ao `emit`.
+/// Indica se o tile de 16 tokens pode ser usado no prefill.
+///
+/// `LOBSTER_GEMM16=0` força o caminho antigo de GEMM4 em blocos de 4 tokens
+/// para comparação A/B e diagnóstico.
+fn gemm16_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("LOBSTER_GEMM16").as_deref() != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
+/// Aplica GEMM4 no grupo 8×8 e entrega cada bloco de tokens ao `emit`.
+///
+/// Blocos finais com 1–3 tokens são completados com cópias do primeiro token
+/// do bloco; os resultados extras são descartados. Isso evita um GEMV
+/// repackado separado só para a cauda do lote.
 ///
 /// # Safety
 /// O chamador garante AVX2+FMA (garantido pelo repack) e segurança de `emit`.
 #[cfg(target_arch = "x86_64")]
 unsafe fn for_each_group_chunk(
-    packed: &RepackedQ4K,
+    packed: &dyn RepackedWeight,
     group: usize,
     blocks: &[BlockQ8K],
     batch: usize,
@@ -86,39 +101,36 @@ unsafe fn for_each_group_chunk(
     let per_token = packed.blocks_per_row();
     let group_bytes = packed.group(group);
     let mut t = 0usize;
-    while t + 4 <= batch {
-        let q8_refs: [&[BlockQ8K]; 4] = [
-            &blocks[t * per_token..(t + 1) * per_token],
-            &blocks[(t + 1) * per_token..(t + 2) * per_token],
-            &blocks[(t + 2) * per_token..(t + 3) * per_token],
-            &blocks[(t + 3) * per_token..(t + 4) * per_token],
-        ];
+    if gemm16_enabled() {
+        while t + 16 <= batch {
+            let first = &blocks[t * per_token..(t + 1) * per_token];
+            let mut q8_refs: [&[BlockQ8K]; 16] = [first; 16];
+            for (offset, slot) in q8_refs.iter_mut().enumerate() {
+                *slot = &blocks[(t + offset) * per_token..(t + offset + 1) * per_token];
+            }
+            let mut values = [[0.0f32; 8]; 16];
+            // SAFETY: AVX2+FMA garantido pelo repack; os blocos cobrem as colunas.
+            unsafe {
+                packed.gemm16(group_bytes, per_token, &q8_refs, &mut values);
+            }
+            emit(t, &values);
+            t += 16;
+        }
+    }
+    while t < batch {
+        let available = (batch - t).min(4);
+        let first = &blocks[t * per_token..(t + 1) * per_token];
+        let mut q8_refs: [&[BlockQ8K]; 4] = [first; 4];
+        for (offset, slot) in q8_refs.iter_mut().take(available).enumerate() {
+            *slot = &blocks[(t + offset) * per_token..(t + offset + 1) * per_token];
+        }
         let mut values = [[0.0f32; 8]; 4];
         // SAFETY: AVX2+FMA garantido pelo repack; os blocos cobrem as colunas.
         unsafe {
-            crate::simd_avx2::q4_k_8x8_q8_k_gemm4_avx2(
-                group_bytes,
-                per_token,
-                &q8_refs,
-                &mut values,
-            );
+            packed.gemm4(group_bytes, per_token, &q8_refs, &mut values);
         }
-        emit(t, &values);
-        t += 4;
-    }
-    while t < batch {
-        let mut values = [0.0f32; 8];
-        // SAFETY: AVX2+FMA garantido pelo repack; os blocos cobrem as colunas.
-        unsafe {
-            crate::simd_avx2::q4_k_8x8_q8_k_avx2(
-                group_bytes,
-                per_token,
-                &blocks[t * per_token..(t + 1) * per_token],
-                &mut values,
-            );
-        }
-        emit(t, std::slice::from_ref(&values));
-        t += 1;
+        emit(t, &values[..available]);
+        t += available;
     }
 }
 
