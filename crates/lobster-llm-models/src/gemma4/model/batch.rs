@@ -16,6 +16,21 @@ use super::batch_scratch::ScratchTensor;
 /// Tokens processados por lote no prefill do Gemma 4.
 pub(super) const GEMMA4_PREFILL_CHUNK: usize = 64;
 
+/// Tamanho efetivo do bloco de prefill.
+///
+/// `LOBSTER_PREFILL_CHUNK=<n>` substitui `GEMMA4_PREFILL_CHUNK` para A/B de
+/// tamanho de bloco; zero ou valor inválido usa o padrão.
+pub(super) fn prefill_chunk() -> usize {
+    static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        std::env::var("LOBSTER_PREFILL_CHUNK")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(GEMMA4_PREFILL_CHUNK)
+    })
+}
+
 // Aplica RMSNorm por linha em `data` com `width` valores por linha.
 fn rms_rows(data: &mut [f32], width: usize, weight: Option<&[f32]>, epsilon: f32) {
     for row in data.chunks_exact_mut(width) {

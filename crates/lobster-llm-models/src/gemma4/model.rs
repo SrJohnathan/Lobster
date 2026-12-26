@@ -289,7 +289,7 @@ impl Gemma4Model {
         }
         let mut offset = 0usize;
         while offset < tokens.len() {
-            let end = (offset + batch::GEMMA4_PREFILL_CHUNK).min(tokens.len());
+            let end = (offset + batch::prefill_chunk()).min(tokens.len());
             let chunk = &tokens[offset..end];
             let output = (end == tokens.len()).then_some(&mut *logits);
             if let Err(err) = self.forward_batch(backend, chunk, cache, output) {

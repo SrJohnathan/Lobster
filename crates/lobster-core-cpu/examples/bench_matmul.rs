@@ -2,7 +2,7 @@
 //!
 //! Uso: `bench_matmul [linhas] [colunas] [threads] [rodadas]`
 //! Valores padrão aproximam uma camada FFN do Gemma 4 E2B (6144×1536, 6 threads, 7 rodadas).
-//! Mede a mediana do tempo por chamada e normaliza a taxa pelo tamanho do lote.
+//! Mede mínimo e mediana do tempo por chamada e normaliza a taxa pelo tamanho do lote.
 
 use std::time::Instant;
 
@@ -51,6 +51,10 @@ fn median(values: &mut [f64]) -> f64 {
     values[values.len() / 2]
 }
 
+fn minimum(values: &[f64]) -> f64 {
+    values.iter().copied().fold(f64::INFINITY, f64::min)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let parse = |index: usize, default: usize| -> usize {
@@ -63,9 +67,9 @@ fn main() {
     let threads = parse(2, 6);
     let runs = parse(3, 7).max(1);
     let backend = CpuBackend::with_threads(threads).expect("cpu");
-    let batches = [1usize, 4, 16, 64];
+    let batches = [1usize, 4, 16, 64, 256, 512];
     println!("linhas={rows} colunas={cols} threads={threads} rodadas={runs}");
-    println!("tipo  lote  mediana_ms  tok/s   ms/token_rel_lote1");
+    println!("tipo  lote  min_ms  mediana_ms  tok/s    GFLOPS  rel_lote1");
     for dtype in [DType::Q4_K, DType::Q6_K] {
         let w = weight(dtype, rows, cols);
         let name = match dtype {
@@ -86,14 +90,16 @@ fn main() {
                 backend.mat_mul(&w, &input, &mut output).expect("mat_mul");
                 samples.push(start.elapsed().as_secs_f64() * 1000.0);
             }
+            let min_ms = minimum(&samples);
             let ms = median(&mut samples);
             let per_token = ms / batch as f64;
             if batch == 1 {
                 baseline = per_token;
             }
             let rate = batch as f64 / (ms / 1000.0);
+            let gflops = 2.0 * rows as f64 * cols as f64 * batch as f64 / (ms * 1e6);
             println!(
-                "{name}  {batch:>4}  {ms:>10.3}  {rate:>7.1}  {:.3}×",
+                "{name}  {batch:>4}  {min_ms:>6.3}  {ms:>10.3}  {rate:>7.1}  {gflops:>7.1}  {:.3}×",
                 baseline / per_token
             );
         }
