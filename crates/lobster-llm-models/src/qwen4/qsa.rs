@@ -136,6 +136,7 @@ impl QsaLayer {
         if cache.dimensions() != expected {
             return Err(ModelError::CacheMismatch);
         }
+        let projection_timer = super::profile::Timer::start(super::profile::Section::AttnProj);
         let input_tensor = Tensor::from_f32(Shape::new(vec![self.n_embd]), input.to_vec())?;
         let head_dim = self.head_dim;
         let q_config_heads = self.n_heads;
@@ -179,16 +180,22 @@ impl QsaLayer {
             self.rope_theta,
         );
 
+        drop(projection_timer);
         let layer_cache = cache.qsa_mut(self.layer)?;
         layer_cache.write_kv(position, &k, &v)?;
         let scale = 1.0 / (head_dim as f32).sqrt();
         let mut attended = if use_indexer {
+            let index_timer = super::profile::Timer::start(super::profile::Section::AttnIndex);
             self.indexer
                 .write_keys(backend, &input_tensor, position, layer_cache)?;
             let selected =
                 self.indexer
                     .select_cells(backend, &input_tensor, position, layer_cache)?;
-            attention::selected(&q, layer_cache, &selected, q_config_heads, scale)?
+            drop(index_timer);
+            let core_timer = super::profile::Timer::start(super::profile::Section::AttnCore);
+            let attended = attention::selected(&q, layer_cache, &selected, q_config_heads, scale)?;
+            drop(core_timer);
+            attended
         } else {
             attention::dense(
                 backend,

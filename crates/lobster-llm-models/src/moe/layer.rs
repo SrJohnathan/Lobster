@@ -222,24 +222,46 @@ impl MoeLayer {
             &mut scratch.selected,
         );
         finalize_weights(&mut scratch.selected, self.weight_scale);
+        let used = scratch.selected.len();
+        // Gate e up de todos os especialistas escolhidos usam a mesma entrada:
+        // um único `mat_vec_group` deixa o backend distribuir o trabalho, em
+        // vez de uma projeção pequena por chamada (que não compensa o pool).
+        {
+            let mut products: Vec<(&Tensor, &mut Tensor)> = Vec::with_capacity(2 * used + 2);
+            let selected = &scratch.selected;
+            let outputs = scratch.gate_used.iter_mut().zip(scratch.up_used.iter_mut());
+            for (index, (gate_out, up_out)) in outputs.enumerate() {
+                let expert = selected[index].0;
+                let gate_weight = self
+                    .gate_exps
+                    .expert(expert)
+                    .ok_or(ModelError::InvalidConfig("especialista fora da pilha"))?;
+                let up_weight = self
+                    .up_exps
+                    .expert(expert)
+                    .ok_or(ModelError::InvalidConfig("especialista fora da pilha"))?;
+                products.push((gate_weight, gate_out));
+                products.push((up_weight, up_out));
+            }
+            if let (Some(shared), Some(shared_scratch)) = (&self.shared, scratch.shared.as_mut()) {
+                products.push((&shared.gate, &mut shared_scratch.gate));
+                products.push((&shared.up, &mut shared_scratch.up));
+            }
+            backend.mat_vec_group(&scratch.x, &mut products)?;
+        }
         output.fill(0.0);
-        for &(expert, weight) in &scratch.selected {
-            let gate_weight = self
-                .gate_exps
-                .expert(expert)
-                .ok_or(ModelError::InvalidConfig("especialista fora da pilha"))?;
-            let up_weight = self
-                .up_exps
-                .expert(expert)
-                .ok_or(ModelError::InvalidConfig("especialista fora da pilha"))?;
+        for index in 0..used {
+            let (expert, weight) = scratch.selected[index];
             let down_weight = self
                 .down_exps
                 .expert(expert)
                 .ok_or(ModelError::InvalidConfig("especialista fora da pilha"))?;
-            backend.mat_vec(gate_weight, &scratch.x, &mut scratch.gate)?;
-            backend.mat_vec(up_weight, &scratch.x, &mut scratch.up)?;
-            backend.swiglu(&scratch.gate, &scratch.up, &mut scratch.act)?;
-            backend.mat_vec(down_weight, &scratch.act, &mut scratch.down)?;
+            backend.swiglu(
+                &scratch.gate_used[index],
+                &scratch.up_used[index],
+                &mut scratch.act_used[index],
+            )?;
+            backend.mat_vec(down_weight, &scratch.act_used[index], &mut scratch.down)?;
             let down = scratch
                 .down
                 .as_f32()
@@ -251,8 +273,6 @@ impl MoeLayer {
         if let (Some(shared), Some(shared_scratch)) = (&self.shared, scratch.shared.as_mut()) {
             let gate_input: f32 = input.iter().zip(&shared.gate_inp).map(|(a, b)| a * b).sum();
             let scale = sigmoid(gate_input);
-            backend.mat_vec(&shared.gate, &scratch.x, &mut shared_scratch.gate)?;
-            backend.mat_vec(&shared.up, &scratch.x, &mut shared_scratch.up)?;
             backend.swiglu(
                 &shared_scratch.gate,
                 &shared_scratch.up,

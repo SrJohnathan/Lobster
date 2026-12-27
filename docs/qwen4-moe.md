@@ -580,6 +580,30 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   inteiro roda em um fio. Agrupar as projeções de `gate`/`up` dos 8 experts
   num despacho do pool (`mat_vec_group`) é o caminho para usar os quatro fios.
 
+**Resultado (parcial): gate/up agrupados e diagnóstico do resto.**
+
+- `MoeLayer::forward` agora monta gate/up de todos os especialistas escolhidos
+  (e do compartilhado) num único `mat_vec_group`; as saídas por especialista
+  vivem em `MoeScratch::gate_used`/`up_used`/`act_used`. O `down` continua uma
+  chamada por especialista, porque cada um tem entrada própria.
+- Microbenchmark opt-in (`tests/moe_speed.rs`): 18 produtos IQ4_XS de
+  512×2048 em 1 thread ficam em 0,052 ms por produto (20 GMAC/s) e o grupo de
+  8 fica em 0,225 ms com 4 threads (37 GMAC/s). Ou seja, o kernel não é o
+  problema: 24 produtos por camada custariam ~1,3 ms, mas a camada real gasta
+  ~5 ms.
+- `attn` decomposta: `qkv` ~9 ms, `index` ~1 ms, `acore` ~0,3 ms; os ~69 ms
+  restantes são as 30 camadas delta net. `mix` fica em ~35 ms.
+- Leituras de disco medidas com `Win32_Process.ReadTransferCount` durante o
+  decode: 0 MB/s. O modelo está no cache de páginas, então o custo não é I/O.
+- Desempenho depois do agrupamento (4 threads, `--prompt 16 --gen 8`):
+  prefill 2,91–3,16 t/s e decode 3,12–3,36 t/s; numa janela mais calma o
+  decode chegou a 3,83. A variação entre execuções é grande, então vale a
+  faixa, não o melhor número.
+- Próximos candidatos, em ordem de custo medido: MoE (~145 ms), delta net
+  (~69 ms), `mix` (~35 ms). No MoE, agrupar também os `down` exige uma API de
+  backend com entrada por produto (`mat_vec_many`); no delta net, o alvo é a
+  cadeia de projeções com alocações por token.
+
 **Regra de paridade adotada.** O dump do `llama-perplexity` guarda log-probs
 quantizadas em int8 com passo de escala, então ele serve para ordenar tokens,
 não para comparar valores ponto a ponto. Duas saídas contam como paridade se:

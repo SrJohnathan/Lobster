@@ -25,13 +25,21 @@ pub(crate) enum Section {
     Ple,
     /// Cabeça HC final.
     Head,
+    /// Projeções Q/K/V/O da atenção (inclui normalizações e RoPE).
+    AttnProj,
+    /// Indexador da QSA: escrita das chaves e seleção de células.
+    AttnIndex,
+    /// Núcleo da atenção sobre as células selecionadas ou densas.
+    AttnCore,
 }
 
 /// Quantidade de seções medidas.
-const SECTIONS: usize = 6;
+const SECTIONS: usize = 9;
 
 /// Nomes das seções na ordem de [`Section`].
-const NAMES: [&str; SECTIONS] = ["embed", "mix", "attn", "moe", "ple", "head"];
+const NAMES: [&str; SECTIONS] = [
+    "embed", "mix", "attn", "moe", "ple", "head", "qkv", "index", "acore",
+];
 
 impl Section {
     /// Índice da seção nos contadores.
@@ -43,6 +51,9 @@ impl Section {
             Section::Moe => 3,
             Section::Ple => 4,
             Section::Head => 5,
+            Section::AttnProj => 6,
+            Section::AttnIndex => 7,
+            Section::AttnCore => 8,
         }
     }
 }
@@ -138,6 +149,9 @@ mod tests {
             Section::Moe,
             Section::Ple,
             Section::Head,
+            Section::AttnProj,
+            Section::AttnIndex,
+            Section::AttnCore,
         ]) {
             assert_eq!(*name, NAMES[section.index()]);
         }
