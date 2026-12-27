@@ -31,14 +31,34 @@ pub(crate) enum Section {
     AttnIndex,
     /// Núcleo da atenção sobre as células selecionadas ou densas.
     AttnCore,
+    /// Roteador do MoE: logits, softmax e seleção dos especialistas.
+    MoeRouter,
+    /// Projeções `gate` e `up` dos especialistas escolhidos, em um despacho.
+    MoeGateUp,
+    /// Projeções `down` e acúmulo ponderado por especialista.
+    MoeDown,
+    /// Especialista compartilhado (`gate`, `up`, `down` e escala).
+    MoeShared,
 }
 
 /// Quantidade de seções medidas.
-const SECTIONS: usize = 9;
+const SECTIONS: usize = 13;
 
 /// Nomes das seções na ordem de [`Section`].
 const NAMES: [&str; SECTIONS] = [
-    "embed", "mix", "attn", "moe", "ple", "head", "qkv", "index", "acore",
+    "embed",
+    "mix",
+    "attn",
+    "moe",
+    "ple",
+    "head",
+    "qkv",
+    "index",
+    "acore",
+    "moerouter",
+    "moegateup",
+    "moedown",
+    "moeshared",
 ];
 
 impl Section {
@@ -54,6 +74,10 @@ impl Section {
             Section::AttnProj => 6,
             Section::AttnIndex => 7,
             Section::AttnCore => 8,
+            Section::MoeRouter => 9,
+            Section::MoeGateUp => 10,
+            Section::MoeDown => 11,
+            Section::MoeShared => 12,
         }
     }
 }
@@ -152,6 +176,10 @@ mod tests {
             Section::AttnProj,
             Section::AttnIndex,
             Section::AttnCore,
+            Section::MoeRouter,
+            Section::MoeGateUp,
+            Section::MoeDown,
+            Section::MoeShared,
         ]) {
             assert_eq!(*name, NAMES[section.index()]);
         }

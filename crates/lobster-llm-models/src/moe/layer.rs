@@ -4,6 +4,7 @@ use lobster_core_backend::Backend;
 use lobster_core_tensor::{DType, Tensor};
 
 use crate::error::ModelError;
+use crate::qwen4::profile::{Section, Timer};
 
 use super::experts::{ExpertStack, SharedExpert};
 use super::routing::{finalize_weights, select_top_k, sigmoid, softmax_into};
@@ -207,26 +208,28 @@ impl MoeLayer {
             .as_f32_mut()
             .ok_or(ModelError::InvalidConfig("entrada MoE deve ser F32"))?
             .copy_from_slice(input);
-        backend.mat_vec(&self.router, &scratch.x, &mut scratch.logits)?;
         {
+            let _timer = Timer::start(Section::MoeRouter);
+            backend.mat_vec(&self.router, &scratch.x, &mut scratch.logits)?;
             let logits = scratch
                 .logits
                 .as_f32()
                 .ok_or(ModelError::InvalidConfig("logits MoE devem ser F32"))?;
             softmax_into(logits, &mut scratch.probs);
+            select_top_k(
+                &scratch.probs,
+                self.n_expert_used,
+                &mut scratch.order,
+                &mut scratch.selected,
+            );
+            finalize_weights(&mut scratch.selected, self.weight_scale);
         }
-        select_top_k(
-            &scratch.probs,
-            self.n_expert_used,
-            &mut scratch.order,
-            &mut scratch.selected,
-        );
-        finalize_weights(&mut scratch.selected, self.weight_scale);
         let used = scratch.selected.len();
         // Gate e up de todos os especialistas escolhidos usam a mesma entrada:
         // um único `mat_vec_group` deixa o backend distribuir o trabalho, em
         // vez de uma projeção pequena por chamada (que não compensa o pool).
         {
+            let _timer = Timer::start(Section::MoeGateUp);
             let mut products: Vec<(&Tensor, &mut Tensor)> = Vec::with_capacity(2 * used + 2);
             let selected = &scratch.selected;
             let outputs = scratch.gate_used.iter_mut().zip(scratch.up_used.iter_mut());
@@ -250,27 +253,31 @@ impl MoeLayer {
             backend.mat_vec_group(&scratch.x, &mut products)?;
         }
         output.fill(0.0);
-        for index in 0..used {
-            let (expert, weight) = scratch.selected[index];
-            let down_weight = self
-                .down_exps
-                .expert(expert)
-                .ok_or(ModelError::InvalidConfig("especialista fora da pilha"))?;
-            backend.swiglu(
-                &scratch.gate_used[index],
-                &scratch.up_used[index],
-                &mut scratch.act_used[index],
-            )?;
-            backend.mat_vec(down_weight, &scratch.act_used[index], &mut scratch.down)?;
-            let down = scratch
-                .down
-                .as_f32()
-                .ok_or(ModelError::InvalidConfig("saída MoE deve ser F32"))?;
-            for (slot, value) in output.iter_mut().zip(down) {
-                *slot += weight * value;
+        {
+            let _timer = Timer::start(Section::MoeDown);
+            for index in 0..used {
+                let (expert, weight) = scratch.selected[index];
+                let down_weight = self
+                    .down_exps
+                    .expert(expert)
+                    .ok_or(ModelError::InvalidConfig("especialista fora da pilha"))?;
+                backend.swiglu(
+                    &scratch.gate_used[index],
+                    &scratch.up_used[index],
+                    &mut scratch.act_used[index],
+                )?;
+                backend.mat_vec(down_weight, &scratch.act_used[index], &mut scratch.down)?;
+                let down = scratch
+                    .down
+                    .as_f32()
+                    .ok_or(ModelError::InvalidConfig("saída MoE deve ser F32"))?;
+                for (slot, value) in output.iter_mut().zip(down) {
+                    *slot += weight * value;
+                }
             }
         }
         if let (Some(shared), Some(shared_scratch)) = (&self.shared, scratch.shared.as_mut()) {
+            let _timer = Timer::start(Section::MoeShared);
             let gate_input: f32 = input.iter().zip(&shared.gate_inp).map(|(a, b)| a * b).sum();
             let scale = sigmoid(gate_input);
             backend.swiglu(

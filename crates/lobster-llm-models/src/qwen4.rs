@@ -15,7 +15,7 @@ mod math;
 mod model;
 mod ple;
 mod ple_cache;
-mod profile;
+pub(crate) mod profile;
 mod qsa;
 mod qsa_cache;
 mod weights;
