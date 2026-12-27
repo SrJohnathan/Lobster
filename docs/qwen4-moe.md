@@ -511,8 +511,25 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   A divergência é numérica ou de detalhe de camada e ainda não foi
   localizada; comparar logits posição a posição exige uma ferramenta de dump
   que o repositório não tem.
-- Falta aqui: dump de logits por posição nos dois motores, tolerância
-  documentada, benchmark de prefill/decode/carga/RSS e atualização de
+**Resultado (parcial): logits por posição (a divergência era quase empate).**
+
+- O `llama-perplexity --save-all-logits FNAME` grava as log-probs por posição
+  em F16: cabeçalho `_logits_`, `n_ctx`, `n_vocab`, `n_chunk`, os tokens e, por
+  posição, `nv = 2*((n_vocab+1)/2) + 4` valores `u16` (escala e mínimo em dois
+  `f32`, depois os logits quantizados). Com `-c 32` ele avalia as posições 16
+  a 30 do trecho.
+- O teste opt-in `dump_logits_reais_por_posicao` (em `tests/qwen4_real.rs`)
+  recebe `LOBSTER_QWEN4_TOKENS` (ids separados por vírgula) e
+  `LOBSTER_QWEN4_FIRST`, roda o tronco real e imprime o top-5 de cada posição.
+- Trecho de 32 tokens (`The capital of France is Paris. ...`) comparado nas
+  posições 16–30: **14 de 15 posições com o mesmo top-1** e **conjuntos de
+  top-4 iguais em todas**. A única troca é a posição 16, onde os dois motores
+  disputam ` Italy` e ` Germany`: no llama.cpp a diferença é 0,016 nats e no
+  Lobster 0,49 logit. Foi exatamente essa vizinhança que trocou o token na
+  geração longa (`Spain`/`Germany`), então a divergência de texto é quase
+  empate numérico, não uma camada errada.
+- Falta aqui: tolerância formal de logits (máxima diferença por posição),
+  benchmark de prefill/decode/carga/RSS e atualização de
   `FASES.md`/`README.md`/`FUTURO.md`.
 
 - Comparação com llama.cpp no mesmo binário/hardware (prompts fixos de 16/64

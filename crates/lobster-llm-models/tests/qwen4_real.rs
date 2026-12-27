@@ -181,3 +181,49 @@ fn executa_camada_delta_net_real_isolada() {
         .expect("avançar lote real");
     assert_eq!(batch_cache.len(), inputs.len());
 }
+
+#[test]
+#[ignore = "requer os dois shards reais (LOBSTER_QWEN4_SHARD1) e LOBSTER_QWEN4_TOKENS"]
+fn dump_logits_reais_por_posicao() {
+    // Depuração de paridade: recebe uma sequência de tokens (ids separados por
+    // vírgula) e imprime o top-5 dos logits de cada posição a partir de
+    // LOBSTER_QWEN4_FIRST (padrão 0). Serve para comparar com o dump
+    // `--save-all-logits` do llama-perplexity.
+    let tokens: Vec<u32> = std::env::var("LOBSTER_QWEN4_TOKENS")
+        .expect("defina LOBSTER_QWEN4_TOKENS com os ids separados por vírgula")
+        .split(',')
+        .map(|part| part.trim().parse().expect("id de token inválido"))
+        .collect();
+    let first: usize = std::env::var("LOBSTER_QWEN4_FIRST")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let set = GgufSet::open(shard1_path()).expect("abrir conjunto de shards");
+    let config = Qwen4Config::from_gguf(&set).expect("validar metadados reais");
+    let model = Qwen4Model::from_gguf(&set).expect("carregar o tronco real");
+    let backend = CpuBackend::default();
+    let mut cache = Qwen4Cache::new(&config, tokens.len() + 1).expect("cache do dump");
+    let hidden = model
+        .forward_tokens(&backend, &tokens, &mut cache)
+        .expect("forward do dump");
+    let n_embd = config.n_embd;
+    for position in first..tokens.len() {
+        let logits = model
+            .logits(
+                &backend,
+                &hidden[position * n_embd..(position + 1) * n_embd],
+            )
+            .expect("logits do dump");
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+        let top: Vec<String> = order[..5]
+            .iter()
+            .map(|&id| format!("{id}:{:.3}", logits[id]))
+            .collect();
+        println!(
+            "pos {position:2} next={:6} top5 {}",
+            tokens.get(position + 1).copied().unwrap_or(0),
+            top.join(", ")
+        );
+    }
+}
