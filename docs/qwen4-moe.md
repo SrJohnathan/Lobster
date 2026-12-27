@@ -528,8 +528,25 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   Lobster 0,49 logit. Foi exatamente essa vizinhança que trocou o token na
   geração longa (`Spain`/`Germany`), então a divergência de texto é quase
   empate numérico, não uma camada errada.
+**Resultado (parcial): benchmark comparado.**
+
+- Ambiente: Intel Core i5-13400F, 63,8 GB de RAM, Windows, CPU apenas
+  (`-ngl 0`), 4 threads nos dois motores, shard 1 de 23,66 GB mais o shard 2
+  de 11,52 GB, Q4_K_M.
+- llama.cpp (`llama-bench -p 16 -n 8 -t 4 -r 3`): prefill `21,82 ± 1,47` t/s,
+  decode `7,43 ± 0,02` t/s.
+- Lobster (`lobster bench --prompt 16 --gen 8 --context 256 --threads 4`, três
+  execuções): prefill `1,47 / 1,55 / 1,52` t/s, decode `1,51 / 1,59 / 1,62`
+  t/s, carga `0,192–0,199 s` (mmap, sem cópia).
+- Memória residente do Lobster durante o decode: 12,38 GB amostrados com 24
+  tokens gerados. Não é o pico e o `llama-bench` não foi amostrado da mesma
+  forma; falta medir os dois do mesmo jeito.
+- Leitura: o decode fica ~4,7× atrás e o prefill ~14× atrás. O prefill é
+  sequencial no Lobster (um token por vez, sem atenção em lote), o que explica
+  a maior parte da diferença; o decode é escalar e cabe vetorização e repack,
+  como o plano prevê.
 - Falta aqui: tolerância formal de logits (máxima diferença por posição),
-  benchmark de prefill/decode/carga/RSS e atualização de
+  amostragem de RSS nos dois motores do mesmo jeito e atualização de
   `FASES.md`/`README.md`/`FUTURO.md`.
 
 - Comparação com llama.cpp no mesmo binário/hardware (prompts fixos de 16/64
