@@ -287,15 +287,28 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   o caminho escalar F32; SIMD/repack fica para a Fase B6, depois de medir.
   GPU (Vulkan/WGPU) continua sem suporte a esses tipos.
 
-### Fase A2 — MoE genérico (1–2 dias)
+### Fase A2 — MoE genérico (1–2 dias) — **concluída**
 
 - `moe.rs`: roteador, top-k, especialista compartilhado, seleção de
   especialistas no tensor 3D; testes sintéticos (n_expert pequeno, empates,
   softmax) e comparação com fórmula independente.
 - Critério: saída igual à referência escalar para 256/8 com pesos sintéticos;
   leitura seletiva comprovada (só 8 especialistas tocados).
+- **Resultado:** `crates/lobster-llm-models/src/moe.rs` (submódulos
+  `experts`, `layer`, `routing`, `scratch`) com `ExpertStack` (fatias
+  quantizadas `[n_expert, linhas, colunas]` criadas na carga, sem cópia;
+  `from_gguf` sobre `GgufSet` lê o tensor 3D do mmap) e `MoeLayer` (`router`,
+  top-k com empate pelo menor índice, softmax estável, renormalização com
+  soma clampada em 2^-14, escala opcional, gate sigmoide do compartilhado)
+  e `MoeScratch`. Testes em `src/moe/tests/` (softmax/empate,
+  renormalização, camada pequena com compartilhado contra referência
+  escalar, 256/8 com os 248 especialistas não escolhidos preenchidos com
+  escala NaN Q8_0 — só os 8 escolhidos são lidos — e validações) e
+  `tests/moe.rs` (`from_gguf` 3D, ausente/forma/tipo denso).
+  `cargo clippy --workspace --all-targets -- -D warnings` e testes de
+  `lobster-llm-models` passam.
 
-### Fase B1 — Config, hyper-connections e esqueleto (2–3 dias)
+### Fase B1 — Config, hyper-connections e esqueleto (2–3 dias) — **concluída**
 
 - `qwen4/config.rs`, `weights.rs`, `hc.rs`, `math.rs`; forward de um bloco
   denso sintético (embedding → HC mix → bloco identidade → HC combine →
@@ -303,8 +316,28 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
 - Critério: validação de metadados reais (rejeitar arquivos corrompidos em
   testes); saída do bloco HC bate com implementação escalar independente;
   `cargo test` sem o modelo real.
+- **Resultado:** `src/qwen4.rs` com `config.rs` (+ `config/validate.rs`),
+  `hc.rs` (+ `hc/scratch.rs`), `math.rs`, `weights.rs` e `model.rs`
+  (`Qwen4Model`, esqueleto com blocos identidade). `Qwen4Config::from_gguf`
+  valida todos os metadados usados (seções de RoPE, `recurrent_layers` ou
+  derivado de `full_attention_interval`, `compress_ratio` comum > 1 que divide
+  o `top_k`, SSM, MoE, HC > 1, indexador, PLE com uma camada linear e faixas
+  de linhas sem sobreposição); `Qwen4Weights` usa o novo `TensorSource`
+  (genérico para `GgufFile` ou `GgufSet`) e carrega embedding, saída, cabeça
+  `output_hc_*` e os dois mixers HC de cada camada do tronco, aceitando
+  `down_inject` combinado, `down` + `inject` separados ou só `down` na
+  cabeça. Testes: unitários `tests/{math,hc}.rs` (7) contra referência
+  escalar independente; integração `tests/qwen4_config.rs` (5, com ~30 casos
+  de metadados corrompidos) e `tests/qwen4_model.rs` (2, esqueleto contra
+  referência escalar independente, tokens 0/5/15); opt-in
+  `tests/qwen4_real.rs` (`#[ignore]`, `LOBSTER_QWEN4_SHARD1`) validado nos
+  dois shards reais: carrega 40 camadas + cabeça e executa o esqueleto com
+  saída finita em ~1 s. Limitações: os buffers do esqueleto são alocados por
+  chamada; blocos MTP e tensores de atenção/FFN/PLE/MoE ainda não são lidos.
+  `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`
+  e testes de `lobster-llm-models` passam.
 
-### Fase B2 — Atenção completa e QSA (3–5 dias)
+### Fase B2 — Atenção completa e QSA (3–5 dias) — **concluída**
 
 - `qsa.rs`: primeiro atenção GQA densa (sem índice) com gate por cabeça,
   Q/K norm, IMRoPE por seções e KV cache; depois indexador (pool de 4,
@@ -312,16 +345,66 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
 - Critério: camada de atenção sintética igual à referência; depois com o
   modelo real, logits/top-1 de uma camada completa isolada (ou do modelo
   mínimo com camadas lineares trocadas) comparados ao llama.cpp.
+- **Resultado:** `src/qwen4/qsa.rs` (+ `qsa/load.rs`, `qsa/indexer.rs`,
+  `qsa/attention.rs`) e `src/qwen4/cache.rs` (+ `qsa_cache.rs`); `math.rs`
+  ganhou RMSNorm por cabeça no lugar, softmax estável, RoPE Neox e IMRoPE por
+  seções (posições iguais em texto equivale a Neox). `QsaLayer::load` lê
+  `attn_q` (`[q | gate]` intercalados por cabeça), `attn_k/v/output`,
+  `attn_q_norm/k_norm`, `indexer.q_proj/k_proj` (BF16 compactado) e
+  `indexer.q_norm/k_norm`; o forward faz projeções, Q/K norm, IMRoPE, gate
+  sigmoide por cabeça, grava K/V e chave crua do indexador no cache, agrupa
+  blocos de `compress_ratio` (média → RMSNorm → RoPE Neox na posição do
+  primeiro membro), pontua blocos por `sum_h relu(q_h·k_b)/sqrt(idx_dim)`,
+  escolhe os `top_k/compress_ratio` melhores (empate pelo menor índice de
+  bloco) mais a cauda incompleta e atende as células em ordem crescente
+  (atenção escalar); o caminho denso usa `backend.attention` e serve de
+  paridade. `Qwen4Cache` aloca K/V F32 e chaves só nas camadas não
+  recorrentes, com `len/advance/reset` e erros de capacidade. Testes
+  unitários `tests/qsa.rs` + `tests/qsa_ref.rs` (denso e indexado contra
+  referência escalar independente que recalcula o prefixo, empate por menor
+  bloco, entradas/cache/capacidade inválidos; 4 testes) e `tests/math.rs`
+  (+3); integração `tests/qwen4_qsa.rs` (GGUF sintético, carga em camada
+  completa e erros em lineares/fora do tronco); opt-in
+  `tests/qwen4_real.rs` carrega a camada 3 real e executa 2 tokens com saída
+  finita. Limitações: paridade numérica (logits/top-1) de camada real contra
+  o llama.cpp fica para a B6 (não há comparador no repositório); buffers de
+  projeção ainda são alocados por chamada; a camada QSA ainda não está ligada
+  ao `Qwen4Model` (entra na B5); MTP e outros tensores seguem pendentes.
+  `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`
+  e testes de `lobster-llm-models` passam.
 
-### Fase B3 — Delta net / atenção linear (4–6 dias)
+### Fase B3 — Delta net / atenção linear (4–6 dias) — **concluída**
 
 - `delta_net.rs`: projeções, beta/alpha, conv causal com histórico, L2 norm,
   recorrência delta net, norma gated, `ssm_out`; estado e conv no cache.
 - Critério: uma camada sintética igual à fórmula de referência; prefill em
   lote e decode incremental produzem a mesma saída para a mesma sequência;
   estado persiste entre chamadas.
+- **Resultado:** `src/qwen4/delta_net.rs` (+ `delta_net/load.rs`,
+  `delta_net/steps.rs`) e `src/qwen4/delta_cache.rs`, ligados ao
+  `Qwen4Cache` (`reset` zera histórico e estado). `DeltaNetLayer::load` aceita
+  `attn_qkv_gate` combinado ou `attn_qkv` + `attn_gate` e `ssm_beta_alpha`
+  combinado ou separado; `forward_token`/`forward_batch` projetam QKVZ e
+  beta/alpha, aplicam conv causal depthwise com histórico (SiLU),
+  `l2_norm_heads` (igual a `build_gdn_l2_norm`), `beta = sigmoid`,
+  `gate = softplus(alpha + ssm_dt) * ssm_a`, a recorrência transposta
+  `M[j*head_dim+i] = S[i][j]` com decaimento `exp(gate)`, outer product e
+  leitura `S·q / sqrt(head_dim)` (como `ggml_compute_forward_gated_delta_net`),
+  a norma gated por cabeça (RMSNorm + gama `ssm_norm` × `sigmoid(z)`) e
+  `ssm_out`. O cache não avança sozinho: use `advance`/`advance_by`. Testes:
+  `tests/{delta,delta_ref}.rs` (fórmula de referência escalar independente
+  em 7 tokens, lote vs incremental, chunking, reset, erros de entrada, cache
+  incompatível, capacidade e pesos com forma inválida) e
+  `tests/qwen4_delta.rs` (GGUF sintético: carga, forward, lote vs incremental,
+  reset, capacidade). Opt-in `tests/qwen4_real.rs`
+  (`executa_camada_delta_net_real_isolada`) carrega a camada 0 real e
+  confirma saída finita e lote igual ao incremental (`1e-5`) — executado nos
+  dois shards reais, assim como os testes da B2. Limitações: paridade
+  numérica contra o llama.cpp segue para a B6; buffers de projeção são
+  alocados por chamada; a camada ainda não está ligada ao `Qwen4Model`
+  (entra na B5).
 
-### Fase B4 — PLE n-grama e shard 2 (2–3 dias)
+### Fase B4 — PLE n-grama e shard 2 (2–3 dias) — **próxima**
 
 - `ple.rs`: hash de n-grama, gather IQ4_NL, key/value BF16, gate, norma,
   conv dilatada com histórico; só linhas necessárias lidas do shard 2.

@@ -1,10 +1,60 @@
 //! Carregamento dos pesos Llama do GGUF para tensores do Core (densos ou quantizados).
 
 use lobster_core_tensor::{DType, F16, Shape, Tensor};
-use lobster_llm_gguf::{GgmlType, GgufFile};
+use lobster_llm_gguf::{GgmlType, GgufError, GgufFile, GgufSet, SharedSource, TensorInfo};
 
 use crate::config::LlamaConfig;
 use crate::error::ModelError;
+
+/// Fonte de tensores GGUF: um arquivo único ou um conjunto de shards.
+pub(crate) trait TensorSource {
+    /// Informação do tensor pelo nome.
+    fn tensor_info(&self, name: &str) -> Option<&TensorInfo>;
+    /// Bytes dos dados do tensor dentro da seção mapeada.
+    fn tensor_bytes<'a>(&'a self, name: &str, info: &TensorInfo) -> Result<&'a [u8], GgufError>;
+    /// Fonte compartilhada e faixa absoluta dos dados do tensor.
+    fn tensor_shared_source(
+        &self,
+        name: &str,
+        info: &TensorInfo,
+    ) -> Result<(SharedSource, usize, usize), GgufError>;
+}
+
+impl TensorSource for GgufFile {
+    fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+        self.tensor(name)
+    }
+
+    fn tensor_bytes<'a>(&'a self, _name: &str, info: &TensorInfo) -> Result<&'a [u8], GgufError> {
+        self.tensor_data(info)
+    }
+
+    fn tensor_shared_source(
+        &self,
+        _name: &str,
+        info: &TensorInfo,
+    ) -> Result<(SharedSource, usize, usize), GgufError> {
+        self.tensor_shared(info)
+    }
+}
+
+impl TensorSource for GgufSet {
+    fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+        self.find_tensor(name).map(|(_, info)| info)
+    }
+
+    fn tensor_bytes<'a>(&'a self, name: &str, _info: &TensorInfo) -> Result<&'a [u8], GgufError> {
+        self.tensor_data(name)
+    }
+
+    fn tensor_shared_source(
+        &self,
+        name: &str,
+        _info: &TensorInfo,
+    ) -> Result<(SharedSource, usize, usize), GgufError> {
+        self.tensor_shared(name)
+    }
+}
 
 /// Pesos de um bloco transformer Llama.
 pub(crate) struct LayerWeights {
@@ -99,13 +149,13 @@ impl LlamaWeights {
 /// quantizados são validados como matrizes com colunas múltiplas do bloco e
 /// copiados em bytes, sem dequantização antecipada.
 // Valida nome, forma e devolve os metadados e bytes crus de um tensor.
-fn tensor_parts<'a>(
-    gguf: &'a GgufFile,
+fn tensor_parts<'a, S: TensorSource + ?Sized>(
+    gguf: &'a S,
     name: &str,
     expected_dims: &[usize],
-) -> Result<(&'a lobster_llm_gguf::TensorInfo, Shape, usize, &'a [u8]), ModelError> {
+) -> Result<(&'a TensorInfo, Shape, usize, &'a [u8]), ModelError> {
     let info = gguf
-        .tensor(name)
+        .tensor_info(name)
         .ok_or_else(|| ModelError::MissingTensor(name.to_owned()))?;
     let mut actual_dims = Vec::with_capacity(info.dims().len());
     for &dim in info.dims().iter().rev() {
@@ -122,7 +172,7 @@ fn tensor_parts<'a>(
     }
     let shape = Shape::new(expected_dims.to_vec());
     let elements = shape.element_count()?;
-    let bytes = gguf.tensor_data(info)?;
+    let bytes = gguf.tensor_bytes(name, info)?;
     Ok((info, shape, elements, bytes))
 }
 
@@ -156,8 +206,29 @@ fn bf16_to_f16(bytes: &[u8]) -> Option<Vec<F16>> {
         .collect()
 }
 
-pub(crate) fn load_tensor(
-    gguf: &GgufFile,
+/// Converte o tipo GGML de um tensor para [`DType`] quando suportado.
+///
+/// Retorna `None` para tipos ainda não suportados pelo motor (por exemplo,
+/// BF16 na leitura genérica) e para tipos desconhecidos.
+pub(crate) fn ggml_dtype(ggml_type: GgmlType) -> Option<DType> {
+    Some(match ggml_type {
+        GgmlType::F32 => DType::F32,
+        GgmlType::F16 => DType::F16,
+        GgmlType::Q8_0 => DType::Q8_0,
+        GgmlType::Q4_0 => DType::Q4_0,
+        GgmlType::Q4_K => DType::Q4_K,
+        GgmlType::Q5_K => DType::Q5_K,
+        GgmlType::Q6_K => DType::Q6_K,
+        GgmlType::IQ4_NL => DType::IQ4_NL,
+        GgmlType::IQ4_XS => DType::IQ4_XS,
+        _ => return None,
+    })
+}
+
+/// Carrega um tensor GGUF suportado para a forma row-major esperada em
+/// qualquer [`TensorSource`] (arquivo único ou conjunto de shards).
+pub(crate) fn load_tensor<S: TensorSource + ?Sized>(
+    gguf: &S,
     name: &str,
     expected_dims: &[usize],
 ) -> Result<Tensor, ModelError> {
@@ -171,23 +242,10 @@ pub(crate) fn load_tensor(
             .collect();
         return Ok(Tensor::from_f32(shape, values)?);
     }
-    let dtype = match info.ggml_type() {
-        GgmlType::F32 => DType::F32,
-        GgmlType::F16 => DType::F16,
-        GgmlType::Q8_0 => DType::Q8_0,
-        GgmlType::Q4_0 => DType::Q4_0,
-        GgmlType::Q4_K => DType::Q4_K,
-        GgmlType::Q5_K => DType::Q5_K,
-        GgmlType::Q6_K => DType::Q6_K,
-        GgmlType::IQ4_NL => DType::IQ4_NL,
-        GgmlType::IQ4_XS => DType::IQ4_XS,
-        other => {
-            return Err(ModelError::UnsupportedTensorType {
-                name: name.to_owned(),
-                ggml_type: other,
-            });
-        }
-    };
+    let dtype = ggml_dtype(info.ggml_type()).ok_or_else(|| ModelError::UnsupportedTensorType {
+        name: name.to_owned(),
+        ggml_type: info.ggml_type(),
+    })?;
     if dtype.is_quantized() {
         return load_quantized(gguf, info, name, dtype, shape, elements);
     }
@@ -230,13 +288,13 @@ pub(crate) fn load_tensor(
 /// Valores não finitos ou acima de 65504 permanecem F32. Tensores de outros
 /// tipos são delegados a [`load_tensor`]. Erros: tensor ausente, forma ou
 /// tamanho inválido.
-pub(crate) fn load_bf16_compact(
-    gguf: &GgufFile,
+pub(crate) fn load_bf16_compact<S: TensorSource + ?Sized>(
+    gguf: &S,
     name: &str,
     expected_dims: &[usize],
 ) -> Result<Tensor, ModelError> {
     let info = gguf
-        .tensor(name)
+        .tensor_info(name)
         .ok_or_else(|| ModelError::MissingTensor(name.to_owned()))?;
     if info.ggml_type() != GgmlType::BF16 {
         return load_tensor(gguf, name, expected_dims);
@@ -284,13 +342,13 @@ fn f32_to_f16_lossless(bytes: &[u8]) -> Option<Vec<F16>> {
 /// F16. Qualquer outro tensor F32 permanece F32. Tensores de outros tipos
 /// são delegados a [`load_tensor`]. Erros: tensor ausente, forma ou tamanho
 /// inválido.
-pub(crate) fn load_f32_compact(
-    gguf: &GgufFile,
+pub(crate) fn load_f32_compact<S: TensorSource + ?Sized>(
+    gguf: &S,
     name: &str,
     expected_dims: &[usize],
 ) -> Result<Tensor, ModelError> {
     let info = gguf
-        .tensor(name)
+        .tensor_info(name)
         .ok_or_else(|| ModelError::MissingTensor(name.to_owned()))?;
     if info.ggml_type() != GgmlType::F32 {
         return load_tensor(gguf, name, expected_dims);
@@ -313,12 +371,12 @@ pub(crate) fn load_f32_compact(
 }
 
 /// Carrega um vetor opcional (ex.: viés de projeção); ausente retorna `None`.
-fn load_optional_vector(
-    gguf: &GgufFile,
+fn load_optional_vector<S: TensorSource + ?Sized>(
+    gguf: &S,
     name: &str,
     expected_len: usize,
 ) -> Result<Option<Tensor>, ModelError> {
-    if gguf.tensor(name).is_none() {
+    if gguf.tensor_info(name).is_none() {
         return Ok(None);
     }
     Ok(Some(load_tensor(gguf, name, &[expected_len])?))
@@ -326,9 +384,9 @@ fn load_optional_vector(
 
 /// Carrega um tensor quantizado validando layout e tamanho, sem copiar os
 /// bytes: o tensor compartilha a faixa correspondente do mmap do GGUF.
-fn load_quantized(
-    gguf: &GgufFile,
-    info: &lobster_llm_gguf::TensorInfo,
+fn load_quantized<S: TensorSource + ?Sized>(
+    gguf: &S,
+    info: &TensorInfo,
     name: &str,
     dtype: DType,
     shape: Shape,
@@ -344,7 +402,7 @@ fn load_quantized(
     let expected_bytes = (elements / dtype.block_values())
         .checked_mul(dtype.block_bytes())
         .ok_or(ModelError::InvalidConfig("tamanho do tensor excede usize"))?;
-    let bytes_len = gguf.tensor_data(info)?.len();
+    let bytes_len = gguf.tensor_bytes(name, info)?.len();
     if bytes_len != expected_bytes {
         return Err(ModelError::TensorDataLength {
             name: name.to_owned(),
@@ -352,7 +410,7 @@ fn load_quantized(
             actual: bytes_len,
         });
     }
-    let (source, offset, len) = gguf.tensor_shared(info)?;
+    let (source, offset, len) = gguf.tensor_shared_source(name, info)?;
     Ok(Tensor::from_quantized_shared(
         dtype, shape, source, offset, len,
     )?)

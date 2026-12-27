@@ -1,0 +1,144 @@
+//! Teste opt-in do Qwen4 real (dois shards no disco).
+//!
+//! Requer `LOBSTER_QWEN4_SHARD1` com o caminho do primeiro shard; execute com
+//! `LOBSTER_QWEN4_SHARD1=<caminho> cargo test -p lobster-llm-models --release --test qwen4_real -- --ignored`.
+
+use std::path::PathBuf;
+
+use lobster_core_cpu::CpuBackend;
+use lobster_llm_gguf::GgufSet;
+use lobster_llm_models::qwen4::{DeltaNetLayer, QsaLayer, Qwen4Cache, Qwen4Config, Qwen4Model};
+
+/// Caminho do primeiro shard indicado pela variável de ambiente.
+fn shard1_path() -> PathBuf {
+    std::env::var_os("LOBSTER_QWEN4_SHARD1")
+        .map(PathBuf::from)
+        .expect("defina LOBSTER_QWEN4_SHARD1 com o primeiro shard")
+}
+
+#[test]
+#[ignore = "requer os dois shards reais (LOBSTER_QWEN4_SHARD1)"]
+fn valida_metadados_e_carrega_esqueleto_qwen4() {
+    let set = GgufSet::open(shard1_path()).expect("abrir conjunto de shards");
+    let config = Qwen4Config::from_gguf(&set).expect("validar metadados reais");
+    assert_eq!(config.n_vocab, 248_320);
+    assert_eq!(config.block_count, 41);
+    assert_eq!(config.nextn_predict_layers, 1);
+    assert_eq!(config.n_layers, 40);
+    assert_eq!(config.n_embd, 2048);
+    assert_eq!(config.n_heads, 16);
+    assert_eq!(config.n_kv_heads, 2);
+    assert_eq!(config.head_dim, 256);
+    assert_eq!(config.rope_dim, 64);
+    assert_eq!(config.rope_sections, [11, 11, 10, 0]);
+    assert_eq!(config.compress_ratio, 4);
+    assert_eq!(config.indexer_top_k, 2048);
+    assert_eq!(config.n_expert, 256);
+    assert_eq!(config.n_expert_used, 8);
+    assert_eq!(config.expert_ff, 512);
+    assert_eq!(config.expert_shared_ff, 512);
+    assert_eq!(config.ssm.conv_kernel, 4);
+    assert_eq!(config.ssm.state_size, 128);
+    assert_eq!(config.ssm.group_count, 16);
+    assert_eq!(config.ssm.time_step_rank, 32);
+    assert_eq!(config.ssm.inner_size, 4096);
+    assert_eq!(config.hc_count, 4);
+    assert_eq!(config.hc_low_rank, 256);
+    let ple = config.ple.as_ref().expect("PLE declarado");
+    assert_eq!(ple.layer, 1);
+    assert_eq!(ple.ngram_size, 3);
+    assert_eq!(ple.n_heads, 16);
+    assert_eq!(ple.head_dim, 128);
+    assert_eq!(ple.conv_kernel, 4);
+    assert!(config.is_recurrent(ple.layer));
+    assert!(!config.is_recurrent(3));
+    assert!(config.is_recurrent(0));
+
+    let model = Qwen4Model::from_gguf(&set).expect("carregar pesos do esqueleto");
+    let backend = CpuBackend::default();
+    let hidden = model
+        .forward_hidden(&backend, 1)
+        .expect("forward do esqueleto");
+    assert_eq!(hidden.len(), 2048);
+    assert!(
+        hidden.iter().all(|value| value.is_finite()),
+        "estado oculto do esqueleto deve ser finito"
+    );
+}
+
+#[test]
+#[ignore = "requer os dois shards reais (LOBSTER_QWEN4_SHARD1)"]
+fn executa_camada_qsa_real_isolada() {
+    let set = GgufSet::open(shard1_path()).expect("abrir conjunto de shards");
+    let config = Qwen4Config::from_gguf(&set).expect("validar metadados reais");
+    assert!(QsaLayer::load(&set, &config, 0).is_err());
+    let layer = QsaLayer::load(&set, &config, 3).expect("carregar camada QSA 3");
+    assert_eq!(layer.layer(), 3);
+    let backend = CpuBackend::default();
+    let mut cache = Qwen4Cache::new(&config, 4).expect("cache QSA real");
+    let input: Vec<f32> = (0..config.n_embd)
+        .map(|index| ((index as f32) * 0.05).sin() * 0.5)
+        .collect();
+    // Posições 0 e 1 ainda não fecham bloco (kpool=4): seleção densa.
+    for _ in 0..2 {
+        let output = layer
+            .forward_token(&backend, &input, &mut cache)
+            .expect("forward QSA real");
+        assert_eq!(output.len(), config.n_embd);
+        assert!(
+            output.iter().all(|value| value.is_finite()),
+            "saída da camada QSA real deve ser finita"
+        );
+        cache.advance().expect("avançar cache real");
+    }
+}
+
+#[test]
+#[ignore = "requer os dois shards reais (LOBSTER_QWEN4_SHARD1)"]
+fn executa_camada_delta_net_real_isolada() {
+    let set = GgufSet::open(shard1_path()).expect("abrir conjunto de shards");
+    let config = Qwen4Config::from_gguf(&set).expect("validar metadados reais");
+    // A camada 3 é de atenção completa; a 1 é linear (hospeda o PLE).
+    assert!(DeltaNetLayer::load(&set, &config, 3).is_err());
+    assert!(DeltaNetLayer::load(&set, &config, config.n_layers).is_err());
+    let layer = DeltaNetLayer::load(&set, &config, 0).expect("carregar camada linear 0");
+    assert_eq!(layer.layer(), 0);
+    let backend = CpuBackend::default();
+    let inputs: Vec<Vec<f32>> = (0..2)
+        .map(|token| {
+            (0..config.n_embd)
+                .map(|index| ((index + token * 7) as f32 * 0.05).sin() * 0.5)
+                .collect()
+        })
+        .collect();
+    let mut cache = Qwen4Cache::new(&config, 4).expect("cache delta net real");
+    let mut expected = Vec::new();
+    for input in &inputs {
+        let output = layer
+            .forward_token(&backend, input, &mut cache)
+            .expect("forward delta net real");
+        assert_eq!(output.len(), config.n_embd);
+        assert!(
+            output.iter().all(|value| value.is_finite()),
+            "saída da camada delta net real deve ser finita"
+        );
+        expected.extend(output);
+        cache.advance().expect("avançar cache real");
+    }
+    // Lote e decode incremental usam o mesmo caminho e devem coincidir.
+    let flat: Vec<f32> = inputs.iter().flatten().copied().collect();
+    let mut batch_cache = Qwen4Cache::new(&config, 4).expect("cache em lote real");
+    let batch = layer
+        .forward_batch(&backend, &flat, &mut batch_cache)
+        .expect("lote delta net real");
+    for (index, (a, e)) in batch.iter().zip(&expected).enumerate() {
+        assert!(
+            (a - e).abs() <= 1e-5 * (1.0 + e.abs()),
+            "lote real[{index}]: {a} vs {e}"
+        );
+    }
+    batch_cache
+        .advance_by(inputs.len())
+        .expect("avançar lote real");
+    assert_eq!(batch_cache.len(), inputs.len());
+}

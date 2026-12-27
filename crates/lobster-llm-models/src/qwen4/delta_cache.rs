@@ -1,0 +1,55 @@
+//! Cache de uma camada de atenção linear (delta net): histórico da conv e
+//! estado recorrente.
+//!
+//! O histórico da conv guarda as `conv_kernel - 1` entradas anteriores por
+//! canal, em ordem cronológica (mais antiga primeiro). O estado recorrente é
+//! guardado transposto por cabeça: `M[j * head_dim + i] = S[i][j]`, igual ao
+//! kernel de referência do llama.cpp (`ggml_compute_forward_gated_delta_net`).
+
+use crate::error::ModelError;
+
+/// Histórico da conv causal e estado recorrente de uma camada linear.
+pub(super) struct DeltaCache {
+    history: Vec<f32>,
+    state: Vec<f32>,
+}
+
+impl DeltaCache {
+    /// Aloca o cache da camada com histórico e estado zerados.
+    ///
+    /// Erros: dimensão zero ou tamanho que excede `usize`.
+    pub(super) fn new(
+        conv_kernel: usize,
+        channels: usize,
+        n_v_heads: usize,
+        head_dim: usize,
+    ) -> Result<Self, ModelError> {
+        if conv_kernel == 0 || channels == 0 || n_v_heads == 0 || head_dim == 0 {
+            return Err(ModelError::InvalidConfig(
+                "dimensões do cache delta net inválidas",
+            ));
+        }
+        let history_len = (conv_kernel - 1)
+            .checked_mul(channels)
+            .ok_or(ModelError::InvalidConfig("histórico da conv excede usize"))?;
+        let state_len = n_v_heads
+            .checked_mul(head_dim)
+            .and_then(|size| size.checked_mul(head_dim))
+            .ok_or(ModelError::InvalidConfig("estado delta net excede usize"))?;
+        Ok(Self {
+            history: vec![0.0; history_len],
+            state: vec![0.0; state_len],
+        })
+    }
+
+    /// Zera histórico e estado ao descartar a sequência.
+    pub(super) fn clear(&mut self) {
+        self.history.fill(0.0);
+        self.state.fill(0.0);
+    }
+
+    /// Histórico da conv e estado recorrente mutáveis para um passo.
+    pub(super) fn parts_mut(&mut self) -> (&mut [f32], &mut [f32]) {
+        (&mut self.history, &mut self.state)
+    }
+}

@@ -1,0 +1,272 @@
+//! Camada MoE: roteador, especialistas roteados e especialista compartilhado.
+
+use lobster_core_backend::Backend;
+use lobster_core_tensor::{DType, Tensor};
+
+use crate::error::ModelError;
+
+use super::experts::{ExpertStack, SharedExpert};
+use super::routing::{finalize_weights, select_top_k, sigmoid, softmax_into};
+use super::scratch::MoeScratch;
+
+/// Camada MoE de um bloco: roteador, especialistas roteados e compartilhado.
+pub struct MoeLayer {
+    n_embd: usize,
+    n_expert: usize,
+    n_expert_used: usize,
+    n_ff: usize,
+    shared_ff: Option<usize>,
+    weight_scale: f32,
+    router: Tensor,
+    gate_exps: ExpertStack,
+    up_exps: ExpertStack,
+    down_exps: ExpertStack,
+    shared: Option<SharedExpert>,
+}
+
+impl MoeLayer {
+    /// Monta e valida uma camada MoE a partir dos pesos já carregados.
+    ///
+    /// `router` é denso `[n_expert, n_embd]`; `gate_exps`/`up_exps` têm
+    /// especialistas `[n_ff, n_embd]` e `down_exps` tem `[n_embd, n_ff]`.
+    /// `weight_scale` só é aplicado quando diferente de 0 e 1 (0 é o padrão
+    /// do llama.cpp para arquivos sem `expert_weights_scale`).
+    /// Erros: formas ou contagens incompatíveis, `n_expert_used` fora de
+    /// `1..=n_expert` ou escala não finita.
+    pub fn new(
+        router: Tensor,
+        gate_exps: ExpertStack,
+        up_exps: ExpertStack,
+        down_exps: ExpertStack,
+        n_expert_used: usize,
+        weight_scale: f32,
+        shared: Option<SharedExpert>,
+    ) -> Result<Self, ModelError> {
+        let router_dims = router.shape().dims();
+        if router_dims.len() != 2 || router_dims[0] == 0 || router_dims[1] == 0 {
+            return Err(ModelError::InvalidConfig("roteador MoE deve ser 2D"));
+        }
+        if !matches!(router.dtype(), DType::F32 | DType::F16) {
+            return Err(ModelError::InvalidConfig("roteador MoE deve ser denso"));
+        }
+        let (n_expert, n_embd) = (router_dims[0], router_dims[1]);
+        if gate_exps.len() != n_expert || up_exps.len() != n_expert || down_exps.len() != n_expert {
+            return Err(ModelError::InvalidConfig(
+                "quantidade de especialistas difere do roteador",
+            ));
+        }
+        if gate_exps.shape() != up_exps.shape() {
+            return Err(ModelError::InvalidConfig(
+                "formas de gate e up dos especialistas diferem",
+            ));
+        }
+        let [n_ff, cols] = gate_exps.shape();
+        if n_ff == 0 || cols != n_embd || down_exps.shape() != [n_embd, n_ff] {
+            return Err(ModelError::InvalidConfig(
+                "formas dos especialistas incompatíveis com o roteador",
+            ));
+        }
+        if n_expert_used == 0 || n_expert_used > n_expert {
+            return Err(ModelError::InvalidConfig(
+                "n_expert_used deve estar entre 1 e n_expert",
+            ));
+        }
+        if !weight_scale.is_finite() {
+            return Err(ModelError::InvalidConfig(
+                "escala de pesos MoE não é finita",
+            ));
+        }
+        let shared_ff = match &shared {
+            Some(shared_expert) => {
+                if shared_expert.gate_inp.len() != n_embd
+                    || shared_expert.gate_inp.iter().any(|v| !v.is_finite())
+                {
+                    return Err(ModelError::InvalidConfig(
+                        "gate do especialista compartilhado inválido",
+                    ));
+                }
+                let gate_dims = shared_expert.gate.shape().dims();
+                if gate_dims.len() != 2 || gate_dims[1] != n_embd || gate_dims[0] == 0 {
+                    return Err(ModelError::InvalidConfig(
+                        "formas do especialista compartilhado inválidas",
+                    ));
+                }
+                let ff = gate_dims[0];
+                if shared_expert.up.shape().dims() != [ff, n_embd]
+                    || shared_expert.down.shape().dims() != [n_embd, ff]
+                {
+                    return Err(ModelError::InvalidConfig(
+                        "formas do especialista compartilhado inválidas",
+                    ));
+                }
+                Some(ff)
+            }
+            None => None,
+        };
+        Ok(Self {
+            n_embd,
+            n_expert,
+            n_expert_used,
+            n_ff,
+            shared_ff,
+            weight_scale,
+            router,
+            gate_exps,
+            up_exps,
+            down_exps,
+            shared,
+        })
+    }
+
+    /// Dimensão do embedding (`n_embd`).
+    #[must_use]
+    pub fn n_embd(&self) -> usize {
+        self.n_embd
+    }
+
+    /// Largura da FFN de cada especialista roteado.
+    #[must_use]
+    pub fn n_ff(&self) -> usize {
+        self.n_ff
+    }
+
+    /// Quantidade de especialistas roteados.
+    #[must_use]
+    pub fn n_expert(&self) -> usize {
+        self.n_expert
+    }
+
+    /// Quantidade de especialistas usados por token.
+    #[must_use]
+    pub fn n_expert_used(&self) -> usize {
+        self.n_expert_used
+    }
+
+    /// Largura da FFN compartilhada, quando existe.
+    #[must_use]
+    pub fn shared_ff(&self) -> Option<usize> {
+        self.shared_ff
+    }
+
+    /// Peso do roteador `[n_expert, n_embd]`.
+    #[must_use]
+    pub fn router(&self) -> &Tensor {
+        &self.router
+    }
+
+    /// Pilha de gate dos especialistas roteados.
+    #[must_use]
+    pub fn gate_experts(&self) -> &ExpertStack {
+        &self.gate_exps
+    }
+
+    /// Pilha de up dos especialistas roteados.
+    #[must_use]
+    pub fn up_experts(&self) -> &ExpertStack {
+        &self.up_exps
+    }
+
+    /// Pilha de down dos especialistas roteados.
+    #[must_use]
+    pub fn down_experts(&self) -> &ExpertStack {
+        &self.down_exps
+    }
+
+    /// Especialista compartilhado, quando presente.
+    #[must_use]
+    pub fn shared(&self) -> Option<&SharedExpert> {
+        self.shared.as_ref()
+    }
+
+    /// Executa a camada MoE para um token.
+    ///
+    /// `input` e `output` têm `n_embd` valores F32; `scratch` precisa ser
+    /// compatível com esta camada (ver [`MoeScratch::new`]). Somente os
+    /// tensores dos especialistas escolhidos são lidos do mmap e passados ao
+    /// backend; o especialista compartilhado, se houver, é somado com gate
+    /// sigmoide. Erros: dimensões, workspace ou backend incompatíveis.
+    pub fn forward(
+        &self,
+        backend: &dyn Backend,
+        input: &[f32],
+        output: &mut [f32],
+        scratch: &mut MoeScratch,
+    ) -> Result<(), ModelError> {
+        if input.len() != self.n_embd || output.len() != self.n_embd {
+            return Err(ModelError::InvalidConfig(
+                "entrada ou saída MoE com dimensão inválida",
+            ));
+        }
+        if !scratch.matches(self) {
+            return Err(ModelError::InvalidConfig(
+                "workspace MoE incompatível com a camada",
+            ));
+        }
+        scratch
+            .x
+            .as_f32_mut()
+            .ok_or(ModelError::InvalidConfig("entrada MoE deve ser F32"))?
+            .copy_from_slice(input);
+        backend.mat_vec(&self.router, &scratch.x, &mut scratch.logits)?;
+        {
+            let logits = scratch
+                .logits
+                .as_f32()
+                .ok_or(ModelError::InvalidConfig("logits MoE devem ser F32"))?;
+            softmax_into(logits, &mut scratch.probs);
+        }
+        select_top_k(
+            &scratch.probs,
+            self.n_expert_used,
+            &mut scratch.order,
+            &mut scratch.selected,
+        );
+        finalize_weights(&mut scratch.selected, self.weight_scale);
+        output.fill(0.0);
+        for &(expert, weight) in &scratch.selected {
+            let gate_weight = self
+                .gate_exps
+                .expert(expert)
+                .ok_or(ModelError::InvalidConfig("especialista fora da pilha"))?;
+            let up_weight = self
+                .up_exps
+                .expert(expert)
+                .ok_or(ModelError::InvalidConfig("especialista fora da pilha"))?;
+            let down_weight = self
+                .down_exps
+                .expert(expert)
+                .ok_or(ModelError::InvalidConfig("especialista fora da pilha"))?;
+            backend.mat_vec(gate_weight, &scratch.x, &mut scratch.gate)?;
+            backend.mat_vec(up_weight, &scratch.x, &mut scratch.up)?;
+            backend.swiglu(&scratch.gate, &scratch.up, &mut scratch.act)?;
+            backend.mat_vec(down_weight, &scratch.act, &mut scratch.down)?;
+            let down = scratch
+                .down
+                .as_f32()
+                .ok_or(ModelError::InvalidConfig("saída MoE deve ser F32"))?;
+            for (slot, value) in output.iter_mut().zip(down) {
+                *slot += weight * value;
+            }
+        }
+        if let (Some(shared), Some(shared_scratch)) = (&self.shared, scratch.shared.as_mut()) {
+            let gate_input: f32 = input.iter().zip(&shared.gate_inp).map(|(a, b)| a * b).sum();
+            let scale = sigmoid(gate_input);
+            backend.mat_vec(&shared.gate, &scratch.x, &mut shared_scratch.gate)?;
+            backend.mat_vec(&shared.up, &scratch.x, &mut shared_scratch.up)?;
+            backend.swiglu(
+                &shared_scratch.gate,
+                &shared_scratch.up,
+                &mut shared_scratch.act,
+            )?;
+            backend.mat_vec(&shared.down, &shared_scratch.act, &mut shared_scratch.down)?;
+            let down = shared_scratch
+                .down
+                .as_f32()
+                .ok_or(ModelError::InvalidConfig("saída MoE deve ser F32"))?;
+            for (slot, value) in output.iter_mut().zip(down) {
+                *slot += scale * value;
+            }
+        }
+        Ok(())
+    }
+}

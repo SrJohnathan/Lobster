@@ -14,7 +14,9 @@ mod error;
 mod gemma4;
 mod kv_cache;
 mod llama;
+pub mod moe;
 mod prefill;
+pub mod qwen4;
 mod weights;
 mod workspace;
 

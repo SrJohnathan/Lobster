@@ -1,0 +1,260 @@
+//! Camada de atenção linear (delta net) do Qwen4 (Fase B3).
+//!
+//! Cada camada linear projeta `[q | k | v]` e o gate `z`, aplica conv causal
+//! depthwise com histórico, L2 norm em Q/K, recorrência delta net com gate de
+//! decaimento e beta, RMSNorm com gate sigmoide e projeção `ssm_out`.
+
+use lobster_core_backend::Backend;
+use lobster_core_tensor::{Shape, Tensor};
+
+use crate::error::ModelError;
+
+use super::cache::Qwen4Cache;
+use super::delta_cache::DeltaCache;
+use super::math;
+
+mod load;
+mod steps;
+
+/// Projeções `qkv` e `z`, combinadas (`attn_qkv_gate`) ou separadas.
+pub(crate) enum QkvzWeights {
+    /// `[qkv | z]` em uma matriz `[channels + value_dim, n_embd]`.
+    Merged(Tensor),
+    /// Matrizes separadas `attn_qkv` e `attn_gate`.
+    Separate { qkv: Tensor, gate: Tensor },
+}
+
+/// Projeções `beta` e `alpha`, combinadas (`ssm_beta_alpha`) ou separadas.
+pub(crate) enum BetaAlphaWeights {
+    /// `[beta | alpha]` em uma matriz `[2 * n_v_heads, n_embd]`.
+    Merged(Tensor),
+    /// Matrizes separadas `ssm_beta` e `ssm_alpha`.
+    Separate { beta: Tensor, alpha: Tensor },
+}
+
+/// Camada de atenção linear (delta net) de um bloco do tronco Qwen4.
+pub struct DeltaNetLayer {
+    pub(super) layer: usize,
+    pub(super) n_embd: usize,
+    pub(super) conv_kernel: usize,
+    pub(super) head_dim: usize,
+    pub(super) n_k_heads: usize,
+    pub(super) n_v_heads: usize,
+    pub(super) rms_epsilon: f32,
+    pub(super) key_dim: usize,
+    pub(super) value_dim: usize,
+    pub(super) channels: usize,
+    pub(super) qkvz: QkvzWeights,
+    pub(super) beta_alpha: BetaAlphaWeights,
+    /// Kernel da conv causal `[channels * conv_kernel]` (`c * conv_kernel + k`).
+    pub(super) conv1d: Vec<f32>,
+    pub(super) dt: Vec<f32>,
+    pub(super) ssm_a: Vec<f32>,
+    pub(super) norm: Vec<f32>,
+    /// Projeção de saída `[n_embd, value_dim]`.
+    pub(super) output: Tensor,
+}
+
+impl std::fmt::Debug for DeltaNetLayer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeltaNetLayer")
+            .field("layer", &self.layer)
+            .field("n_embd", &self.n_embd)
+            .field("conv_kernel", &self.conv_kernel)
+            .field("head_dim", &self.head_dim)
+            .field("n_k_heads", &self.n_k_heads)
+            .field("n_v_heads", &self.n_v_heads)
+            .finish_non_exhaustive()
+    }
+}
+
+// Produto matriz-vetor devolvendo o vetor F32 de saída.
+fn linear(
+    backend: &dyn Backend,
+    weight: &Tensor,
+    input: &Tensor,
+    rows: usize,
+) -> Result<Vec<f32>, ModelError> {
+    let mut output = Tensor::zeros_f32(Shape::new(vec![rows]))?;
+    backend.mat_vec(weight, input, &mut output)?;
+    let data = output
+        .as_f32()
+        .ok_or(ModelError::InvalidConfig("projeção delta net deve ser F32"))?;
+    Ok(data.to_vec())
+}
+
+impl DeltaNetLayer {
+    /// Índice da camada no tronco.
+    #[must_use]
+    pub fn layer(&self) -> usize {
+        self.layer
+    }
+
+    /// Dimensão do embedding.
+    #[must_use]
+    pub fn n_embd(&self) -> usize {
+        self.n_embd
+    }
+
+    /// Executa um token na camada delta net.
+    ///
+    /// `input` tem `n_embd` valores F32; a posição é `cache.len()`. Atualiza
+    /// o histórico da conv e o estado recorrente da camada e devolve a saída
+    /// `[n_embd]`; não avança `cache.len()` (o chamador avança após o token
+    /// inteiro). Erros: dimensão de entrada, cache incompatível/cheio ou erro
+    /// do backend.
+    pub fn forward_token(
+        &self,
+        backend: &dyn Backend,
+        input: &[f32],
+        cache: &mut Qwen4Cache,
+    ) -> Result<Vec<f32>, ModelError> {
+        if input.len() != self.n_embd {
+            return Err(ModelError::InvalidConfig(
+                "entrada delta net com dimensão inválida",
+            ));
+        }
+        self.forward_impl(backend, input, 1, cache)
+    }
+
+    /// Executa um lote de tokens em sequência na camada delta net.
+    ///
+    /// `inputs` tem `n_tokens * n_embd` valores F32 (tokens em ordem). O
+    /// resultado tem a mesma forma e equivale a repetir [`Self::forward_token`]
+    /// avançando o cache entre os tokens; o estado e o histórico da conv ficam
+    /// gravados no cache, que **não** avança sozinho (use
+    /// [`Qwen4Cache::advance_by`]). Erros: lote vazio ou forma inválida,
+    /// capacidade insuficiente, cache incompatível ou erro do backend.
+    pub fn forward_batch(
+        &self,
+        backend: &dyn Backend,
+        inputs: &[f32],
+        cache: &mut Qwen4Cache,
+    ) -> Result<Vec<f32>, ModelError> {
+        if inputs.is_empty() || inputs.len() % self.n_embd != 0 {
+            return Err(ModelError::InvalidConfig(
+                "lote delta net com dimensão inválida",
+            ));
+        }
+        self.forward_impl(backend, inputs, inputs.len() / self.n_embd, cache)
+    }
+
+    // Corpo comum: valida o cache e processa os tokens em ordem.
+    fn forward_impl(
+        &self,
+        backend: &dyn Backend,
+        tokens: &[f32],
+        n_tokens: usize,
+        cache: &mut Qwen4Cache,
+    ) -> Result<Vec<f32>, ModelError> {
+        let capacity = cache.capacity();
+        let end = cache
+            .position()
+            .checked_add(n_tokens)
+            .ok_or(ModelError::InvalidConfig("posição do cache excede usize"))?;
+        if end > capacity {
+            return Err(ModelError::ContextLengthExceeded { capacity });
+        }
+        if cache.delta_dimensions() != self.dimensions() {
+            return Err(ModelError::CacheMismatch);
+        }
+        let layer_cache = cache.delta_mut(self.layer)?;
+        let mut outputs = Vec::with_capacity(n_tokens * self.n_embd);
+        for token in 0..n_tokens {
+            let input = &tokens[token * self.n_embd..(token + 1) * self.n_embd];
+            let output = self.forward_one(backend, input, layer_cache)?;
+            outputs.extend_from_slice(&output);
+        }
+        Ok(outputs)
+    }
+
+    // Projeta um token, atualiza conv e estado e devolve a saída da camada.
+    fn forward_one(
+        &self,
+        backend: &dyn Backend,
+        input: &[f32],
+        layer_cache: &mut DeltaCache,
+    ) -> Result<Vec<f32>, ModelError> {
+        let input_tensor = Tensor::from_f32(Shape::new(vec![self.n_embd]), input.to_vec())?;
+        let (qkv, z) = match &self.qkvz {
+            QkvzWeights::Merged(weight) => {
+                let all = linear(
+                    backend,
+                    weight,
+                    &input_tensor,
+                    self.channels + self.value_dim,
+                )?;
+                let (qkv, z) = all.split_at(self.channels);
+                (qkv.to_vec(), z.to_vec())
+            }
+            QkvzWeights::Separate { qkv, gate } => (
+                linear(backend, qkv, &input_tensor, self.channels)?,
+                linear(backend, gate, &input_tensor, self.value_dim)?,
+            ),
+        };
+        let (beta_raw, alpha_raw) = match &self.beta_alpha {
+            BetaAlphaWeights::Merged(weight) => {
+                let all = linear(backend, weight, &input_tensor, 2 * self.n_v_heads)?;
+                let (beta, alpha) = all.split_at(self.n_v_heads);
+                (beta.to_vec(), alpha.to_vec())
+            }
+            BetaAlphaWeights::Separate { beta, alpha } => (
+                linear(backend, beta, &input_tensor, self.n_v_heads)?,
+                linear(backend, alpha, &input_tensor, self.n_v_heads)?,
+            ),
+        };
+        let mut conv_out = vec![0.0f32; self.channels];
+        let (history, state) = layer_cache.parts_mut();
+        steps::conv_step(
+            history,
+            self.channels,
+            self.conv_kernel,
+            &self.conv1d,
+            &qkv,
+            &mut conv_out,
+        );
+        let mut q = conv_out[..self.key_dim].to_vec();
+        let mut k = conv_out[self.key_dim..2 * self.key_dim].to_vec();
+        let v = &conv_out[2 * self.key_dim..];
+        steps::l2_norm_heads(&mut q, self.head_dim, self.rms_epsilon);
+        steps::l2_norm_heads(&mut k, self.head_dim, self.rms_epsilon);
+        // beta = sigmoid(projeção); gate = softplus(alpha + dt) * ssm_a.
+        let mut beta = vec![0.0f32; self.n_v_heads];
+        let mut gate = vec![0.0f32; self.n_v_heads];
+        for head in 0..self.n_v_heads {
+            beta[head] = math::sigmoid(beta_raw[head]);
+            gate[head] = steps::softplus(alpha_raw[head] + self.dt[head]) * self.ssm_a[head];
+        }
+        let mut recurrent = vec![0.0f32; self.value_dim];
+        steps::delta_recurrence(
+            state,
+            &q,
+            &k,
+            v,
+            &gate,
+            &beta,
+            self.n_k_heads,
+            self.head_dim,
+            &mut recurrent,
+        );
+        steps::gated_norm_heads(
+            &mut recurrent,
+            &z,
+            &self.norm,
+            self.head_dim,
+            self.rms_epsilon,
+        );
+        let gated = Tensor::from_f32(Shape::new(vec![self.value_dim]), recurrent)?;
+        linear(backend, &self.output, &gated, self.n_embd)
+    }
+
+    // Dimensões do cache esperadas por esta camada.
+    fn dimensions(&self) -> (usize, usize, usize, usize) {
+        (
+            self.conv_kernel,
+            self.channels,
+            self.n_v_heads,
+            self.head_dim,
+        )
+    }
+}

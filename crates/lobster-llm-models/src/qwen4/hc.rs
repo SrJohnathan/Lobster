@@ -1,0 +1,266 @@
+//! Hyper-connections: mix (norm agrupada, posto baixo, gate e média) e combine.
+
+use lobster_core_backend::Backend;
+use lobster_core_tensor::Tensor;
+
+use crate::error::ModelError;
+
+use super::math;
+
+mod scratch;
+pub(crate) use scratch::HcScratch;
+
+/// Forma como a injeção das hyper-connections vem no arquivo.
+pub(crate) enum HcInject {
+    /// `*_down_inject`: matriz combinada `[low_rank + hc, hc_dim]`, com a
+    /// injeção nas últimas `hc` linhas.
+    Combined,
+    /// `*_down` com `low_rank` linhas e `*_inject` separado `[hc, hc_dim]`.
+    Separate(Tensor),
+    /// Sem injeção (cabeça final `output_hc_*`).
+    Absent,
+}
+
+/// Pesos de um mixer de hyper-connections.
+pub(crate) struct HcMixer {
+    n_embd: usize,
+    hc: usize,
+    low_rank: usize,
+    epsilon: f32,
+    /// Gama da RMSNorm agrupada, layout por fluxo `[hc * n_embd]`.
+    norm: Vec<f32>,
+    /// Matriz `[low_rank + hc, hc_dim]` (combinada) ou `[low_rank, hc_dim]`.
+    down: Tensor,
+    inject: HcInject,
+    /// Matriz `[hc_dim, low_rank]`.
+    up: Tensor,
+}
+
+impl HcMixer {
+    /// Monta e valida um mixer de hyper-connections.
+    ///
+    /// `norm` tem `hc * n_embd` gamas já dobradas (1 + w) pelo conversor; `down`
+    /// tem `low_rank + hc` linhas quando `inject` é [`HcInject::Combined`], e
+    /// `low_rank` linhas nos demais casos; `up` é `[hc * n_embd, low_rank]`.
+    /// Erros: dimensões incompatíveis, gama com valor não finito ou epsilon
+    /// inválido.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        n_embd: usize,
+        hc: usize,
+        low_rank: usize,
+        epsilon: f32,
+        norm: Vec<f32>,
+        down: Tensor,
+        inject: HcInject,
+        up: Tensor,
+    ) -> Result<Self, ModelError> {
+        let hc_dim = hc
+            .checked_mul(n_embd)
+            .ok_or(ModelError::InvalidConfig("dimensão HC excede usize"))?;
+        if n_embd == 0 || hc <= 1 || low_rank == 0 || !epsilon.is_finite() || epsilon <= 0.0 {
+            return Err(ModelError::InvalidConfig(
+                "hyper-connections com dimensão inválida",
+            ));
+        }
+        if norm.len() != hc_dim || norm.iter().any(|value| !value.is_finite()) {
+            return Err(ModelError::InvalidConfig(
+                "norma HC com dimensão ou valor inválido",
+            ));
+        }
+        let down_rows = match &inject {
+            HcInject::Combined => low_rank
+                .checked_add(hc)
+                .ok_or(ModelError::InvalidConfig("posto baixo HC excede usize"))?,
+            HcInject::Separate(tensor) => {
+                if tensor.shape().dims() != [hc, hc_dim] {
+                    return Err(ModelError::InvalidConfig(
+                        "matriz de injeção HC com forma inválida",
+                    ));
+                }
+                low_rank
+            }
+            HcInject::Absent => low_rank,
+        };
+        if down.shape().dims() != [down_rows, hc_dim] || up.shape().dims() != [hc_dim, low_rank] {
+            return Err(ModelError::InvalidConfig("matrizes HC com forma inválida"));
+        }
+        Ok(Self {
+            n_embd,
+            hc,
+            low_rank,
+            epsilon,
+            norm,
+            down,
+            inject,
+            up,
+        })
+    }
+
+    /// Indica se o mixer produz pesos de injeção.
+    pub(crate) fn has_inject(&self) -> bool {
+        !matches!(self.inject, HcInject::Absent)
+    }
+
+    /// Aloca os buffers do mix para um mixer com estas dimensões.
+    pub(crate) fn scratch(&self) -> Result<HcScratch, ModelError> {
+        HcScratch::new(self.n_embd, self.hc, self.low_rank)
+    }
+
+    /// Executa o mix das `hc` correntes residuais.
+    ///
+    /// `residual` tem `hc * n_embd` valores no layout por fluxo; `mixed` recebe
+    /// a entrada do bloco `[n_embd]` como média ponderada das correntes
+    /// normalizadas com gate `sigmoid(gate)`; `inject_out` recebe os `hc`
+    /// pesos de injeção (escalados por `1 / hc`) quando o mixer tem injeção e
+    /// precisa ser `None` na cabeça final. Erros: dimensões inválidas, injeção
+    /// ausente ou sobrando, workspace de outro mixer ou erro do backend.
+    pub(crate) fn mix(
+        &self,
+        backend: &dyn Backend,
+        residual: &[f32],
+        mixed: &mut [f32],
+        inject_out: Option<&mut [f32]>,
+        scratch: &mut HcScratch,
+    ) -> Result<(), ModelError> {
+        let hc_dim = self.hc * self.n_embd;
+        if residual.len() != hc_dim || mixed.len() != self.n_embd {
+            return Err(ModelError::InvalidConfig(
+                "entrada ou saída HC com dimensão inválida",
+            ));
+        }
+        if !scratch.matches(self) {
+            return Err(ModelError::InvalidConfig(
+                "workspace HC incompatível com a camada",
+            ));
+        }
+        let inject_out = match (inject_out, self.has_inject()) {
+            (Some(buffer), true) if buffer.len() == self.hc => Some(buffer),
+            (None, false) => None,
+            _ => {
+                return Err(ModelError::InvalidConfig(
+                    "injeção HC ausente ou com dimensão inválida",
+                ));
+            }
+        };
+        {
+            let xn = scratch
+                .xn
+                .as_f32_mut()
+                .ok_or(ModelError::InvalidConfig("entrada HC deve ser F32"))?;
+            math::grouped_rms_norm(residual, &self.norm, self.n_embd, self.epsilon, xn);
+        }
+        let inv_hc = 1.0 / self.hc as f32;
+        // Calcula o posto baixo (e a injeção) e aplica `silu(lo / hc)`.
+        match &self.inject {
+            HcInject::Combined => {
+                backend.mat_vec(&self.down, &scratch.xn, &mut scratch.lo_down)?;
+                let raw = scratch
+                    .lo_down
+                    .as_f32()
+                    .ok_or(ModelError::InvalidConfig("posto baixo HC deve ser F32"))?;
+                let lo = scratch
+                    .lo
+                    .as_f32_mut()
+                    .ok_or(ModelError::InvalidConfig("posto baixo HC deve ser F32"))?;
+                for (slot, &value) in lo.iter_mut().zip(&raw[..self.low_rank]) {
+                    *slot = math::silu(value * inv_hc);
+                }
+                if let Some(buffer) = inject_out {
+                    let tail = &raw[self.low_rank..self.low_rank + self.hc];
+                    for (slot, &value) in buffer.iter_mut().zip(tail) {
+                        *slot = value * inv_hc;
+                    }
+                }
+            }
+            HcInject::Separate(inject_weight) => {
+                backend.mat_vec(&self.down, &scratch.xn, &mut scratch.lo_plain)?;
+                backend.mat_vec(inject_weight, &scratch.xn, &mut scratch.inject)?;
+                let raw = scratch
+                    .lo_plain
+                    .as_f32()
+                    .ok_or(ModelError::InvalidConfig("posto baixo HC deve ser F32"))?;
+                let lo = scratch
+                    .lo
+                    .as_f32_mut()
+                    .ok_or(ModelError::InvalidConfig("posto baixo HC deve ser F32"))?;
+                for (slot, &value) in lo.iter_mut().zip(raw) {
+                    *slot = math::silu(value * inv_hc);
+                }
+                let raw_inject = scratch
+                    .inject
+                    .as_f32()
+                    .ok_or(ModelError::InvalidConfig("injeção HC deve ser F32"))?;
+                if let Some(buffer) = inject_out {
+                    for (slot, &value) in buffer.iter_mut().zip(raw_inject) {
+                        *slot = value * inv_hc;
+                    }
+                }
+            }
+            HcInject::Absent => {
+                backend.mat_vec(&self.down, &scratch.xn, &mut scratch.lo_plain)?;
+                let raw = scratch
+                    .lo_plain
+                    .as_f32()
+                    .ok_or(ModelError::InvalidConfig("posto baixo HC deve ser F32"))?;
+                let lo = scratch
+                    .lo
+                    .as_f32_mut()
+                    .ok_or(ModelError::InvalidConfig("posto baixo HC deve ser F32"))?;
+                for (slot, &value) in lo.iter_mut().zip(raw) {
+                    *slot = math::silu(value * inv_hc);
+                }
+            }
+        }
+        backend.mat_vec(&self.up, &scratch.lo, &mut scratch.gate)?;
+        let xn = scratch
+            .xn
+            .as_f32()
+            .ok_or(ModelError::InvalidConfig("entrada HC deve ser F32"))?;
+        let gate = scratch
+            .gate
+            .as_f32()
+            .ok_or(ModelError::InvalidConfig("gate HC deve ser F32"))?;
+        mixed.fill(0.0);
+        for (feature, out) in mixed.iter_mut().enumerate() {
+            let mut sum = 0.0f32;
+            for stream in 0..self.hc {
+                let index = stream * self.n_embd + feature;
+                sum += xn[index] * math::sigmoid(gate[index]);
+            }
+            *out = sum * inv_hc;
+        }
+        Ok(())
+    }
+}
+
+/// Espalha a saída do bloco nas `hc` correntes residuais.
+///
+/// Cada fluxo recebe `weight = 2 * sigmoid(inject[s])` multiplicando a mesma
+/// saída `block` (`[n_embd]`), somada à corrente `s` de `residual`
+/// (`[hc * n_embd]`, layout por fluxo). Erros: dimensões incompatíveis.
+pub(crate) fn combine(
+    residual: &mut [f32],
+    block: &[f32],
+    inject: &[f32],
+    n_embd: usize,
+) -> Result<(), ModelError> {
+    if n_embd == 0
+        || block.len() != n_embd
+        || inject.is_empty()
+        || residual.len() % n_embd != 0
+        || residual.len() / n_embd != inject.len()
+    {
+        return Err(ModelError::InvalidConfig(
+            "combine HC com dimensão inválida",
+        ));
+    }
+    for (stream, &value) in inject.iter().enumerate() {
+        let weight = 2.0 * math::sigmoid(value);
+        let base = stream * n_embd;
+        for (slot, &out) in residual[base..base + n_embd].iter_mut().zip(block) {
+            *slot += out * weight;
+        }
+    }
+    Ok(())
+}
