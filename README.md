@@ -13,6 +13,7 @@ de GPU. A validação de cada plataforma ainda está em andamento.
 
 - Leitura de GGUF por mmap e tokenização SentencePiece/BPE.
 - Inferência Llama e Qwen2, com suporte ao Gemma 4 E2B denso (prefill em lote, atenção e GELU/RoPE vetorizados no CPU).
+- Qwen4 35B-A3B (`qwen4exp`): MoE, multi-shard, hyper-connections, delta net, QSA e PLE, em CPU. O prefill é sequencial e o decode é escalar, então o desempenho fica abaixo do llama.cpp; veja os números em [docs/qwen4-moe.md](docs/qwen4-moe.md).
 - Geração de texto, chat, amostragem e streaming.
 - Entrada visual inicial para Gemma 4 E2B e LLaVA 1.5 com mmproj compatível.
 - CPU com caminhos escalares e SIMD (AVX2/FMA/F16C e AVX-VNNI quando disponível): Q8_0 inteiro com repack 8×8 e GEMM de 4 tokens, K-quants com Q8_K e repack 8×8 (Q4_K/Q6_K) no prefill, atenção com janela (AVX2 + paralela por cabeças), SwiGLU/GELU/RoPE vetorizados, `mat_vec` denso AVX2 e pool próprio.
@@ -43,7 +44,7 @@ Consulte [Gemma 4](docs/gemma4.md), [LLaVA](docs/llava.md) e
 | `crates/lobster-core-wgpu` | Backend GPU WGPU (`wgpu 27`, Vulkan/DX12), com WGSL compilado pelo próprio WGPU |
 | `crates/lobster-llm-gguf` | Leitura GGUF: cabeçalho, metadados, índices e mmap |
 | `crates/lobster-llm-tokenizer` | Tokenizers SentencePiece e BPE GPT-2 a partir dos metadados GGUF |
-| `crates/lobster-llm-models` | Configuração, pesos, KV cache e forward Llama/Qwen2/Gemma 4 |
+| `crates/lobster-llm-models` | Configuração, pesos, KV cache e forward Llama/Qwen2/Gemma 4/Qwen4 |
 | `crates/lobster-llm-vision` | Encoders visuais e projeção de embeddings |
 | `crates/lobster-llm-runtime` | Carregamento, seleção de backend (CPU padrão, Vulkan/WGPU opcionais), sessões, amostragem, templates de conversa e geração com streaming/cancelamento |
 | `crates/lobster-server` | Servidor HTTP local com API OpenAI-compatible (chat/completions, SSE streaming) |

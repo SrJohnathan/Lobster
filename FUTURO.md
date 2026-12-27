@@ -13,8 +13,9 @@ menores das fases já entregues.
 - Pendências da Fase 7: integração opcional dos backends GPU no runtime/CLI
   (CPU continua padrão/fallback), reutilização de buffers e pesos entre
   operações, benchmarks de inferência completa e validação em outros hardwares.
-- Modelos suportados hoje: **Llama** e **Qwen2** (texto, GGUF F32/F16/Q8_0/
-  Q4_0/Q4_K/Q6_K), com forward incremental, prefill em lote, amostragem,
+- Modelos suportados hoje: **Llama**, **Qwen2**, **Gemma 4 E2B** denso e
+  **Qwen4 35B-A3B** (`qwen4exp`, MoE em dois shards, CPU), com forward
+  incremental, prefill em lote, amostragem,
   streaming, templates de conversa (`RoleTags`/TinyLlama e `ChatMl`), CLI
   (`inspect`, `bench`, `generate`, `chat`) e servidor OpenAI-compatible.
 
@@ -139,12 +140,18 @@ Arquivos locais observados: `E:\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`
 e `...-00002-of-00002.gguf`. Plano detalhado (MoE, multi-shard e arquitetura
 `qwen4exp`) em [docs/qwen4-moe.md](docs/qwen4-moe.md).
 
-Escopo técnico:
+**Estado:** entregue no escopo inicial, em CPU. O motor carrega os dois shards,
+executa o tronco completo (hyper-connections, delta net, QSA, PLE e MoE) e
+gera texto no arquivo real; `inspect`, `bench`, `generate`, `chat` e servidor
+aceitam o primeiro shard. Paridade: primeiro token greedy igual ao llama.cpp
+em 5 de 5 prompts e o mesmo top-4 em 15 posições de um texto real. Falta:
 
-- leitura de múltiplos shards e validação cruzada de metadados/tensores;
-- roteador e especialistas (carregamento seletivo/por camada, memória e
-  mmap), possivelmente com offload/quantização;
-- integração com o servidor e benchmark de memória/latência.
+- template Qwen4 com bloco de raciocínio e ferramentas (hoje o `chat` usa
+  fallback ChatML);
+- prefill em lote com atenções vetorizadas (hoje é um token por vez);
+- kernels vetorizados de Q5_K e IQ4_XS e cache de especialistas (o decode é
+  escalar, ~1,5 tok/s contra 7,4 do llama.cpp);
+- pico de memória residente medido do mesmo jeito nos dois motores.
 
 ## Fase 12 — Reuso do Core para áudio/imagem generativos
 

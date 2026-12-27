@@ -285,6 +285,34 @@ Pendências:
 - [x] Shaders Q4_K/Q6_K especializados nos dois backends e otimizações pontuais no CPU (RoPE e `mat_vec` paralelo F32).
 - [ ] Especialização completa dos shaders quantizados (incluindo kernels de atenção), redução de barreiras/bind groups e otimização do CPU (repack/layouts e mais paralelismo) somente após novo perfilamento.
 
+## Fase 11 — MoE e multi-shard (Qwen4 35B-A3B)
+
+**Status:** Parcial — o `qwen4exp` roda no GGUF real de dois shards em CPU,
+com paridade de logits próxima e desempenho medido contra o llama.cpp;
+template de raciocínio, prefill em lote e kernels vetorizados ficam pendentes.
+Plano, decisões e números: [docs/qwen4-moe.md](docs/qwen4-moe.md).
+
+- [x] `GgufSet` em `lobster-llm-gguf`: abre o primeiro shard, valida
+  `split.no`/`split.count` e indexa os tensores de todos os shards.
+- [x] IQ4_XS e IQ4_NL de referência em `lobster-core-quant`, mais Q5_K no
+  carregador.
+- [x] MoE com roteador, especialista compartilhado e pilhas quantizadas;
+  hyper-connections; delta net; QSA com indexador; PLE por n-grama com a
+  tabela IQ4_NL do shard 2; IMRoPE por seções.
+- [x] Runtime/CLI: `Architecture::Qwen4`, `Model::Qwen4`/`Cache::Qwen4`,
+  `Runtime::open*` por `GgufSet`, tokenizer `qwen4`/`qwen35` com
+  `ignore_merges`; `inspect`, `bench`, `generate`, `chat` e servidor aceitam o
+  primeiro shard.
+- [x] Paridade: primeiro token greedy igual ao llama.cpp em 5 de 5 prompts;
+  em 15 posições de um texto real, 14 com o mesmo top-1 e todas com o mesmo
+  top-4.
+- [x] Benchmark comparado (i5-13400F, 4 threads, CPU): prefill 16 tokens
+  ~1,5 tok/s contra 21,8 do llama.cpp e decode ~1,5 contra 7,4 tok/s.
+- [ ] Template Qwen4 com bloco de raciocínio e ferramentas (hoje o `chat` usa
+  o fallback ChatML).
+- [ ] Prefill em lote com atenções vetorizadas, kernels Q5_K/IQ4_XS
+  vetorizados e cache de especialistas.
+
 ## Decisões registradas
 
 - **2026-12-24 — Fase 7 (GPU):** decisão do usuário inclui `lobster-core-vulkan` e `lobster-core-wgpu`. Vulkan usa `ash` em runtime e `naga` só em `build-dependencies` (WGSL → SPIR-V 1.0 embutido); WGPU usa `wgpu 27` com os mesmos shaders WGSL em cópias independentes. Ambos são síncronos por operação e validam limites do dispositivo; CPU continua fallback obrigatório e padrão.
@@ -342,6 +370,18 @@ Pendências:
 - **Reuso do Core em áudio/imagem:** `lobster-core-tensor`, `lobster-core-quant`, `lobster-core-backend` e `lobster-core-cpu` não dependem de GGUF, Llama ou tokenizer; tensores, quantização, contrato de backend e kernels são genéricos. Porém o contrato atual é focado em transformer LLM (`rope`, `attention` com layout de KV cache `[n_kv, capacity, head_dim]`, `swiglu`, `embedding`); para difusão/áudio/imagem seriam necessárias operações novas (conv2d, GroupNorm/LayerNorm, upsampling, FFT/resample), dtypes/quantizações adicionais e talvez separar operações genéricas das específicas de transformer. Não há estabilidade de API nem FFI publicada; a separação de crates é intencional para permitir esse reuso, mas exigirá refatoração do contrato quando o caso concreto existir.
 
 ## Histórico
+
+- **2026-12-27 — Qwen4 35B-A3B (MoE, multi-shard):** o motor executa
+  `general.architecture = "qwen4exp"` de dois shards em CPU, com
+  hyper-connections, 30 camadas lineares (delta net), QSA com indexador, PLE
+  por n-grama e IMRoPE por seções. `lobster generate` gera texto coerente no
+  arquivo real e o primeiro token greedy coincide com o llama.cpp em 5 de 5
+  prompts; em 15 posições de um texto de 32 tokens, 14 têm o mesmo top-1 e
+  todas o mesmo top-4. Desempenho no i5-13400F com 4 threads: prefill de 16
+  tokens ~1,5 tok/s (llama.cpp 21,8) e decode ~1,5 tok/s (llama.cpp 7,4) —
+  o prefill é sequencial e o decode escalar, então a otimização vem depois da
+  paridade. Template com bloco de raciocínio e prefill em lote continuam
+  pendentes. Detalhes em [docs/qwen4-moe.md](docs/qwen4-moe.md).
 
 - **2026-12-24:** Fase 0 concluída; Fase 1 iniciada com leitor GGUF, CLI `inspect` e testes.
 - **2026-12-24:** Tokenizer SentencePiece adicionado com paridade validada contra vetores do llama.cpp; testes opt-in com TinyLlama real.

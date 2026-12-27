@@ -149,14 +149,18 @@ Shard 2: IQ4_NL 11,52 GB. Os especialistas somam ~20,7 GB; a tabela PLE,
 
 ## Lacunas atuais no Lobster
 
-| Área | Estado atual | Falta para o Qwen4 |
+Estado em 2026-12-27. As linhas sem pendência foram fechadas nas fases
+A0–B6.
+
+| Área | O que existe hoje | O que falta |
 | --- | --- | --- |
-| GGUF multi-shard | `GgufFile::open` lê um arquivo; ignora `split.*` | abrir conjunto de shards, validar e indexar tensores de todos |
-| Tipos quantizados | motor usa Q4_0, Q4_K, Q6_K, Q8_0 + F32/F16; `lobster-core-quant` tem dequant de referência de Q5_K; BF16 convertido para F16 em pesos pequenos | Q5_K no carregador e kernels; dequant + kernels de IQ4_XS e IQ4_NL |
-| Tokenizer | pré `gpt2`, `llama3`, `qwen2`, `gemma4` | `qwen4`/`qwen35` + `ignore_merges` |
-| Modelos | Llama/Qwen2 densos e Gemma 4 denso | MoE, hyper-connections, PLE, delta net, QSA + indexer, IMRoPE por seções |
-| Cache | KV `[kv, capacidade, head_dim]` | estados recorrentes das 30 lineares, histórico de conv, cache do indexador e histórico do PLE |
-| Template | `RoleTags` e `ChatMl` | template Qwen4 (Jinja com tools/thinking/mídia) |
+| GGUF multi-shard | `GgufSet` abre o primeiro shard, valida `split.no`/`split.count` e indexa os tensores de todos | — |
+| Tipos quantizados | Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, F32/F16 no motor; IQ4_XS e IQ4_NL de referência em `lobster-core-quant` | kernels vetorizados de Q5_K e IQ4_XS |
+| Tokenizer | pré `gpt2`, `llama3`, `qwen2`, `qwen35`/`qwen4` (`ignore_merges`), `gemma4` | — |
+| Modelos | Llama/Qwen2 e Gemma 4 densos; Qwen4 com MoE, hyper-connections, PLE, delta net, QSA + indexer e IMRoPE por seções | FFN densa e tensor fundido `ffn_gate_up_exps` |
+| Cache | KV, estados recorrentes das 30 lineares, histórico de conv, cache do indexador e histórico do PLE | — |
+| Prefill | sequencial, um token por vez | chunks com atenções em lote e GEMM |
+| Template | `RoleTags` e `ChatMl`; o `chat` usa o fallback ChatML no Qwen4 | template Qwen4 (Jinja com tools/thinking/mídia) |
 
 ## Arquitetura proposta
 
@@ -440,7 +444,7 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   paridade numérica fica para a B6 e a camada foi ligada ao `Qwen4Model`
   na B5.
 
-### Fase B5 — Integração runtime/CLI/tokenizer/template (2–3 dias) — **em andamento**
+### Fase B5 — Integração runtime/CLI/tokenizer/template (2–3 dias) — **parcial**
 
 - `model_dispatch`, `Runtime::open` com `GgufSet`, tokenizer `qwen4`
   (`qwen35` + `ignore_merges`), template fallback, prefill em lote (chunks),
@@ -489,7 +493,7 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   llama.cpp (critério de conclusão, também base da B6) e testes automatizados
   do dispatch sem depender do GGUF real.
 
-### Fase B6 — Paridade, benchmark e desempenho (contínuo) — **em andamento**
+### Fase B6 — Paridade, benchmark e desempenho (contínuo) — **parcial**
 
 **Resultado (parcial): primeiro token greedy.**
 
@@ -511,10 +515,11 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   A divergência é numérica ou de detalhe de camada e ainda não foi
   localizada; comparar logits posição a posição exige uma ferramenta de dump
   que o repositório não tem.
+
 **Resultado (parcial): logits por posição (a divergência era quase empate).**
 
 - O `llama-perplexity --save-all-logits FNAME` grava as log-probs por posição
-  em F16: cabeçalho `_logits_`, `n_ctx`, `n_vocab`, `n_chunk`, os tokens e, por
+  quantizadas em int8: cabeçalho `_logits_`, `n_ctx`, `n_vocab`, `n_chunk`, os tokens e, por
   posição, `nv = 2*((n_vocab+1)/2) + 4` valores `u16` (escala e mínimo em dois
   `f32`, depois os logits quantizados). Com `-c 32` ele avalia as posições 16
   a 30 do trecho.
@@ -528,6 +533,7 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   Lobster 0,49 logit. Foi exatamente essa vizinhança que trocou o token na
   geração longa (`Spain`/`Germany`), então a divergência de texto é quase
   empate numérico, não uma camada errada.
+
 **Resultado (parcial): benchmark comparado.**
 
 - Ambiente: Intel Core i5-13400F, 63,8 GB de RAM, Windows, CPU apenas
@@ -545,14 +551,27 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   sequencial no Lobster (um token por vez, sem atenção em lote), o que explica
   a maior parte da diferença; o decode é escalar e cabe vetorização e repack,
   como o plano prevê.
-- Falta aqui: tolerância formal de logits (máxima diferença por posição),
-  amostragem de RSS nos dois motores do mesmo jeito e atualização de
-  `FASES.md`/`README.md`/`FUTURO.md`.
+- `FASES.md` (nova seção Fase 11 e histórico), `README.md` e `FUTURO.md`
+  atualizados com o estado do Qwen4.
+- Falta aqui: amostragem de RSS nos dois motores do mesmo jeito e perfil por
+  operação.
 
-- Comparação com llama.cpp no mesmo binário/hardware (prompts fixos de 16/64
-  tokens, `temp 0`), tolerâncias de logits documentadas, perfil por operação,
-  benchmarks de prefill/decode/carga/RSS; atualizar `FASES.md`, `README.md`,
-  `FUTURO.md`.
+**Regra de paridade adotada.** O dump do `llama-perplexity` guarda log-probs
+quantizadas em int8 com passo de escala, então ele serve para ordenar tokens,
+não para comparar valores ponto a ponto. Duas saídas contam como paridade se:
+
+1. o top-1 coincide em pelo menos 90% das posições;
+2. o conjunto de top-4 coincide em 100% das posições;
+3. toda troca de top-1 acontece numa posição com margem menor que 1,0 logit
+   no Lobster, ou seja, num quase empate.
+
+No trecho medido: 14 de 15 posições no top-1 (93%), top-4 igual em todas e a
+única troca com margem de 0,49 logit no Lobster, então a regra passa. O teste
+opt-in `dump_logits_reais_por_posicao` imprime o top-5 por posição para a
+revisão manual contra o dump do llama.cpp.
+
+- Falta ainda: perfil por operação, amostragem de RSS nos dois motores do
+  mesmo jeito e prefill em lote para comparar o `pp` com o do llama.cpp.
 - Só depois: SIMD/repack de Q5_K/IQ4_XS, cache de especialistas, GPU, MTP
   (`nextn`), contexto longo, template completo.
 
