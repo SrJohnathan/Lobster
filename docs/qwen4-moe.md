@@ -368,8 +368,8 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   `tests/qwen4_real.rs` carrega a camada 3 real e executa 2 tokens com saída
   finita. Limitações: paridade numérica (logits/top-1) de camada real contra
   o llama.cpp fica para a B6 (não há comparador no repositório); buffers de
-  projeção ainda são alocados por chamada; a camada QSA ainda não está ligada
-  ao `Qwen4Model` (entra na B5); MTP e outros tensores seguem pendentes.
+  projeção ainda são alocados por chamada; a camada QSA foi ligada ao
+  `Qwen4Model` na B5; MTP e outros tensores seguem pendentes.
   `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`
   e testes de `lobster-llm-models` passam.
 
@@ -401,8 +401,7 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   confirma saída finita e lote igual ao incremental (`1e-5`) — executado nos
   dois shards reais, assim como os testes da B2. Limitações: paridade
   numérica contra o llama.cpp segue para a B6; buffers de projeção são
-  alocados por chamada; a camada ainda não está ligada ao `Qwen4Model`
-  (entra na B5).
+  alocados por chamada; a camada foi ligada ao `Qwen4Model` na B5.
 
 ### Fase B4 — PLE n-grama e shard 2 (2–3 dias) — **concluída**
 
@@ -438,10 +437,10 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   foram comparados a uma implementação de referência independente da mesma
   fórmula, não a uma execução do llama.cpp (não há ferramenta de dump no
   repositório); páginas tocadas do shard 2 não foram medidas (Windows);
-  paridade numérica fica para a B6 e a camada ainda não está ligada ao
-  `Qwen4Model` (entra na B5).
+  paridade numérica fica para a B6 e a camada foi ligada ao `Qwen4Model`
+  na B5.
 
-### Fase B5 — Integração runtime/CLI/tokenizer/template (2–3 dias) — **próxima**
+### Fase B5 — Integração runtime/CLI/tokenizer/template (2–3 dias) — **em andamento**
 
 - `model_dispatch`, `Runtime::open` com `GgufSet`, tokenizer `qwen4`
   (`qwen35` + `ignore_merges`), template fallback, prefill em lote (chunks),
@@ -449,6 +448,28 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
 - Critério: `lobster generate` no GGUF real gera o mesmo texto greedy que o
   llama.cpp para prompts fixos curtos; `lobster inspect`/`bench` funcionam com
   o primeiro shard.
+
+**Resultado (parcial): tronco ligado ao `Qwen4Model`.**
+
+- `qwen4/blocks.rs` carrega cada bloco do tronco: os dois mixers HC, a atenção
+  escolhida por `attention.recurrent_layers` (QSA ou delta net) e a FFN MoE
+  (`ffn_gate_inp`, pilhas `ffn_gate_exps`/`ffn_up_exps` em Q8_0 no sintético e
+  Q5_K/IQ4_XS no real, mais o especialista compartilhado). Arquivos com FFN
+  densa e com o tensor fundido `ffn_gate_up_exps` não são suportados.
+- `qwen4/forward.rs` executa a ordem do `build_qwen4exp`: PLE (quando a camada
+  é a declarada) → HC mix → atenção → HC combine → HC mix → MoE → HC combine,
+  por camada, e a cabeça HC final. `forward_token`/`forward_tokens` avançam o
+  cache uma posição por token; `Qwen4Workspace` é reutilizável
+  (`forward_token_with`/`forward_tokens_with`).
+- O lote é sequencial (um token por vez) e válido antes de consumir o cache;
+  o caminho em chunks com atenções vetorizadas fica pendente.
+- Testes: `tests/qwen4_model.rs` (carga do tronco com MoE, lote igual a token a
+  token, reset, workspace, erros de vocabulário/lote/capacidade) e o teste real
+  opt-in passou com dois tokens e logits no GGUF de dois shards (14 s).
+- Pendente nesta fase: `model_dispatch`, `Runtime::open` com `GgufSet`,
+  tokenizer `qwen4`/`qwen35` com `ignore_merges`, template fallback, template
+  de chat e comandos do CLI; paridade de texto com o llama.cpp é o critério de
+  conclusão.
 
 ### Fase B6 — Paridade, benchmark e desempenho (contínuo)
 

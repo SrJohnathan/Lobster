@@ -1,0 +1,249 @@
+//! Forward do tronco Qwen4: PLE → HC mix → atenção → HC combine → HC mix →
+//! MoE → HC combine, repetido por camada, e a cabeça HC final.
+//!
+//! A ordem segue o `build_qwen4exp` do llama.cpp. Nenhuma camada avança o
+//! cache; este módulo avança uma posição por token depois do tronco inteiro,
+//! porque o PLE e o delta net dependem da posição corrente.
+
+use lobster_core_backend::Backend;
+
+use crate::error::ModelError;
+
+use super::blocks::AttentionWeights;
+use super::hc;
+use super::model::Qwen4Model;
+use super::workspace::Qwen4Workspace;
+
+impl Qwen4Model {
+    /// Executa um token pelo tronco completo e devolve o estado oculto `[n_embd]`.
+    ///
+    /// Aloca um workspace novo a cada chamada; no prefill em lote prefira
+    /// [`Self::forward_tokens`] ou um workspace próprio com
+    /// [`Self::forward_token_with`]. O cache não avança sozinho: o token é
+    /// gravado na posição `cache.len()`.
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`ModelError::TokenOutOfRange`], [`ModelError::CacheMismatch`],
+    /// erro de backend ou configuração incompatível.
+    pub fn forward_token(
+        &self,
+        backend: &dyn Backend,
+        token: u32,
+        cache: &mut super::cache::Qwen4Cache,
+    ) -> Result<Vec<f32>, ModelError> {
+        let mut workspace = self.workspace()?;
+        self.forward_token_with(backend, token, cache, &mut workspace)?;
+        Ok(workspace.hidden().to_vec())
+    }
+
+    /// Executa um token pelo tronco usando um workspace já alocado.
+    ///
+    /// O resultado fica em [`Qwen4Workspace::hidden`]; o cache não avança
+    /// sozinho (o chamador decide quando avançar).
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`Self::forward_token`], mais erro de
+    /// workspace incompatível.
+    pub fn forward_token_with(
+        &self,
+        backend: &dyn Backend,
+        token: u32,
+        cache: &mut super::cache::Qwen4Cache,
+        workspace: &mut Qwen4Workspace,
+    ) -> Result<(), ModelError> {
+        self.check_workspace(workspace)?;
+        self.step(backend, token, cache, workspace)
+    }
+
+    /// Executa um lote de tokens em sequência e devolve o estado oculto de
+    /// todos eles (`n_tokens * n_embd`, na ordem de entrada).
+    ///
+    /// O caminho é sequencial (um token por vez) e avança o cache ao fim de
+    /// cada token, como o decode incremental. Um erro no meio do lote deixa o
+    /// cache com os tokens já processados; use [`super::Qwen4Cache::reset`]
+    /// antes de recomeçar.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de lote vazio, capacidade insuficiente para todo o lote,
+    /// token fora do vocabulário, erro de backend ou cache incompatível.
+    pub fn forward_tokens(
+        &self,
+        backend: &dyn Backend,
+        tokens: &[u32],
+        cache: &mut super::cache::Qwen4Cache,
+    ) -> Result<Vec<f32>, ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::InvalidConfig("lote de tokens vazio"));
+        }
+        let mut workspace = self.workspace()?;
+        self.forward_tokens_with(backend, tokens, cache, &mut workspace)
+    }
+
+    /// Executa um lote de tokens com um workspace próprio.
+    ///
+    /// Valida a capacidade para o lote inteiro antes de processar, para que um
+    /// lote grande falhe sem consumir o cache.
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`Self::forward_tokens`].
+    pub fn forward_tokens_with(
+        &self,
+        backend: &dyn Backend,
+        tokens: &[u32],
+        cache: &mut super::cache::Qwen4Cache,
+        workspace: &mut Qwen4Workspace,
+    ) -> Result<Vec<f32>, ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::InvalidConfig("lote de tokens vazio"));
+        }
+        self.check_workspace(workspace)?;
+        let capacity = cache.capacity();
+        let end = cache
+            .len()
+            .checked_add(tokens.len())
+            .filter(|&end| end <= capacity)
+            .ok_or(ModelError::ContextLengthExceeded { capacity })?;
+        let mut outputs = Vec::with_capacity(tokens.len() * self.config().n_embd);
+        for &token in tokens {
+            self.step(backend, token, cache, workspace)?;
+            outputs.extend_from_slice(workspace.hidden());
+            cache.advance()?;
+        }
+        debug_assert_eq!(cache.len(), end);
+        Ok(outputs)
+    }
+
+    /// Calcula os logits `[n_vocab]` do estado oculto de um token.
+    ///
+    /// Equivale a [`Self::logits`] sobre o resultado de [`Self::forward_token`].
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`Self::logits`].
+    pub fn next_logits(
+        &self,
+        backend: &dyn Backend,
+        token: u32,
+        cache: &mut super::cache::Qwen4Cache,
+    ) -> Result<Vec<f32>, ModelError> {
+        let hidden = self.forward_token(backend, token, cache)?;
+        self.logits(backend, &hidden)
+    }
+
+    /// Aloca um workspace reutilizável para vários forwards deste modelo.
+    ///
+    /// Reaproveitar o workspace evita alocar os buffers e os workspaces MoE a
+    /// cada token no prefill.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de alocação de tensor ou dimensão inválida.
+    pub fn workspace(&self) -> Result<Qwen4Workspace, ModelError> {
+        Qwen4Workspace::new(
+            &self.config,
+            self.weights.blocks.iter().map(|block| &block.ffn),
+        )
+    }
+
+    // Confere se o workspace veio deste modelo (mesma contagem de camadas).
+    fn check_workspace(&self, workspace: &Qwen4Workspace) -> Result<(), ModelError> {
+        if workspace.moe.len() != self.config.n_layers {
+            return Err(ModelError::InvalidConfig(
+                "workspace Qwen4 incompatível com o modelo",
+            ));
+        }
+        Ok(())
+    }
+
+    // Executa um token: embedding, blocos do tronco e cabeça HC final.
+    fn step(
+        &self,
+        backend: &dyn Backend,
+        token: u32,
+        cache: &mut super::cache::Qwen4Cache,
+        workspace: &mut Qwen4Workspace,
+    ) -> Result<(), ModelError> {
+        let config = &self.config;
+        let n_embd = config.n_embd;
+        if token as usize >= config.n_vocab {
+            return Err(ModelError::TokenOutOfRange {
+                token,
+                vocab: config.n_vocab,
+            });
+        }
+        backend.embedding(
+            &self.weights.token_embd,
+            token as usize,
+            &mut workspace.embedding,
+        )?;
+        let embedding = workspace
+            .embedding
+            .as_f32()
+            .ok_or(ModelError::InvalidConfig("embedding deve ser F32"))?;
+        // O residual começa como `hc` cópias idênticas do embedding.
+        workspace.residual.clear();
+        for _ in 0..config.hc_count {
+            workspace.residual.extend_from_slice(embedding);
+        }
+        for (index, block) in self.weights.blocks.iter().enumerate() {
+            if let Some(ple) = &self.weights.ple {
+                if ple.layer() == index {
+                    workspace.residual =
+                        ple.forward_token(backend, &workspace.residual, token, cache)?;
+                }
+            }
+            block.attn_mix.mix(
+                backend,
+                &workspace.residual,
+                &mut workspace.mixed,
+                Some(&mut workspace.inject),
+                &mut workspace.hc,
+            )?;
+            workspace.block = match &block.attn {
+                AttentionWeights::Qsa(layer) => {
+                    layer.forward_token(backend, &workspace.mixed, cache)?
+                }
+                AttentionWeights::Delta(layer) => {
+                    layer.forward_token(backend, &workspace.mixed, cache)?
+                }
+            };
+            hc::combine(
+                &mut workspace.residual,
+                &workspace.block,
+                &workspace.inject,
+                n_embd,
+            )?;
+            block.ffn_mix.mix(
+                backend,
+                &workspace.residual,
+                &mut workspace.mixed,
+                Some(&mut workspace.inject),
+                &mut workspace.hc,
+            )?;
+            block.ffn.forward(
+                backend,
+                &workspace.mixed,
+                &mut workspace.block,
+                &mut workspace.moe[index],
+            )?;
+            hc::combine(
+                &mut workspace.residual,
+                &workspace.block,
+                &workspace.inject,
+                n_embd,
+            )?;
+        }
+        self.weights.head.mix(
+            backend,
+            &workspace.residual,
+            &mut workspace.hidden,
+            None,
+            &mut workspace.hc,
+        )?;
+        Ok(())
+    }
+}

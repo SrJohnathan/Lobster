@@ -1,6 +1,7 @@
 //! Utilitários dos testes do Qwen4: metadados e pesos sintéticos em GGUF.
 
 use super::builder::{ModelBuilder, write_temp};
+use lobster_core_quant::q8_0;
 use lobster_llm_gguf::GgufSet;
 
 /// Dimensões pequenas do GGUF sintético usadas pelos testes Qwen4.
@@ -12,6 +13,16 @@ pub const HC: usize = 4;
 pub const LOW_RANK: usize = 8;
 pub const EPSILON: f32 = 1e-6;
 pub const HC_DIM: usize = HC * N_EMBD;
+/// Especialistas roteados por camada nos pesos sintéticos.
+pub const N_EXPERT: usize = 4;
+/// Especialistas usados por token nos metadados sintéticos.
+pub const N_EXPERT_USED: usize = 2;
+/// Largura FFN de cada especialista (múltipla do bloco Q8_0).
+pub const EXPERT_FF: usize = 32;
+/// Largura FFN do especialista compartilhado.
+pub const SHARED_FF: usize = 32;
+/// Tipo GGML do Q8_0 usado nas pilhas de especialistas.
+const GGML_TYPE_Q8_0: i32 = 8;
 
 /// Item de metadado serializável pelo construtor de GGUF dos testes.
 #[derive(Clone)]
@@ -50,10 +61,13 @@ pub fn valid_meta() -> Vec<Meta> {
         Meta::U32("qwen4exp.ssm.group_count", 1),
         Meta::U32("qwen4exp.ssm.time_step_rank", 2),
         Meta::U32("qwen4exp.ssm.inner_size", 8),
-        Meta::U32("qwen4exp.expert_count", 4),
-        Meta::U32("qwen4exp.expert_used_count", 2),
-        Meta::U32("qwen4exp.expert_feed_forward_length", 8),
-        Meta::U32("qwen4exp.expert_shared_feed_forward_length", 8),
+        Meta::U32("qwen4exp.expert_count", N_EXPERT as u32),
+        Meta::U32("qwen4exp.expert_used_count", N_EXPERT_USED as u32),
+        Meta::U32("qwen4exp.expert_feed_forward_length", EXPERT_FF as u32),
+        Meta::U32(
+            "qwen4exp.expert_shared_feed_forward_length",
+            SHARED_FF as u32,
+        ),
         Meta::U32("qwen4exp.hyper_connection.count", HC as u32),
         Meta::U32("qwen4exp.hyper_connection.low_rank", LOW_RANK as u32),
         Meta::U32("qwen4exp.attention.indexer.head_count", 1),
@@ -482,6 +496,111 @@ fn add_ple_tensors(builder: ModelBuilder, layer: usize) -> ModelBuilder {
     builder
 }
 
+// Quantiza `values` (múltiplo de 32) em blocos Q8_0.
+fn q8_0_bytes(values: &[f32]) -> Vec<u8> {
+    assert_eq!(values.len() % q8_0::BLOCK_VALUES, 0);
+    let mut bytes = vec![0u8; values.len() / q8_0::BLOCK_VALUES * q8_0::BLOCK_BYTES];
+    q8_0::quantize_row(values, &mut bytes).expect("quantizar Q8_0");
+    bytes
+}
+
+// Registra os tensores da FFN MoE: roteador e compartilhado em F32 e as pilhas
+// de especialistas em Q8_0 (o carregador exige tipo quantizado).
+fn add_moe_tensors(builder: ModelBuilder, layer: usize) -> ModelBuilder {
+    let base = 8000 + layer as u64 * 100;
+    let prefix = format!("blk.{layer}");
+    let router = pseudo_values(base, N_EXPERT * N_EMBD, 0.2);
+    let mut gate = Vec::new();
+    let mut up = Vec::new();
+    let mut down = Vec::new();
+    for expert in 0..N_EXPERT {
+        let seed = base + 10 + expert as u64 * 5;
+        gate.extend_from_slice(&q8_0_bytes(&pseudo_values(seed, EXPERT_FF * N_EMBD, 0.2)));
+        up.extend_from_slice(&q8_0_bytes(&pseudo_values(
+            seed + 1,
+            EXPERT_FF * N_EMBD,
+            0.2,
+        )));
+        down.extend_from_slice(&q8_0_bytes(&pseudo_values(
+            seed + 2,
+            N_EMBD * EXPERT_FF,
+            0.2,
+        )));
+    }
+    let gate_inp = pseudo_values(base + 40, N_EMBD, 0.2);
+    let builder = add_matrix(
+        builder,
+        &format!("{prefix}.ffn_gate_inp.weight"),
+        &router,
+        N_EXPERT,
+        N_EMBD,
+    );
+    let builder = add_expert_stack(
+        builder,
+        &format!("{prefix}.ffn_gate_exps.weight"),
+        EXPERT_FF,
+        N_EMBD,
+        &gate,
+    );
+    let builder = add_expert_stack(
+        builder,
+        &format!("{prefix}.ffn_up_exps.weight"),
+        EXPERT_FF,
+        N_EMBD,
+        &up,
+    );
+    let builder = add_expert_stack(
+        builder,
+        &format!("{prefix}.ffn_down_exps.weight"),
+        N_EMBD,
+        EXPERT_FF,
+        &down,
+    );
+    let builder = builder.tensor(
+        &format!("{prefix}.ffn_gate_inp_shexp.weight"),
+        &[N_EMBD as u64],
+        0,
+        &f32_bytes(&gate_inp),
+    );
+    let builder = add_matrix(
+        builder,
+        &format!("{prefix}.ffn_gate_shexp.weight"),
+        &pseudo_values(base + 41, SHARED_FF * N_EMBD, 0.2),
+        SHARED_FF,
+        N_EMBD,
+    );
+    let builder = add_matrix(
+        builder,
+        &format!("{prefix}.ffn_up_shexp.weight"),
+        &pseudo_values(base + 42, SHARED_FF * N_EMBD, 0.2),
+        SHARED_FF,
+        N_EMBD,
+    );
+    add_matrix(
+        builder,
+        &format!("{prefix}.ffn_down_shexp.weight"),
+        &pseudo_values(base + 43, N_EMBD * SHARED_FF, 0.2),
+        N_EMBD,
+        SHARED_FF,
+    )
+}
+
+// Registra uma pilha 3D de especialistas Q8_0 de forma Core `[rows, cols]`.
+fn add_expert_stack(
+    builder: ModelBuilder,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    payload: &[u8],
+) -> ModelBuilder {
+    builder.tensor(
+        name,
+        &[cols as u64, rows as u64, N_EXPERT as u64],
+        GGML_TYPE_Q8_0,
+        payload,
+    )
+}
+
 // Registra os tensores HC de um prefixo (`blk.N.hc_attn`, `output_hc`).
 fn add_mixer(
     builder: ModelBuilder,
@@ -544,6 +663,9 @@ pub fn build_set(meta: &[Meta], syn: &Synthetic) -> (tempfile::NamedTempFile, Gg
     }
     // O PLE é declarado na camada 0 (linear) pelos metadados válidos.
     builder = add_ple_tensors(builder, 0);
+    for layer in 0..N_LAYERS {
+        builder = add_moe_tensors(builder, layer);
+    }
     let file = write_temp(&builder.build());
     let set = GgufSet::open(file.path()).expect("abrir GGUF sintético");
     (file, set)

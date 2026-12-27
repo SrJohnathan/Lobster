@@ -56,16 +56,24 @@ fn valida_metadados_e_carrega_esqueleto_qwen4() {
     assert!(!config.is_recurrent(3));
     assert!(config.is_recurrent(0));
 
-    let model = Qwen4Model::from_gguf(&set).expect("carregar pesos do esqueleto");
+    let model = Qwen4Model::from_gguf(&set).expect("carregar o tronco real");
     let backend = CpuBackend::default();
+    let mut cache = Qwen4Cache::new(&config, 4).expect("cache do tronco real");
+    // Dois tokens: o segundo já lê o histórico da conv e a janela do PLE.
     let hidden = model
-        .forward_hidden(&backend, 1)
-        .expect("forward do esqueleto");
-    assert_eq!(hidden.len(), 2048);
+        .forward_tokens(&backend, &[1, 2], &mut cache)
+        .expect("forward completo do tronco real");
+    assert_eq!(hidden.len(), 2 * config.n_embd);
+    assert_eq!(cache.len(), 2);
     assert!(
         hidden.iter().all(|value| value.is_finite()),
-        "estado oculto do esqueleto deve ser finito"
+        "estado oculto do tronco real deve ser finito"
     );
+    let logits = model
+        .logits(&backend, &hidden[config.n_embd..])
+        .expect("logits do tronco real");
+    assert_eq!(logits.len(), config.n_vocab);
+    assert!(logits.iter().all(|value| value.is_finite()));
 }
 
 #[test]

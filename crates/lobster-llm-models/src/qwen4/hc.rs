@@ -103,6 +103,10 @@ impl HcMixer {
     }
 
     /// Aloca os buffers do mix para um mixer com estas dimensões.
+    ///
+    /// Usado pelos testes unitários; o forward do modelo reaproveita um único
+    /// workspace para todos os mixers, porque todos têm as mesmas dimensões.
+    #[cfg(test)]
     pub(crate) fn scratch(&self) -> Result<HcScratch, ModelError> {
         HcScratch::new(self.n_embd, self.hc, self.low_rank)
     }

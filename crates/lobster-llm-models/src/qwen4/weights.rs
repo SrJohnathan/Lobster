@@ -6,14 +6,10 @@ use lobster_llm_gguf::GgufSet;
 use crate::error::ModelError;
 use crate::weights::load_tensor;
 
+use super::blocks::TrunkBlock;
 use super::config::Qwen4Config;
 use super::hc::{HcInject, HcMixer};
-
-/// Hyper-connections de uma camada: antes da atenção e antes da MoE.
-pub(crate) struct HcLayerWeights {
-    pub(crate) attn: HcMixer,
-    pub(crate) ffn: HcMixer,
-}
+use super::ple::PleLayer;
 
 /// Pesos do tronco Qwen4 já mapeados (sem cópia dos bytes quantizados).
 pub(crate) struct Qwen4Weights {
@@ -22,16 +18,19 @@ pub(crate) struct Qwen4Weights {
     pub(crate) output: Option<Tensor>,
     /// Cabeça final: `output_hc_norm/down/up`, que faz o papel de norma de saída.
     pub(crate) head: HcMixer,
-    /// Hyper-connections das camadas do tronco (sem o bloco MTP).
-    pub(crate) layers: Vec<HcLayerWeights>,
+    /// Camada PLE do modelo, quando a configuração a declara.
+    pub(crate) ple: Option<PleLayer>,
+    /// Blocos do tronco (sem o bloco MTP), na ordem das camadas.
+    pub(crate) blocks: Vec<TrunkBlock>,
 }
 
 impl Qwen4Weights {
-    /// Carrega e valida os tensores do esqueleto B1 de um [`GgufSet`].
+    /// Carrega e valida os tensores do tronco de um [`GgufSet`].
     ///
-    /// Lê `token_embd`, `output` (opcional), a cabeça `output_hc_*` e os dois
-    /// mixers HC de cada camada do tronco (`0..n_layers`). Os tensores do
-    /// bloco MTP e das camadas de atenção/FFN/PLE não são lidos nesta fase.
+    /// Lê `token_embd`, `output` (opcional), a cabeça `output_hc_*`, a camada
+    /// PLE quando declarada e, por camada do tronco (`0..n_layers`), os dois
+    /// mixers HC, a atenção (QSA ou delta net) e a FFN MoE. Os tensores do
+    /// bloco MTP continuam fora desta fase.
     /// Erros: tensor ausente, forma divergente, tipo não suportado ou peso
     /// inconsistente.
     pub(crate) fn load(set: &GgufSet, config: &Qwen4Config) -> Result<Self, ModelError> {
@@ -46,23 +45,26 @@ impl Qwen4Weights {
             None
         };
         let head = load_mixer(set, config, "output_hc", false)?;
-        let mut layers = Vec::with_capacity(config.n_layers);
+        let ple = match &config.ple {
+            Some(ple) => Some(PleLayer::load(set, config, ple.layer)?),
+            None => None,
+        };
+        let mut blocks = Vec::with_capacity(config.n_layers);
         for layer in 0..config.n_layers {
-            let attn = load_mixer(set, config, &format!("blk.{layer}.hc_attn"), true)?;
-            let ffn = load_mixer(set, config, &format!("blk.{layer}.hc_ffn"), true)?;
-            layers.push(HcLayerWeights { attn, ffn });
+            blocks.push(TrunkBlock::load(set, config, layer)?);
         }
         Ok(Self {
             token_embd,
             output,
             head,
-            layers,
+            ple,
+            blocks,
         })
     }
 }
 
 // Carrega um mixer HC pelo prefixo dos tensores (`blk.N.hc_attn`, `output_hc`).
-fn load_mixer(
+pub(crate) fn load_mixer(
     set: &GgufSet,
     config: &Qwen4Config,
     prefix: &str,
