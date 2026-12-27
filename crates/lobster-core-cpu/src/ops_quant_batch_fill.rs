@@ -196,8 +196,10 @@ unsafe fn for_each_row_chunk(
     mut emit: impl FnMut(usize, &[f32]),
 ) {
     let mut t = 0usize;
+    // O kernel de 4 tokens só cobre Q4_K/Q6_K; os demais formatos com q8
+    // (Q5_K, IQ4_XS) seguem no laço de uma linha por vez com `dot_row_with`.
     #[cfg(target_arch = "x86_64")]
-    if let Some(blocks) = q8 {
+    if let Some(blocks) = q8.filter(|_| matches!(dtype, DType::Q4_K | DType::Q6_K)) {
         while t + 4 <= batch {
             let q8_refs = [
                 &blocks[t * per_token..(t + 1) * per_token],

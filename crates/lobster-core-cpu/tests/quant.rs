@@ -69,7 +69,9 @@ fn values(seed: u64, count: usize) -> Vec<f32> {
 /// introduzindo erro de quantização nos produtos. Q8_0 experimental usa
 /// a ativação reconstruída em `reference_input` para comparação exata.
 fn tolerance(dtype: DType) -> f32 {
-    if matches!(dtype, DType::Q4_K | DType::Q6_K) {
+    // Q4_K, Q5_K e Q6_K usam o kernel AVX2 com ativações Q8_K, que acrescenta
+    // o erro da quantização da ativação; os demais ficam na precisão do bloco.
+    if matches!(dtype, DType::Q4_K | DType::Q5_K | DType::Q6_K) {
         0.02
     } else {
         1e-4

@@ -17,7 +17,10 @@ use lobster_core_tensor::{DType, F16, Tensor};
 /// Indica se o formato usa o caminho inteiro Q8_K com AVX2/FMA.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn use_q8k_kernel(dtype: DType) -> bool {
-    matches!(dtype, DType::Q4_K | DType::Q6_K) && crate::simd_avx2::available()
+    matches!(
+        dtype,
+        DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::IQ4_XS
+    ) && crate::simd_avx2::available()
 }
 
 /// Em arquiteturas sem AVX2, os formatos K-quant usam o caminho escalar F32.
@@ -305,11 +308,13 @@ pub(crate) fn dot_row_with(
     #[cfg(target_arch = "x86_64")]
     if let Some(q8) = q8 {
         // SAFETY: `prepare_q8` só devolve blocos quando `use_q8k_kernel`
-        // confirmou AVX2+FMA e o formato é Q4_K/Q6_K; `QuantMatrix` garante
+        // confirmou AVX2+FMA e o formato é Q4_K/Q5_K/Q6_K; `QuantMatrix` garante
         // blocos completos e `q8` tem um bloco por bloco de peso.
         return unsafe {
             match dtype {
                 DType::Q4_K => crate::simd_avx2::q4_k_q8_k_avx2(row_data, q8),
+                DType::Q5_K => crate::simd_avx2::q5_k_q8_k_avx2(row_data, q8),
+                DType::IQ4_XS => crate::simd_avx2::iq4_xs_q8_k_avx2(row_data, q8),
                 DType::Q6_K => crate::simd_avx2::q6_k_q8_k_avx2(row_data, q8),
                 _ => dot_row(row_data, x, dtype),
             }

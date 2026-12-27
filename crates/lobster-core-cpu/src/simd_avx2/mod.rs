@@ -5,6 +5,7 @@
 //! o chamador garante AVX2 e FMA via detecção em runtime.
 
 mod attention;
+mod iq4_xs;
 mod legacy;
 mod math;
 mod q4_k;
@@ -14,6 +15,7 @@ mod q4_k_8x8_gemm;
 mod q4_k_8x8_gemm16_vnni;
 mod q4_k_8x8_gemm_vnni;
 mod q4_k_group4;
+mod q5_k;
 mod q6_k;
 mod q6_k_8x8_common;
 mod q6_k_8x8_gemm;
@@ -25,12 +27,14 @@ use std::arch::x86_64::*;
 pub(crate) use attention::{
     attention_batch_f32, attention_batch_pool_f32, attention_f32, attention_pool_f32,
 };
+pub(crate) use iq4_xs::iq4_xs_q8_k_avx2;
 pub(crate) use legacy::legacy_dot;
 pub(crate) use math::swiglu_f32;
 pub(crate) use q4_k::q4_k_q8_k_avx2;
 pub(crate) use q4_k_8x8::q4_k_8x8_q8_k_avx2;
 pub(crate) use q4_k_8x8_gemm::{q4_k_8x8_q8_k_gemm4_avx2, q4_k_8x8_q8_k_gemm16_avx2};
 pub(crate) use q4_k_group4::q4_k_q8_k_group4_avx2;
+pub(crate) use q5_k::q5_k_q8_k_avx2;
 pub(crate) use q6_k::q6_k_q8_k_avx2;
 pub(crate) use q6_k_8x8_gemm::q6_k_8x8_q8_k_gemm4_avx2;
 pub(crate) use q6_k_group4::q6_k_q8_k_group4_avx2;
@@ -153,7 +157,8 @@ mod tests {
     use super::*;
     use crate::q8k::{BlockQ8K, quantize_row};
     use crate::q8k_ref;
-    use lobster_core_quant::{q4_k, q6_k};
+    use lobster_core_quant::F16;
+    use lobster_core_quant::{iq4_xs, q4_k, q5_k, q6_k};
 
     fn values(seed: u64, count: usize) -> Vec<f32> {
         let mut state = seed;
@@ -254,6 +259,66 @@ mod tests {
             let scalar = q8k_ref::dot_q6_k_q8_k(&row, q8);
             assert_close(out[t], scalar, 1e-4, "Q6_K grupo 4");
         }
+    }
+
+    /// Monta blocos IQ4_XS sintéticos: escala F16 fixa, escalas de 6 bits e
+    /// nibbles pseudoaleatórios. Serve para comparar kernels, não como modelo
+    /// de quantização.
+    fn iq4_xs_row(seed: u64, blocks: usize) -> Vec<u8> {
+        let mut state = seed;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 40) as u8
+        };
+        let mut row = Vec::with_capacity(blocks * iq4_xs::BLOCK_BYTES);
+        let scale = F16::from_f32(0.01).to_bits().to_le_bytes();
+        for _ in 0..blocks {
+            row.extend_from_slice(&scale);
+            row.extend_from_slice(&[next(), next()]);
+            for _ in 0..4 {
+                row.push(next());
+            }
+            for _ in 0..128 {
+                row.push(next());
+            }
+        }
+        row
+    }
+
+    #[test]
+    fn iq4_xs_avx2_bate_com_escalar() {
+        if !available() {
+            return;
+        }
+        let count = 1024;
+        let activations = values(0x9402, count);
+        let row = iq4_xs_row(0x9401, count / iq4_xs::BLOCK_VALUES);
+        let mut q8 = Vec::new();
+        quantize_row(&activations, &mut q8);
+        // SAFETY: `available()` confirmou AVX2/FMA e os tamanhos são blocos completos.
+        let avx2 = unsafe { iq4_xs_q8_k_avx2(&row, &q8) };
+        let scalar = q8k_ref::dot_iq4_xs_q8_k(&row, &q8);
+        assert_close(avx2, scalar, 1e-4, "IQ4_XS");
+    }
+
+    #[test]
+    fn q5_k_avx2_bate_com_escalar() {
+        if !available() {
+            return;
+        }
+        let count = 1024;
+        let weights = values(0x5101, count);
+        let activations = values(0x5102, count);
+        let mut row = vec![0u8; count / q5_k::BLOCK_VALUES * q5_k::BLOCK_BYTES];
+        q5_k::quantize_row(&weights, &mut row).expect("quantizar Q5_K");
+        let mut q8 = Vec::new();
+        quantize_row(&activations, &mut q8);
+        // SAFETY: `available()` confirmou AVX2/FMA e os tamanhos são blocos completos.
+        let avx2 = unsafe { q5_k_q8_k_avx2(&row, &q8) };
+        let scalar = q8k_ref::dot_q5_k_q8_k(&row, &q8);
+        assert_close(avx2, scalar, 1e-4, "Q5_K");
     }
 
     #[test]

@@ -155,7 +155,7 @@ A0–B6.
 | Área | O que existe hoje | O que falta |
 | --- | --- | --- |
 | GGUF multi-shard | `GgufSet` abre o primeiro shard, valida `split.no`/`split.count` e indexa os tensores de todos | — |
-| Tipos quantizados | Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, F32/F16 no motor; IQ4_XS e IQ4_NL de referência em `lobster-core-quant` | kernels vetorizados de Q5_K e IQ4_XS |
+| Tipos quantizados | Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, F32/F16 no motor; Q5_K e IQ4_XS com kernel AVX2 × Q8_K; IQ4_NL no caminho escalar | kernel AVX2 de IQ4_NL (usado só na tabela PLE) |
 | Tokenizer | pré `gpt2`, `llama3`, `qwen2`, `qwen35`/`qwen4` (`ignore_merges`), `gemma4` | — |
 | Modelos | Llama/Qwen2 e Gemma 4 densos; Qwen4 com MoE, hyper-connections, PLE, delta net, QSA + indexer e IMRoPE por seções | FFN densa e tensor fundido `ffn_gate_up_exps` |
 | Cache | KV, estados recorrentes das 30 lineares, histórico de conv, cache do indexador e histórico do PLE | — |
@@ -553,8 +553,32 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   como o plano prevê.
 - `FASES.md` (nova seção Fase 11 e histórico), `README.md` e `FUTURO.md`
   atualizados com o estado do Qwen4.
-- Falta aqui: amostragem de RSS nos dois motores do mesmo jeito e perfil por
-  operação.
+- Falta aqui: amostragem de RSS nos dois motores do mesmo jeito.
+
+**Resultado (parcial): kernels AVX2 de Q5_K e IQ4_XS e perfil por seção.**
+
+- `simd_avx2/q5_k.rs` e `simd_avx2/iq4_xs.rs` portam os produtos Q5_K × Q8_K
+  e IQ4_XS × Q8_K do llama.cpp (MIT) para AVX2/FMA. `use_q8k_kernel` inclui os
+  dois formatos, então o decode passa a consumir blocos com ativação Q8_K em
+  vez do `dot_blocks_f32` escalar.
+- Correção: kernels comparados com a referência escalar em `q8k_ref`
+  (`dot_q5_k_q8_k`, `dot_iq4_xs_q8_k`) com tolerância 1e-4; os testes de
+  `mat_vec` contra o denso passaram a usar tolerância 2–3% nos formatos com
+  ativação Q8_K, porque o erro de quantização da ativação se acumula sobre a
+  soma dos módulos.
+- Bug achado pelos testes: o caminho em lote de 4 tokens (`group4`) só aceita
+  Q4_K/Q6_K e caía em `unreachable!` quando o Q5_K passou a preparar Q8_K. O
+  filtro agora considera o formato e esses blocos usam uma linha por vez.
+- Perfil opcional (`LOBSTER_QWEN4_PROFILE=1`) imprime por token o tempo de
+  `embed`, `mix`, `attn`, `moe`, `ple` e `head`. Com 4 threads, um token do
+  decode fica em ~310 ms: MoE ~180, atenção ~88, `mix` ~40, PLE ~2.
+- Desempenho depois dos kernels (4 threads, mesmo comando de três execuções):
+  prefill `2,79 / 3,08 / 3,16` t/s e decode `3,26 / 3,11 / 3,14` t/s — cerca
+  de 2× o valor anterior, ainda ~2,4× abaixo do llama.cpp no decode.
+- Próximo gargalo medido: os especialistas IQ4_XS têm 512×2048 = 1M de
+  operações por matvec, abaixo do limiar de paralelização (3M), então o MoE
+  inteiro roda em um fio. Agrupar as projeções de `gate`/`up` dos 8 experts
+  num despacho do pool (`mat_vec_group`) é o caminho para usar os quatro fios.
 
 **Regra de paridade adotada.** O dump do `llama-perplexity` guarda log-probs
 quantizadas em int8 com passo de escala, então ele serve para ordenar tokens,

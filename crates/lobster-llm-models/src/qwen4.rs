@@ -15,6 +15,7 @@ mod math;
 mod model;
 mod ple;
 mod ple_cache;
+mod profile;
 mod qsa;
 mod qsa_cache;
 mod weights;

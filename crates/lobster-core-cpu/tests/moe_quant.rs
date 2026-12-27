@@ -77,6 +77,18 @@ fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
     }
 }
 
+/// Tolerância relativa do produto quantizado contra o denso F32.
+///
+/// `Q5_K` e `IQ4_XS` usam o kernel AVX2 com ativações Q8_K: o erro de ~0,3%
+/// por elemento se acumula sobre a soma dos módulos, que é muito maior que o
+/// resultado por causa das cancelation; medido neste teste, fica em ~2% do
+/// valor final. `IQ4_NL` continua no caminho escalar com ativação F32 e fica na
+/// precisão do bloco (~1e-4). O teste ainda pega erro de layout, que aparece
+/// como troca de sinal ou desvio de ordem de grandeza.
+fn tolerance_for(dtype: DType) -> f32 {
+    if dtype == DType::IQ4_NL { 1e-4 } else { 3e-2 }
+}
+
 #[test]
 fn mat_vec_iq4_q5_bate_com_denso() {
     let backend = CpuBackend::default();
@@ -97,7 +109,7 @@ fn mat_vec_iq4_q5_bate_com_denso() {
         assert_close(
             out_quant.as_f32().expect("F32"),
             out_dense.as_f32().expect("F32"),
-            1e-4,
+            tolerance_for(dtype),
         );
     }
 }

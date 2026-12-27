@@ -12,6 +12,7 @@ use crate::error::ModelError;
 use super::blocks::AttentionWeights;
 use super::hc;
 use super::model::Qwen4Model;
+use super::profile::{self, Section, Timer};
 use super::workspace::Qwen4Workspace;
 
 impl Qwen4Model {
@@ -175,11 +176,13 @@ impl Qwen4Model {
                 vocab: config.n_vocab,
             });
         }
+        let _embed = Timer::start(Section::Embed);
         backend.embedding(
             &self.weights.token_embd,
             token as usize,
             &mut workspace.embedding,
         )?;
+        drop(_embed);
         let embedding = workspace
             .embedding
             .as_f32()
@@ -192,10 +195,13 @@ impl Qwen4Model {
         for (index, block) in self.weights.blocks.iter().enumerate() {
             if let Some(ple) = &self.weights.ple {
                 if ple.layer() == index {
+                    let timer = Timer::start(Section::Ple);
                     workspace.residual =
                         ple.forward_token(backend, &workspace.residual, token, cache)?;
+                    drop(timer);
                 }
             }
+            let timer = Timer::start(Section::Mix);
             block.attn_mix.mix(
                 backend,
                 &workspace.residual,
@@ -203,6 +209,8 @@ impl Qwen4Model {
                 Some(&mut workspace.inject),
                 &mut workspace.hc,
             )?;
+            drop(timer);
+            let timer = Timer::start(Section::Attn);
             workspace.block = match &block.attn {
                 AttentionWeights::Qsa(layer) => {
                     layer.forward_token(backend, &workspace.mixed, cache)?
@@ -211,12 +219,14 @@ impl Qwen4Model {
                     layer.forward_token(backend, &workspace.mixed, cache)?
                 }
             };
+            drop(timer);
             hc::combine(
                 &mut workspace.residual,
                 &workspace.block,
                 &workspace.inject,
                 n_embd,
             )?;
+            let timer = Timer::start(Section::Mix);
             block.ffn_mix.mix(
                 backend,
                 &workspace.residual,
@@ -224,12 +234,15 @@ impl Qwen4Model {
                 Some(&mut workspace.inject),
                 &mut workspace.hc,
             )?;
+            drop(timer);
+            let timer = Timer::start(Section::Moe);
             block.ffn.forward(
                 backend,
                 &workspace.mixed,
                 &mut workspace.block,
                 &mut workspace.moe[index],
             )?;
+            drop(timer);
             hc::combine(
                 &mut workspace.residual,
                 &workspace.block,
@@ -237,6 +250,7 @@ impl Qwen4Model {
                 n_embd,
             )?;
         }
+        let timer = Timer::start(Section::Head);
         self.weights.head.mix(
             backend,
             &workspace.residual,
@@ -244,6 +258,8 @@ impl Qwen4Model {
             None,
             &mut workspace.hc,
         )?;
+        drop(timer);
+        profile::finish_token();
         Ok(())
     }
 }
