@@ -489,7 +489,31 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   llama.cpp (critério de conclusão, também base da B6) e testes automatizados
   do dispatch sem depender do GGUF real.
 
-### Fase B6 — Paridade, benchmark e desempenho (contínuo)
+### Fase B6 — Paridade, benchmark e desempenho (contínuo) — **em andamento**
+
+**Resultado (parcial): primeiro token greedy.**
+
+- O binário de referência foi compilado do `vendor/llama.cpp` com o ambiente
+  MSVC (`vcvars64.bat`): `cmake --build vendor/llama.cpp/build-bench-static
+  --target llama-completion`. Neste vendor o CLI se chama `llama-completion`
+  (não `llama-cli`). Ele não entra no motor; serve só de referência.
+- Comando de comparação, com `temp 0`, `-ngl 0`, `-no-cnv` e
+  `--no-display-prompt` no llama.cpp, e `--temp 0 --repeat-penalty 1.0` no
+  Lobster. Atenção: o `lobster generate` usa amostragem por padrão
+  (`temp 0.8`, `top_k 40`, `repeat_penalty 1.1`); sem `--temp 0` a comparação
+  não vale.
+- Prompt → primeiro token gerado, igual nos dois motores (5 de 5):
+  `Hello` → `,`; `1+1=` → `2`; `O céu é` → ` o`;
+  `def main():` → quebra de linha; `The capital of France is` → ` Paris`.
+- Com 12 tokens, `The capital of France is` mantém os 4 primeiros tokens
+  iguais (` Paris`, `.`, ` The`, ` capital`) e diverge no quinto: llama.cpp
+  escreve ` of Spain is Madrid`, o Lobster escreve ` of Germany is Berlin`.
+  A divergência é numérica ou de detalhe de camada e ainda não foi
+  localizada; comparar logits posição a posição exige uma ferramenta de dump
+  que o repositório não tem.
+- Falta aqui: dump de logits por posição nos dois motores, tolerância
+  documentada, benchmark de prefill/decode/carga/RSS e atualização de
+  `FASES.md`/`README.md`/`FUTURO.md`.
 
 - Comparação com llama.cpp no mesmo binário/hardware (prompts fixos de 16/64
   tokens, `temp 0`), tolerâncias de logits documentadas, perfil por operação,
