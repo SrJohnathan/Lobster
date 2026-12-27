@@ -408,6 +408,80 @@ fn add_delta_tensors(builder: ModelBuilder, layer: usize) -> ModelBuilder {
     )
 }
 
+// Registra os tensores F32 da camada PLE (projeções, normas, conv e tabela).
+fn add_ple_tensors(builder: ModelBuilder, layer: usize) -> ModelBuilder {
+    let head_dim = N_EMBD;
+    let n_heads = 1usize;
+    let ngram = 2usize;
+    let conv_kernel = 2usize;
+    let rows = 10u64;
+    let eos: u32 = 1;
+    let base = 8000 + layer as u64 * 100;
+    let key = pseudo_values(base, HC_DIM * N_EMBD, 0.2);
+    let value = pseudo_values(base + 10, N_EMBD * N_EMBD, 0.2);
+    let norm_key: Vec<f32> = pseudo_values(base + 20, HC_DIM, 0.1)
+        .into_iter()
+        .map(|value| 1.0 + value)
+        .collect();
+    let norm_query: Vec<f32> = pseudo_values(base + 30, HC_DIM, 0.1)
+        .into_iter()
+        .map(|value| 1.0 + value)
+        .collect();
+    let norm_conv: Vec<f32> = pseudo_values(base + 40, HC_DIM, 0.1)
+        .into_iter()
+        .map(|value| 1.0 + value)
+        .collect();
+    let conv = pseudo_values(base + 50, HC_DIM * conv_kernel, 0.2);
+    let table = pseudo_values(base + 60, rows as usize * head_dim, 0.4);
+    let prefix = format!("blk.{layer}");
+    let builder = add_matrix(
+        builder,
+        &format!("{prefix}.ple_key.weight"),
+        &key,
+        HC_DIM,
+        N_EMBD,
+    );
+    let builder = add_matrix(
+        builder,
+        &format!("{prefix}.ple_value.weight"),
+        &value,
+        N_EMBD,
+        N_EMBD,
+    );
+    let builder = builder.tensor(
+        &format!("{prefix}.ple_norm_key.weight"),
+        &[N_EMBD as u64, HC as u64],
+        0,
+        &f32_bytes(&norm_key),
+    );
+    let builder = builder.tensor(
+        &format!("{prefix}.ple_norm_query.weight"),
+        &[N_EMBD as u64, HC as u64],
+        0,
+        &f32_bytes(&norm_query),
+    );
+    let builder = builder.tensor(
+        &format!("{prefix}.ple_norm_conv.weight"),
+        &[N_EMBD as u64, HC as u64],
+        0,
+        &f32_bytes(&norm_conv),
+    );
+    let builder = builder.tensor(
+        &format!("{prefix}.ple_conv1d.weight"),
+        &[conv_kernel as u64, 1, HC_DIM as u64],
+        0,
+        &f32_bytes(&conv),
+    );
+    let builder = builder.tensor(
+        "per_layer_token_embd.weight",
+        &[head_dim as u64, rows],
+        0,
+        &f32_bytes(&table),
+    );
+    debug_assert_eq!((n_heads, ngram, eos), (1, 2, 1));
+    builder
+}
+
 // Registra os tensores HC de um prefixo (`blk.N.hc_attn`, `output_hc`).
 fn add_mixer(
     builder: ModelBuilder,
@@ -468,6 +542,8 @@ pub fn build_set(meta: &[Meta], syn: &Synthetic) -> (tempfile::NamedTempFile, Gg
     for layer in [0usize, 2, 3] {
         builder = add_delta_tensors(builder, layer);
     }
+    // O PLE é declarado na camada 0 (linear) pelos metadados válidos.
+    builder = add_ple_tensors(builder, 0);
     let file = write_temp(&builder.build());
     let set = GgufSet::open(file.path()).expect("abrir GGUF sintético");
     (file, set)

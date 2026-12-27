@@ -9,6 +9,7 @@ use crate::error::ModelError;
 
 use super::config::Qwen4Config;
 use super::delta_cache::DeltaCache;
+use super::ple_cache::PleCache;
 use super::qsa_cache::QsaCache;
 
 /// Cache de uma sequência Qwen4.
@@ -26,6 +27,12 @@ pub struct Qwen4Cache {
     /// Dimensões esperadas das camadas lineares `(kernel, canais, n_v, head_dim)`.
     ssm: (usize, usize, usize, usize),
     deltas: Vec<Option<DeltaCache>>,
+    /// Dimensões esperadas do PLE `(kernel, dilação, canais)`, quando existe.
+    ple: (usize, usize, usize),
+    /// Camada que aplica o PLE, quando o modelo a declara.
+    ple_layer: Option<usize>,
+    /// Histórico da camada PLE (só existe quando o modelo declara a camada).
+    ple_cache: Option<PleCache>,
 }
 
 impl std::fmt::Debug for Qwen4Cache {
@@ -83,6 +90,20 @@ impl Qwen4Cache {
             .ok_or(ModelError::InvalidConfig(
                 "dimensão do cache delta net excede usize",
             ))?;
+        let hc_dim =
+            config
+                .hc_count
+                .checked_mul(config.n_embd)
+                .ok_or(ModelError::InvalidConfig(
+                    "dimensão do cache PLE excede usize",
+                ))?;
+        let (ple, ple_cache) = match &config.ple {
+            Some(ple) => (
+                (ple.conv_kernel, ple.ngram_size, hc_dim),
+                Some(PleCache::new(ple.conv_kernel, ple.ngram_size, hc_dim)?),
+            ),
+            None => ((0, 0, 0), None),
+        };
         let mut layers = Vec::with_capacity(config.n_layers);
         let mut deltas = Vec::with_capacity(config.n_layers);
         for layer in 0..config.n_layers {
@@ -120,6 +141,9 @@ impl Qwen4Cache {
                 ssm.state_size,
             ),
             deltas,
+            ple,
+            ple_layer: config.ple.as_ref().map(|ple| ple.layer),
+            ple_cache,
         })
     }
 
@@ -148,6 +172,9 @@ impl Qwen4Cache {
         self.len = 0;
         for delta in self.deltas.iter_mut().flatten() {
             delta.clear();
+        }
+        if let Some(ple) = self.ple_cache.as_mut() {
+            ple.clear();
         }
     }
 
@@ -203,6 +230,21 @@ impl Qwen4Cache {
     // Dimensões esperadas para as camadas lineares.
     pub(super) fn delta_dimensions(&self) -> (usize, usize, usize, usize) {
         self.ssm
+    }
+
+    // Dimensões esperadas para a camada PLE.
+    pub(super) fn ple_dimensions(&self) -> (usize, usize, usize) {
+        self.ple
+    }
+
+    // Cache do histórico PLE; só existe para a camada declarada.
+    pub(super) fn ple_mut(&mut self, layer: usize) -> Result<&mut PleCache, ModelError> {
+        if self.ple_layer != Some(layer) {
+            return Err(ModelError::InvalidConfig("camada sem cache PLE"));
+        }
+        self.ple_cache
+            .as_mut()
+            .ok_or(ModelError::InvalidConfig("camada sem cache PLE"))
     }
 
     // Cache da camada linear informada.

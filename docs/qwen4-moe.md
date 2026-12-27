@@ -404,7 +404,7 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   alocados por chamada; a camada ainda não está ligada ao `Qwen4Model`
   (entra na B5).
 
-### Fase B4 — PLE n-grama e shard 2 (2–3 dias) — **próxima**
+### Fase B4 — PLE n-grama e shard 2 (2–3 dias) — **concluída**
 
 - `ple.rs`: hash de n-grama, gather IQ4_NL, key/value BF16, gate, norma,
   conv dilatada com histórico; só linhas necessárias lidas do shard 2.
@@ -412,8 +412,36 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   llama.cpp para sequências de teste (incluindo EOS e início de sequência);
   saída da camada PLE sintética igual à referência; medição de páginas
   tocadas do shard 2.
+- **Resultado:** `src/qwen4/ple.rs` (+ `ple/hash.rs`, `ple/load.rs`,
+  `ple/steps.rs`) e `src/qwen4/ple_cache.rs`, ligados ao `Qwen4Cache`
+  (`reset` zera histórico e janela de tokens). O hash roda no host como em
+  `llm_graph_input_qwen4exp_ple`: janela com o token atual e os
+  `ngram_size - 1` anteriores, EOS ou predecessor ausente corta a janela,
+  `mixed = xor ctx[j] * layer_multipliers[j]` e
+  `linha = mixed % head_vocab_sizes[h] + head_offsets[h]`. A tabela
+  `per_layer_token_embd.weight` vem do shard 2 como tensor quantizado
+  compartilhado (sem cópia) e o gather usa `embedding_batch`. O forward faz
+  `ple_key`/`ple_value`, norma agrupada da chave e da query, gate
+  `sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))` com `s = k·q / sqrt(n_embd)`,
+  valor com o gate do fluxo, norma agrupada `ple_norm_conv`, conv causal
+  depthwise dilatada (`kernel 4`, dilação `ngram_size`) com histórico no
+  cache e SiLU, e devolve `hidden + gated + conv`. Testes: unitários
+  `tests/{ple,ple_ref}.rs` (referência escalar independente em 6 tokens com
+  recálculo do prefixo, hash conferido contra implementação independente
+  incluindo EOS e início de sequência, lote vs incremental, lotes parciais,
+  reset, erros de entrada/cache/capacidade e pesos inválidos; 5 testes) e
+  integração `tests/qwen4_ple.rs` (GGUF sintético: carga, forward, lote vs
+  incremental em `1e-5`, reset, capacidade). Opt-in `tests/qwen4_real.rs`
+  (`executa_camada_ple_real_isolada`) carrega a camada 1 real com a tabela
+  IQ4_NL de 11,52 GB do shard 2 e executa 3 tokens (com EOS) com saída
+  finita — executado nos dois shards reais. Limitações: os índices de hash
+  foram comparados a uma implementação de referência independente da mesma
+  fórmula, não a uma execução do llama.cpp (não há ferramenta de dump no
+  repositório); páginas tocadas do shard 2 não foram medidas (Windows);
+  paridade numérica fica para a B6 e a camada ainda não está ligada ao
+  `Qwen4Model` (entra na B5).
 
-### Fase B5 — Integração runtime/CLI/tokenizer/template (2–3 dias)
+### Fase B5 — Integração runtime/CLI/tokenizer/template (2–3 dias) — **próxima**
 
 - `model_dispatch`, `Runtime::open` com `GgufSet`, tokenizer `qwen4`
   (`qwen35` + `ignore_merges`), template fallback, prefill em lote (chunks),

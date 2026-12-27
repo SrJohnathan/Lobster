@@ -7,7 +7,9 @@ use std::path::PathBuf;
 
 use lobster_core_cpu::CpuBackend;
 use lobster_llm_gguf::GgufSet;
-use lobster_llm_models::qwen4::{DeltaNetLayer, QsaLayer, Qwen4Cache, Qwen4Config, Qwen4Model};
+use lobster_llm_models::qwen4::{
+    DeltaNetLayer, PleLayer, QsaLayer, Qwen4Cache, Qwen4Config, Qwen4Model,
+};
 
 /// Caminho do primeiro shard indicado pela variável de ambiente.
 fn shard1_path() -> PathBuf {
@@ -88,6 +90,35 @@ fn executa_camada_qsa_real_isolada() {
         assert!(
             output.iter().all(|value| value.is_finite()),
             "saída da camada QSA real deve ser finita"
+        );
+        cache.advance().expect("avançar cache real");
+    }
+}
+
+#[test]
+#[ignore = "requer os dois shards reais (LOBSTER_QWEN4_SHARD1)"]
+fn executa_camada_ple_real_isolada() {
+    let set = GgufSet::open(shard1_path()).expect("abrir conjunto de shards");
+    let config = Qwen4Config::from_gguf(&set).expect("validar metadados reais");
+    let ple = config.ple.as_ref().expect("PLE declarado");
+    // A tabela PLE fica sozinha no segundo shard.
+    assert!(PleLayer::load(&set, &config, 0).is_err());
+    let layer = PleLayer::load(&set, &config, ple.layer).expect("carregar camada PLE");
+    assert_eq!(layer.layer(), ple.layer);
+    let backend = CpuBackend::default();
+    let mut cache = Qwen4Cache::new(&config, 4).expect("cache PLE real");
+    let hidden: Vec<f32> = (0..config.hc_count * config.n_embd)
+        .map(|index| ((index as f32) * 0.03).sin() * 0.4)
+        .collect();
+    // Um token comum e o token de EOS cortam a janela do hash.
+    for token in [7u32, ple.eos_token_id, 11] {
+        let output = layer
+            .forward_token(&backend, &hidden, token, &mut cache)
+            .expect("forward PLE real");
+        assert_eq!(output.len(), hidden.len());
+        assert!(
+            output.iter().all(|value| value.is_finite()),
+            "saída da camada PLE real deve ser finita"
         );
         cache.advance().expect("avançar cache real");
     }
