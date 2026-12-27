@@ -96,6 +96,26 @@ impl DeltaNetLayer {
         self.n_embd
     }
 
+    /// Acrescenta as projeções da camada (`qkv`/`z`, `beta`/`alpha` e saída) à
+    /// lista de pesos lineares pré-carregados na carga.
+    pub(crate) fn push_linear_weights<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
+        match &self.qkvz {
+            QkvzWeights::Merged(weight) => out.push(weight),
+            QkvzWeights::Separate { qkv, gate } => {
+                out.push(qkv);
+                out.push(gate);
+            }
+        }
+        match &self.beta_alpha {
+            BetaAlphaWeights::Merged(weight) => out.push(weight),
+            BetaAlphaWeights::Separate { beta, alpha } => {
+                out.push(beta);
+                out.push(alpha);
+            }
+        }
+        out.push(&self.output);
+    }
+
     /// Executa um token na camada delta net.
     ///
     /// `input` tem `n_embd` valores F32; a posição é `cache.len()`. Atualiza

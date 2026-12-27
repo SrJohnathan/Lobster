@@ -60,6 +60,18 @@ impl Qwen4Model {
         &self.summary
     }
 
+    /// Pré-carrega no backend os pesos lineares densos do tronco.
+    ///
+    /// No CPU isso repacka Q4_K/Q6_K/Q8_0 durante a carga (fora do decode) e
+    /// fecha o conjunto de pesos preparados; as pilhas de especialistas
+    /// roteados ficam no kernel bruto, sem cópia extra em RAM. Deve ser
+    /// chamado uma vez após a carga; erros do backend são propagados.
+    pub fn preload_weights(&self, backend: &dyn Backend) -> Result<(), ModelError> {
+        let linear = self.weights.linear_weights();
+        backend.preload_linear_weights(&linear)?;
+        Ok(())
+    }
+
     /// Calcula os logits `[n_vocab]` a partir de um estado oculto F32.
     ///
     /// Usa `output.weight` ou, se ausente, reutiliza `token_embd.weight`.

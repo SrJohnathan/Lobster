@@ -409,6 +409,10 @@ impl Backend for CpuBackend {
                 #[cfg(target_arch = "x86_64")]
                 let _ = self.q8_0_packed(weight);
             }
+            // Fecha o conjunto de repacks na carga: pesos fora da lista (ex.:
+            // pilhas de especialistas do MoE) seguem no kernel bruto, sem
+            // cópia tardia nem crescimento de RAM durante a inferência.
+            budget.deny();
         } else if matches!(status, RepackStatus::Disabled | RepackStatus::OverBudget) {
             // Decisão tudo-ou-nada: bloqueia repacks tardios para não encher a
             // RAM pela metade.

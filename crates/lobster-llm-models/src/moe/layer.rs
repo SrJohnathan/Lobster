@@ -179,6 +179,21 @@ impl MoeLayer {
         self.shared.as_ref()
     }
 
+    /// Acrescenta as matrizes do especialista compartilhado à lista de pesos
+    /// lineares pré-carregados na carga.
+    ///
+    /// As pilhas de especialistas roteados ficam de fora de propósito: cada
+    /// token lê apenas `n_expert_used` dos `n_expert` especialistas e, no
+    /// decode, o kernel bruto já é limitado por banda; repackar as pilhas
+    /// custaria uma cópia da ordem do modelo inteiro em RAM.
+    pub(crate) fn push_linear_weights<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
+        if let Some(shared) = &self.shared {
+            out.push(&shared.gate);
+            out.push(&shared.up);
+            out.push(&shared.down);
+        }
+    }
+
     /// Executa a camada MoE para um token.
     ///
     /// `input` e `output` têm `n_embd` valores F32; `scratch` precisa ser

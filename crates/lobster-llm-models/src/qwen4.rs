@@ -18,6 +18,7 @@ mod ple_cache;
 pub(crate) mod profile;
 mod qsa;
 mod qsa_cache;
+mod simd;
 mod weights;
 mod workspace;
 

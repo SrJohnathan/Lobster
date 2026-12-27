@@ -102,6 +102,16 @@ impl HcMixer {
         !matches!(self.inject, HcInject::Absent)
     }
 
+    /// Acrescenta as matrizes do mixer (`down`, `up` e injeção separada) à
+    /// lista de pesos lineares pré-carregados na carga.
+    pub(crate) fn push_linear_weights<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
+        out.push(&self.down);
+        out.push(&self.up);
+        if let HcInject::Separate(inject) = &self.inject {
+            out.push(inject);
+        }
+    }
+
     /// Aloca os buffers do mix para um mixer com estas dimensões.
     ///
     /// Usado pelos testes unitários; o forward do modelo reaproveita um único
@@ -226,6 +236,15 @@ impl HcMixer {
             .as_f32()
             .ok_or(ModelError::InvalidConfig("gate HC deve ser F32"))?;
         mixed.fill(0.0);
+        #[cfg(target_arch = "x86_64")]
+        if self.n_embd % 8 == 0 && super::simd::available() {
+            // SAFETY: AVX2/FMA detectados, `n_embd` múltiplo de 8 e `xn`/`gate`
+            // têm `hc * n_embd` valores (formas validadas na construção).
+            unsafe {
+                super::simd::sigmoid_mix(xn, gate, self.hc, self.n_embd, inv_hc, mixed);
+            }
+            return Ok(());
+        }
         for (feature, out) in mixed.iter_mut().enumerate() {
             let mut sum = 0.0f32;
             for stream in 0..self.hc {

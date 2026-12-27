@@ -195,6 +195,39 @@ fn q8_0_weight(rows: usize, cols: usize) -> Tensor {
 }
 
 #[test]
+fn preload_fecha_repacks_tardios_fora_da_lista() {
+    if !repack_available() {
+        return;
+    }
+    let backend = CpuBackend::default();
+    let listed = q4_k_weight(0x7B0B, 16, 256);
+    let unlisted = q4_k_weight(0x7C0C, 16, 256);
+    let unlisted_q8 = q8_0_weight(16, 64);
+    backend
+        .preload_linear_weights(&[&listed])
+        .expect("preload linear");
+    let before = backend.repack_stats();
+    assert_eq!(before.status, RepackStatus::Enabled);
+    assert_eq!(before.weights, 1);
+
+    // Pesos fora da lista continuam corretos, mas não ganham cópia tardia.
+    let input = Tensor::from_f32(Shape::new(vec![256]), values(0x7D0D, 256)).expect("entrada");
+    let mut out = Tensor::zeros_f32(Shape::new(vec![16])).expect("saída");
+    backend
+        .mat_vec(&unlisted, &input, &mut out)
+        .expect("mat_vec");
+    assert!(out.as_f32().expect("F32").iter().all(|v| v.is_finite()));
+    let q8_input = Tensor::from_f32(Shape::new(vec![64]), values(0x7E0E, 64)).expect("entrada Q8");
+    let mut q8_out = Tensor::zeros_f32(Shape::new(vec![16])).expect("saída Q8");
+    backend
+        .mat_vec(&unlisted_q8, &q8_input, &mut q8_out)
+        .expect("mat_vec Q8");
+    let after = backend.repack_stats();
+    assert_eq!(after.weights, 1);
+    assert_eq!(after.bytes, before.bytes);
+}
+
+#[test]
 fn orcamento_unico_soma_q4_k_e_q8_0() {
     if !repack_available() {
         return;

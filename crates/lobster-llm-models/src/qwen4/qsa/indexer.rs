@@ -36,6 +36,15 @@ pub(crate) struct Indexer {
     k_norm: Vec<f32>,
 }
 
+impl Indexer {
+    /// Acrescenta as projeções do indexador à lista de pesos lineares
+    /// pré-carregados na carga.
+    pub(crate) fn push_linear_weights<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
+        out.push(&self.q_proj);
+        out.push(&self.k_proj);
+    }
+}
+
 // Produto matriz-vetor devolvendo o resultado como vetor F32.
 fn linear(
     backend: &dyn Backend,

@@ -653,6 +653,64 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
 - Próximos candidatos: atenção (delta net, ~72 ms), `mix` (~32 ms), kernel
   IQ4_XS e prefill em lote.
 
+**Resultado (parcial): SIMD do token, pré-carga de pesos e empate no decode com o llama.cpp.**
+
+- **Kernels SIMD do token** (`qwen4/simd.rs`, só `x86_64`, AVX2+FMA
+  detectado em runtime com fallback escalar): recorrência delta net
+  (`simd/delta.rs`), `exp` vetorizada (`simd/exp.rs`), normas e sigmoides das
+  hyper-connections (`simd/hc.rs`: `grouped_rms_norm`, `sigmoid_mix`), conv +
+  SiLU, normas por cabeça e L2 do SSM (`simd/ssm.rs`: `conv_silu`,
+  `gated_norm_heads`, `l2_norm_heads`). Cada chamador despacha pela forma
+  (`if forma ok && simd::available()`) e mantém a referência escalar; os
+  testes comparam contra ela.
+- **Pré-carga e fechamento do orçamento de repack:** `Qwen4Weights::linear_weights`
+  lista os pesos lineares (cabeça de saída, HC, atenção/QSA, PLE, especialista
+  compartilhado — sem os stacks de especialistas roteados) e
+  `Qwen4Model::preload_weights` repassa ao backend;
+  `CpuBackend::preload_linear_weights` repacka Q4_K/Q6_K/Q8_0 desses pesos e
+  chama `budget.deny()`, então nenhum peso fora da lista é repackado (nem
+  copiado) durante a inferência. Antes, sem pré-carga do Qwen4, os 2,2 GB de
+  Q8_0 lineares e os Q4_K dos especialistas eram repackados sob demanda no
+  meio do decode (MoE frio ~60 ms contra ~35 ms quente). `LOBSTER_Q4_K_REPACK=0`
+  desliga só o repack Q4_K para A/B.
+- **Especialistas Q4_K ficam no kernel bruto:** os 6,9 GB de Q4_K (48 tensores
+  `gate`/`up` das camadas 8–31) não entram na pré-carga. Em pesos reais, o
+  grupo de 16 com cache L3 quente mede 0,174 ms (bruto) contra 0,080 ms
+  (repack), mas no decode real a diferença cai para ~1 ms/token (~0,9%),
+  porque o trecho é limitado por banda; não compensa 6,9 GB de RAM e ~1–2 s de
+  carga. O llama.cpp repacka Q4_K in-place na carga, sem cópia extra; o
+  Lobster ainda não tem esse layout in-place.
+- **Q4_K bruto × repack em pesos reais:** `mat_vec`/`mat_vec_group` sobre
+  `blk.8.ffn_gate_exps.weight` concordam a ~3e-7 relativo (especialistas
+  isolados e grupo de 16). No modelo completo, a camada 8 (primeira com Q4_K)
+  difere só na ordem de soma: `sumsq` 254,19253280 contra 254,19253220
+  (~1e-9 relativo) e `maxabs` idêntico até 10 dígitos; as 32 camadas seguintes
+  amplificam isso até ~1e-1..1 no estado oculto. Por isso o teste opt-in de
+  pré-carga não compara oculto/logits por magnitude: `q4k_real_bruto_vs_repack_concorda`
+  mede a paridade no ponto certo e `preload_fecha_repack_sem_mudar_top1_reais`
+  exige determinismo bit a bit de cada caminho e o mesmo top-1 nas 4 posições.
+- **Bench `gen` e logits:** o `lobster bench` calcula logits depois de cada
+  forward, inclusive o último; o `test_gen` do `llama-bench` também pede
+  logits em todos os tokens gerados (`batch.add(..., true)`), então a
+  comparação é justa e o bench não mudou.
+- **Desempenho (i5-13400F — 10 núcleos, 16 lógicos, todos ativos; 63,8 GB de
+  RAM; 4 threads fixados em P-cores, prompt 16/gen 24, 6 rodadas
+  intercaladas):** Lobster decode `6,58` tok/s (6,09–7,69) contra llama.cpp
+  `6,77` (5,81–7,30) — empate dentro do ruído da máquina (em outra janela,
+  5 rodadas: 6,45–6,83 contra 6,12–6,14). Prefill `7,00` (5,73–7,57) contra
+  `12,38` (10,85–13,72): o prefill do Qwen4 ainda é token a token, sem
+  `mat_mul` em lote. Perfil quente por token (4 threads): total ~157 ms;
+  atenção 56–58, `mix` 15, MoE 37 (roteador 3,2, gate/up 19,9, down 10,8,
+  compartilhado 2,9), PLE 1,5, mais ~19 ms de logits fora do total medido.
+- **Validação:** `cargo fmt --check`, clippy com `-D warnings`,
+  `cargo test --workspace` (inclui `preload_fecha_repacks_tardios_fora_da_lista`
+  em `lobster-core-cpu/tests/repack.rs` e `pre_carga_linear_inclui_so_o_compartilhado`
+  em `moe/tests/small.rs`) e `cargo check --workspace --target aarch64-linux-android`
+  passam; testes opt-in reais passam com `LOBSTER_QWEN4_SHARD1`.
+- **Próximos candidatos:** prefill em lote do Qwen4 (maior lacuna), depois
+  atenção (delta net/QSA ~58 ms) e `mix` (~15 ms); Q4_K in-place e melhor uso
+  de banda nos kernels de decode são as alavancas para passar o llama.cpp.
+
 **Regra de paridade adotada.** O dump do `llama-perplexity` guarda log-probs
 quantizadas em int8 com passo de escala, então ele serve para ordenar tokens,
 não para comparar valores ponto a ponto. Duas saídas contam como paridade se:

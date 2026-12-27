@@ -25,6 +25,35 @@ pub(crate) struct Qwen4Weights {
 }
 
 impl Qwen4Weights {
+    /// Tensores consumidos por `mat_vec`/`mat_mul` que entram na pré-carga do
+    /// backend (no CPU, o repack 8×8 na carga).
+    ///
+    /// Inclui saída, cabeça HC, PLE, mixers, atenção e o especialista
+    /// compartilhado de cada bloco; as pilhas `*_exps` ficam de fora (ver
+    /// [`crate::moe::MoeLayer::push_linear_weights`]).
+    pub(crate) fn linear_weights(&self) -> Vec<&Tensor> {
+        let mut out = Vec::new();
+        out.push(self.output.as_ref().unwrap_or(&self.token_embd));
+        self.head.push_linear_weights(&mut out);
+        if let Some(ple) = &self.ple {
+            ple.push_linear_weights(&mut out);
+        }
+        for block in &self.blocks {
+            block.attn_mix.push_linear_weights(&mut out);
+            block.ffn_mix.push_linear_weights(&mut out);
+            match &block.attn {
+                super::blocks::AttentionWeights::Qsa(layer) => {
+                    layer.push_linear_weights(&mut out);
+                }
+                super::blocks::AttentionWeights::Delta(layer) => {
+                    layer.push_linear_weights(&mut out);
+                }
+            }
+            block.ffn.push_linear_weights(&mut out);
+        }
+        out
+    }
+
     /// Carrega e valida os tensores do tronco de um [`GgufSet`].
     ///
     /// Lê `token_embd`, `output` (opcional), a cabeça `output_hc_*`, a camada

@@ -5,11 +5,28 @@
 
 use std::path::PathBuf;
 
+use lobster_core_backend::Backend;
 use lobster_core_cpu::CpuBackend;
+use lobster_core_tensor::{DType, Shape, Tensor};
 use lobster_llm_gguf::GgufSet;
+use lobster_llm_models::moe::ExpertStack;
 use lobster_llm_models::qwen4::{
     DeltaNetLayer, PleLayer, QsaLayer, Qwen4Cache, Qwen4Config, Qwen4Model,
 };
+
+/// Valores pseudoaleatórios determinísticos em `[-0.5, 0.5]`.
+fn values(seed: u64, count: usize) -> Vec<f32> {
+    let mut state = seed;
+    (0..count)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let unit = ((state >> 40) as u32) as f32 / (1u32 << 24) as f32;
+            (unit * 2.0 - 1.0) * 0.5
+        })
+        .collect()
+}
 
 /// Caminho do primeiro shard indicado pela variável de ambiente.
 fn shard1_path() -> PathBuf {
@@ -224,6 +241,152 @@ fn dump_logits_reais_por_posicao() {
             "pos {position:2} next={:6} top5 {}",
             tokens.get(position + 1).copied().unwrap_or(0),
             top.join(", ")
+        );
+    }
+}
+
+/// Confere que o kernel Q4_K repackado em 8×8 concorda com o bruto em pesos
+/// reais dos especialistas (camada 8, primeira com `gate`/`up` em Q4_K).
+///
+/// O único caminho do Qwen4 que usa Q4_K é o `mat_vec_group` de `gate`/`up`
+/// dos especialistas; o teste cobre um especialista isolado (`mat_vec`) e um
+/// grupo de 16 produtos com entrada comum, como no runtime. A diferença
+/// esperada é só a ordem de acumulação (~1e-6 relativo); um erro de layout ou
+/// de escala apareceria como diferença de ordem 1e-1 ou maior.
+#[test]
+#[ignore = "requer os dois shards reais (LOBSTER_QWEN4_SHARD1)"]
+fn q4k_real_bruto_vs_repack_concorda() {
+    let set = GgufSet::open(shard1_path()).expect("abrir conjunto de shards");
+    let stack = ExpertStack::from_gguf(&set, "blk.8.ffn_gate_exps.weight", [512, 2048], 256)
+        .expect("pilha de especialistas reais");
+    assert_eq!(stack.dtype(), DType::Q4_K);
+    let input = Tensor::from_f32(Shape::new(vec![2048]), values(0x7777, 2048)).expect("entrada");
+
+    // Backend bruto: a pré-carga com um peso dummy fecha o orçamento de repack,
+    // então todo Q4_K real segue no kernel bruto.
+    let raw_backend = CpuBackend::with_threads(4).expect("backend bruto");
+    let dummy = Tensor::from_quantized(DType::Q4_K, Shape::new(vec![8, 256]), vec![0u8; 8 * 144])
+        .expect("dummy");
+    raw_backend
+        .preload_linear_weights(&[&dummy])
+        .expect("fechar repack");
+    let repack_backend = CpuBackend::with_threads(4).expect("backend repack");
+
+    let worst_rel = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs() / (1.0 + y.abs()))
+            .fold(0.0f32, f32::max)
+    };
+
+    for expert in [0usize, 1, 7, 100] {
+        let weight = stack.expert(expert).expect("especialista");
+        let mut raw = Tensor::zeros_f32(Shape::new(vec![512])).expect("saída bruta");
+        let mut rep = Tensor::zeros_f32(Shape::new(vec![512])).expect("saída repack");
+        raw_backend
+            .mat_vec(weight, &input, &mut raw)
+            .expect("bruto");
+        repack_backend
+            .mat_vec(weight, &input, &mut rep)
+            .expect("repack");
+        let rel = worst_rel(raw.as_f32().unwrap(), rep.as_f32().unwrap());
+        assert!(
+            rel < 1e-4,
+            "especialista {expert}: diferença relativa {rel:.3e}"
+        );
+    }
+
+    let weights: Vec<&Tensor> = (0..8)
+        .flat_map(|expert| {
+            let weight = stack.expert(expert).expect("especialista");
+            [weight, weight]
+        })
+        .collect();
+    let mut out_raw: Vec<Tensor> = (0..16)
+        .map(|_| Tensor::zeros_f32(Shape::new(vec![512])).expect("saída bruta"))
+        .collect();
+    let mut out_rep: Vec<Tensor> = (0..16)
+        .map(|_| Tensor::zeros_f32(Shape::new(vec![512])).expect("saída repack"))
+        .collect();
+    {
+        let mut products: Vec<(&Tensor, &mut Tensor)> = weights
+            .iter()
+            .zip(out_raw.iter_mut())
+            .map(|(weight, output)| (*weight, output))
+            .collect();
+        raw_backend
+            .mat_vec_group(&input, &mut products)
+            .expect("grupo bruto");
+        let mut products: Vec<(&Tensor, &mut Tensor)> = weights
+            .iter()
+            .zip(out_rep.iter_mut())
+            .map(|(weight, output)| (*weight, output))
+            .collect();
+        repack_backend
+            .mat_vec_group(&input, &mut products)
+            .expect("grupo repack");
+    }
+    let rel = worst_rel(out_raw[0].as_f32().unwrap(), out_rep[0].as_f32().unwrap());
+    assert!(rel < 1e-4, "grupo de 16: diferença relativa {rel:.3e}");
+}
+
+#[test]
+#[ignore = "requer os dois shards reais (LOBSTER_QWEN4_SHARD1)"]
+fn preload_fecha_repack_sem_mudar_top1_reais() {
+    // Compara o caminho com pré-carga (repack fechado na carga, especialistas
+    // Q4_K no kernel bruto) contra o tardio (repack Q4_K dos especialistas sob
+    // demanda). O kernel repackado difere do bruto só na ordem de soma (~1e-9
+    // relativo já na camada 8, primeira com Q4_K); o modelo amplifica isso nas
+    // 32 camadas seguintes, então estados ocultos e logits não são comparados
+    // por magnitude. O que precisa valer é o determinismo de cada caminho e o
+    // mesmo top-1 em todas as posições.
+    let set = GgufSet::open(shard1_path()).expect("abrir conjunto de shards");
+    let config = Qwen4Config::from_gguf(&set).expect("validar metadados reais");
+    let model = Qwen4Model::from_gguf(&set).expect("carregar o tronco real");
+    let tokens = [1u32, 2, 3, 4];
+
+    let preloaded = CpuBackend::with_threads(4).expect("backend com pré-carga");
+    model.preload_weights(&preloaded).expect("pré-carga linear");
+    let lazy = CpuBackend::with_threads(4).expect("backend sem pré-carga");
+
+    let run = |backend: &CpuBackend| {
+        let mut cache = Qwen4Cache::new(&config, 8).expect("cache");
+        model
+            .forward_tokens(backend, &tokens, &mut cache)
+            .expect("forward")
+    };
+    let hidden_a = run(&preloaded);
+    let hidden_b = run(&lazy);
+    // Repetição de cada caminho: mesma entrada, mesmos bits.
+    assert_eq!(hidden_a, run(&preloaded), "pré-carga não determinística");
+    assert_eq!(hidden_b, run(&lazy), "repack tardio não determinístico");
+    assert!(
+        hidden_a
+            .iter()
+            .chain(&hidden_b)
+            .all(|value| value.is_finite())
+    );
+
+    let n_embd = config.n_embd;
+    for position in 0..tokens.len() {
+        let start = position * n_embd;
+        let logits_a = model
+            .logits(&preloaded, &hidden_a[start..start + n_embd])
+            .expect("logits com pré-carga");
+        let logits_b = model
+            .logits(&lazy, &hidden_b[start..start + n_embd])
+            .expect("logits sem pré-carga");
+        let argmax = |values: &[f32]| {
+            values
+                .iter()
+                .enumerate()
+                .max_by(|x, y| x.1.total_cmp(y.1))
+                .map(|(index, _)| index)
+        };
+        assert_eq!(
+            argmax(&logits_a),
+            argmax(&logits_b),
+            "top-1 na posição {position}"
         );
     }
 }

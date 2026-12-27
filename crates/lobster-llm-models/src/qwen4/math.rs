@@ -23,6 +23,15 @@ pub(super) fn grouped_rms_norm(
     epsilon: f32,
     out: &mut [f32],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if n_embd % 8 == 0 && super::simd::available() {
+        // SAFETY: AVX2/FMA detectados, `n_embd` múltiplo de 8 e os três
+        // buffers têm `hc * n_embd` valores (validados pelo chamador).
+        unsafe {
+            super::simd::grouped_rms_norm(residual, weight, n_embd, epsilon, out);
+        }
+        return;
+    }
     for ((x, gamma), slot) in residual
         .chunks_exact(n_embd)
         .zip(weight.chunks_exact(n_embd))

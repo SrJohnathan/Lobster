@@ -48,6 +48,55 @@ fn renormalizacao_clampa_soma_e_aplica_escala() {
 }
 
 #[test]
+fn pre_carga_linear_inclui_so_o_compartilhado() {
+    let (n_embd, n_ff, n_expert) = (64usize, 32usize, 4usize);
+    let (gb, _) = q8_matrix(1, n_ff, n_embd, 0.08);
+    let (db, _) = q8_matrix(2, n_embd, n_ff, 0.08);
+    let mut gate_bytes = Vec::new();
+    let mut down_bytes = Vec::new();
+    for _ in 0..n_expert {
+        gate_bytes.push(gb.clone());
+        down_bytes.push(db.clone());
+    }
+    let router = Tensor::from_f32(
+        Shape::new(vec![n_expert, n_embd]),
+        vec![0.0; n_expert * n_embd],
+    )
+    .expect("roteador");
+    let shared = crate::moe::SharedExpert {
+        gate_inp: vec![0.0; n_embd],
+        gate: Tensor::from_f32(Shape::new(vec![n_ff, n_embd]), vec![0.0; n_ff * n_embd])
+            .expect("gate compartilhado"),
+        up: Tensor::from_f32(Shape::new(vec![n_ff, n_embd]), vec![0.0; n_ff * n_embd])
+            .expect("up compartilhado"),
+        down: Tensor::from_f32(Shape::new(vec![n_embd, n_ff]), vec![0.0; n_embd * n_ff])
+            .expect("down compartilhado"),
+    };
+    let layer = MoeLayer::new(
+        router,
+        stack_from(&gate_bytes, n_ff, n_embd),
+        stack_from(&gate_bytes, n_ff, n_embd),
+        stack_from(&down_bytes, n_embd, n_ff),
+        2,
+        1.0,
+        Some(shared),
+    )
+    .expect("camada válida");
+    let mut linear = Vec::new();
+    layer.push_linear_weights(&mut linear);
+    let shared = layer.shared().expect("compartilhado");
+    assert_eq!(linear.len(), 3);
+    assert!(std::ptr::eq(linear[0], &shared.gate));
+    assert!(std::ptr::eq(linear[1], &shared.up));
+    assert!(std::ptr::eq(linear[2], &shared.down));
+    // Os especialistas roteados não entram na pré-carga (ficam no kernel bruto).
+    for expert in 0..n_expert {
+        let tensor = layer.gate_experts().expert(expert).expect("especialista");
+        assert!(!linear.iter().any(|weight| std::ptr::eq(*weight, tensor)));
+    }
+}
+
+#[test]
 fn validacoes_rejeitam_configuracao_invalida() {
     let (n_embd, n_ff, n_expert) = (64usize, 32usize, 4usize);
     let (gb, _) = q8_matrix(1, n_ff, n_embd, 0.08);

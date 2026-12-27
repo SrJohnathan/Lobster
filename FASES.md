@@ -373,6 +373,21 @@ Plano, decisões e números: [docs/qwen4-moe.md](docs/qwen4-moe.md).
 
 ## Histórico
 
+- **2026-12-27 — Qwen4 SIMD do token, pré-carga e empate no decode com o llama.cpp:**
+  kernels AVX2/FMA para delta net, `exp`, HC (norma agrupada e sigmoide) e SSM
+  (conv+SiLU, normas por cabeça e L2), com fallback escalar. `Qwen4Model::preload_weights`
+  repacka Q4_K/Q6_K/Q8_0 dos pesos lineares na carga e fecha o orçamento de
+  repack (nada mais é copiado durante a inferência; os 6,9 GB de Q4_K dos
+  especialistas ficam no kernel bruto, ~1 ms/token de diferença). Em 4 threads
+  fixados (i5-13400F, 10 núcleos/16 lógicos, todos ativos), mediana intercalada
+  de 6 rodadas: decode `6,58` tok/s contra `6,77` do llama.cpp (empate dentro do
+  ruído; ranges 6,09–7,69 contra 5,81–7,30), prefill `7,00` contra `12,38`
+  (ainda token a token). O kernel Q4_K repackado concorda com o bruto a ~3e-7
+  em pesos reais; no modelo a divergência cresce por amplificação de ponto
+  flutuante nas camadas seguintes, não por bug. `cargo fmt --check`, clippy
+  `-D warnings`, `cargo test --workspace` e check Android passam. Detalhes em
+  [docs/qwen4-moe.md](docs/qwen4-moe.md).
+
 - **2026-12-27 — Qwen4 MoE (grupo misto, downs agrupados, spin adaptativo):**
   o gate/up dos especialistas rodava em um fio porque o especialista
   compartilhado (Q8_0) entrava no mesmo `mat_vec_group` dos 16 roteados e um

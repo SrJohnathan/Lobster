@@ -59,6 +59,17 @@ impl RepackedQ4K {
     }
 }
 
+/// Indica se o repack Q4_K está habilitado por configuração.
+///
+/// `LOBSTER_Q4_K_REPACK=0` desliga só o repack Q4_K, mantendo Q6_K e Q8_0,
+/// para comparação A/B e diagnóstico.
+pub(crate) fn q4k_repack_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("LOBSTER_Q4_K_REPACK").as_deref() != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
 /// Cache de pesos Q4_K repackados, seguro para uso concorrente.
 pub(crate) struct RepackCache {
     inner: Mutex<HashMap<u64, Arc<RepackedQ4K>>>,
@@ -67,6 +78,8 @@ pub(crate) struct RepackCache {
 
 impl RepackCache {
     /// Cria um cache vazio ligado ao orçamento compartilhado de repack.
+    ///
+    /// O repack Q4_K pode ser desligado com `LOBSTER_Q4_K_REPACK=0`.
     pub(crate) fn new(budget: Arc<RepackBudget>) -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
@@ -76,7 +89,7 @@ impl RepackCache {
 
     /// Bytes da cópia repackada quando o peso é elegível ao layout 8×8.
     pub(crate) fn eligible_bytes(&self, weight: &Tensor) -> Option<usize> {
-        if weight.dtype() != DType::Q4_K {
+        if !q4k_repack_enabled() || weight.dtype() != DType::Q4_K {
             return None;
         }
         let dims = weight.shape().dims();

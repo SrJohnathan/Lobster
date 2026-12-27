@@ -15,10 +15,15 @@ use crate::repacked::RepackedWeight;
 
 /// Trabalho mínimo (`linhas * colunas * lote`) para acionar o caminho paralelo.
 ///
+/// Trabalho mínimo (linhas × colunas) para um `mat_vec` quantizado usar o
+/// pool.
+///
 /// Medido em `i5-13400F`: matrizes pequenas (ex.: 256×2048 ≈ 0,5M de pesos)
-/// gastam mais com a sincronização do pool (~70 µs) do que ganham; a partir de
-/// ~3M de operações o ganho já compensa e em 5632×2048 o paralelo é ~2× mais rápido.
-pub(crate) const PARALLEL_MIN_WORK: usize = 3_000_000;
+/// gastam mais com a sincronização do pool (~70 µs) do que ganham, e em
+/// 5632×2048 o paralelo é ~2× mais rápido. Em 1,5M os produtos pequenos do
+/// Qwen4 (HC `down`/`up` de 260×8192 e 8192×256) já entram no caminho
+/// paralelo, sem paralelizar os vetoriais minúsculos (beta/alpha, router).
+pub(crate) const PARALLEL_MIN_WORK: usize = 1_500_000;
 
 /// Estatísticas dos repacks de pesos em 8×8 (Q4_K, Q6_K e Q8_0) e do orçamento.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

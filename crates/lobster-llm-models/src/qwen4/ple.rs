@@ -133,6 +133,13 @@ impl PleLayer {
         self.layer
     }
 
+    /// Acrescenta as projeções `key` e `value` à lista de pesos lineares
+    /// pré-carregados na carga (a tabela é só de gather e fica de fora).
+    pub(crate) fn push_linear_weights<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
+        out.push(&self.key);
+        out.push(&self.value);
+    }
+
     /// Executa um token na camada PLE.
     ///
     /// `hidden` tem `hc * n_embd` valores F32 no layout por fluxo (as

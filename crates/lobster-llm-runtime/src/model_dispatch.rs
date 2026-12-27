@@ -48,13 +48,13 @@ impl Model {
         }
     }
 
-    // Llama e Gemma 4 pré-carregam os pesos lineares; o Qwen4 lê os
-    // especialistas sob demanda e não tem etapa de pré-carga.
+    // Llama, Gemma 4 e Qwen4 pré-carregam os pesos lineares densos; no Qwen4
+    // as pilhas de especialistas ficam de fora (ver `Qwen4Weights`).
     pub(crate) fn preload(&self, backend: &dyn Backend) -> Result<(), ModelError> {
         match self {
             Self::Llama(model) => model.preload_weights(backend),
             Self::Gemma4(model) => model.preload_weights(backend),
-            Self::Qwen4(_) => Ok(()),
+            Self::Qwen4(model) => model.preload_weights(backend),
         }
     }
 

@@ -80,6 +80,16 @@ impl QsaLayer {
         self.n_embd
     }
 
+    /// Acrescenta as projeções da camada (`q`, `k`, `v`, saída e indexador) à
+    /// lista de pesos lineares pré-carregados na carga.
+    pub(crate) fn push_linear_weights<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
+        out.push(&self.q);
+        out.push(&self.k);
+        out.push(&self.v);
+        out.push(&self.output);
+        self.indexer.push_linear_weights(out);
+    }
+
     /// Executa um token na camada QSA com seleção do indexador.
     ///
     /// `input` tem `n_embd` valores F32; a posição é `cache.len()`. O token é

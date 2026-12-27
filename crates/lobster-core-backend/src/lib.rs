@@ -393,8 +393,11 @@ pub trait Backend: Send + Sync {
     /// [`mat_mul`](Self::mat_mul) durante a carga do modelo, quando suportado.
     ///
     /// A implementação padrão não faz nada. O backend CPU usa esta chamada
-    /// para repackar pesos Q4_K em um layout interno; o chamador não deve
-    /// assumir que a forma dos tensores foi alterada.
+    /// para repackar pesos Q4_K/Q6_K/Q8_0 em layouts internos durante a carga;
+    /// depois dela o conjunto de pesos preparados fica fechado (pesos fora da
+    /// lista seguem no kernel original, sem preparo tardio durante a
+    /// inferência). O chamador não deve assumir que a forma dos tensores foi
+    /// alterada.
     ///
     /// # Errors
     ///

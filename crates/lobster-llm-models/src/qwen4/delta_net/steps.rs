@@ -15,6 +15,15 @@ pub(super) fn conv_step(
     x: &[f32],
     out: &mut [f32],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if kernel == 4 && channels % 8 == 0 && super::super::simd::available() {
+        // SAFETY: AVX2/FMA detectados, kernel 4, `channels` múltiplo de 8 e
+        // buffers com os tamanhos do contrato.
+        unsafe {
+            super::super::simd::conv_silu(history, channels, weight, x, out);
+        }
+        return;
+    }
     let history_rows = kernel - 1;
     for (channel, slot) in out.iter_mut().enumerate() {
         let row = &weight[channel * kernel..(channel + 1) * kernel];
@@ -40,6 +49,15 @@ pub(super) fn conv_step(
 ///
 /// Equivale a `scale(rms_norm(x, eps / n), 1 / sqrt(n))` do llama.cpp.
 pub(super) fn l2_norm_heads(values: &mut [f32], head_dim: usize, epsilon: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if head_dim % 8 == 0 && super::super::simd::available() {
+        // SAFETY: AVX2/FMA detectados, `head_dim` múltiplo de 8 e `values`
+        // com múltiplo de `head_dim` valores.
+        unsafe {
+            super::super::simd::l2_norm_heads(values, head_dim, epsilon);
+        }
+        return;
+    }
     for head in values.chunks_exact_mut(head_dim) {
         let sum: f32 = head.iter().map(|value| value * value).sum();
         let scale = (sum + epsilon).sqrt().recip();
@@ -62,6 +80,34 @@ pub(super) fn softplus(x: f32) -> f32 {
 /// transposto (`M[j * head_dim + i] = S[i][j]`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn delta_recurrence(
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    gate: &[f32],
+    beta: &[f32],
+    n_k_heads: usize,
+    head_dim: usize,
+    out: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if head_dim % 8 == 0 && super::super::simd::available() {
+        // SAFETY: AVX2/FMA detectados, `head_dim` múltiplo de 8 e os buffers
+        // seguem o contrato desta função.
+        unsafe {
+            super::super::simd::delta_recurrence(
+                state, q, k, v, gate, beta, n_k_heads, head_dim, out,
+            );
+        }
+        return;
+    }
+    delta_recurrence_scalar(state, q, k, v, gate, beta, n_k_heads, head_dim, out);
+}
+
+// Referência escalar usada quando o kernel AVX2 não está disponível ou
+// `head_dim` não é múltiplo de 8.
+#[allow(clippy::too_many_arguments)]
+fn delta_recurrence_scalar(
     state: &mut [f32],
     q: &[f32],
     k: &[f32],
@@ -106,6 +152,15 @@ pub(super) fn gated_norm_heads(
     head_dim: usize,
     epsilon: f32,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if head_dim % 8 == 0 && super::super::simd::available() {
+        // SAFETY: AVX2/FMA detectados, `head_dim` múltiplo de 8, `values`/`z`
+        // com múltiplo de `head_dim` valores e `weight` com `head_dim`.
+        unsafe {
+            super::super::simd::gated_norm_heads(values, z, weight, head_dim, epsilon);
+        }
+        return;
+    }
     for (head, gate) in values
         .chunks_exact_mut(head_dim)
         .zip(z.chunks_exact(head_dim))
