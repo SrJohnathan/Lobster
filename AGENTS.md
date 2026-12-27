@@ -251,6 +251,8 @@ Antes de finalizar:
 
 Não afirme que um comando passou se ele não foi executado. Não esconda falhas de compilação ou testes.
 
+**Commits:** não adicione rodapé de atribuição de IA (`🤖 Generated with ...`, `Co-Authored-By: <ferramenta>`) às mensagens de commit. O autor do commit é o desenvolvedor configurado no git.
+
 ## 11. Escopo e decisões
 
 - Não implemente várias arquiteturas de modelo ao mesmo tempo. Llama primeiro; Qwen depois que o caminho inicial estiver estável.
