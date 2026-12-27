@@ -14,13 +14,14 @@ pub struct MoeScratch {
     shared_ff: Option<usize>,
     pub(super) x: Tensor,
     pub(super) logits: Tensor,
-    pub(super) down: Tensor,
     /// Saída de `gate` por especialista escolhido, para agrupar as projeções.
     pub(super) gate_used: Vec<Tensor>,
     /// Saída de `up` por especialista escolhido.
     pub(super) up_used: Vec<Tensor>,
     /// Ativação SiLU por especialista escolhido.
     pub(super) act_used: Vec<Tensor>,
+    /// Saída de `down` por especialista escolhido, para agrupar as projeções.
+    pub(super) down_used: Vec<Tensor>,
     pub(super) shared: Option<SharedScratch>,
     pub(super) probs: Vec<f32>,
     pub(super) order: Vec<usize>,
@@ -60,10 +61,12 @@ impl MoeScratch {
         let mut gate_used = Vec::with_capacity(used);
         let mut up_used = Vec::with_capacity(used);
         let mut act_used = Vec::with_capacity(used);
+        let mut down_used = Vec::with_capacity(used);
         for _ in 0..used {
             gate_used.push(zeros(&[layer.n_ff()])?);
             up_used.push(zeros(&[layer.n_ff()])?);
             act_used.push(zeros(&[layer.n_ff()])?);
+            down_used.push(zeros(&[layer.n_embd()])?);
         }
         Ok(Self {
             n_embd: layer.n_embd(),
@@ -72,10 +75,10 @@ impl MoeScratch {
             shared_ff: layer.shared_ff(),
             x: zeros(&[layer.n_embd()])?,
             logits: zeros(&[layer.n_expert()])?,
-            down: zeros(&[layer.n_embd()])?,
             gate_used,
             up_used,
             act_used,
+            down_used,
             shared,
             probs: vec![0.0; layer.n_expert()],
             order: (0..layer.n_expert()).collect(),

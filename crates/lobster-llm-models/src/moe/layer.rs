@@ -228,9 +228,12 @@ impl MoeLayer {
         // Gate e up de todos os especialistas escolhidos usam a mesma entrada:
         // um único `mat_vec_group` deixa o backend distribuir o trabalho, em
         // vez de uma projeção pequena por chamada (que não compensa o pool).
+        // O especialista compartilhado fica fora deste grupo: ele é denso
+        // (Q8_0) e tornaria o grupo misto, e um grupo misto cai no caminho
+        // sequencial por produto no backend CPU.
         {
             let _timer = Timer::start(Section::MoeGateUp);
-            let mut products: Vec<(&Tensor, &mut Tensor)> = Vec::with_capacity(2 * used + 2);
+            let mut products: Vec<(&Tensor, &mut Tensor)> = Vec::with_capacity(2 * used);
             let selected = &scratch.selected;
             let outputs = scratch.gate_used.iter_mut().zip(scratch.up_used.iter_mut());
             for (index, (gate_out, up_out)) in outputs.enumerate() {
@@ -246,29 +249,43 @@ impl MoeLayer {
                 products.push((gate_weight, gate_out));
                 products.push((up_weight, up_out));
             }
-            if let (Some(shared), Some(shared_scratch)) = (&self.shared, scratch.shared.as_mut()) {
-                products.push((&shared.gate, &mut shared_scratch.gate));
-                products.push((&shared.up, &mut shared_scratch.up));
-            }
             backend.mat_vec_group(&scratch.x, &mut products)?;
+            if let (Some(shared), Some(shared_scratch)) = (&self.shared, scratch.shared.as_mut()) {
+                let mut shared_products: [(&Tensor, &mut Tensor); 2] = [
+                    (&shared.gate, &mut shared_scratch.gate),
+                    (&shared.up, &mut shared_scratch.up),
+                ];
+                backend.mat_vec_group(&scratch.x, &mut shared_products)?;
+            }
         }
         output.fill(0.0);
         {
             let _timer = Timer::start(Section::MoeDown);
             for index in 0..used {
-                let (expert, weight) = scratch.selected[index];
-                let down_weight = self
-                    .down_exps
-                    .expert(expert)
-                    .ok_or(ModelError::InvalidConfig("especialista fora da pilha"))?;
                 backend.swiglu(
                     &scratch.gate_used[index],
                     &scratch.up_used[index],
                     &mut scratch.act_used[index],
                 )?;
-                backend.mat_vec(down_weight, &scratch.act_used[index], &mut scratch.down)?;
-                let down = scratch
-                    .down
+            }
+            // Cada `down` tem a própria entrada (a ativação SiLU do
+            // especialista), então não entra no grupo de entrada comum; um
+            // único `mat_vec_many` distribui os oito produtos no pool.
+            let selected = &scratch.selected;
+            let act_used = &scratch.act_used;
+            let mut products: Vec<(&Tensor, &Tensor, &mut Tensor)> = Vec::with_capacity(used);
+            for (index, down_out) in scratch.down_used.iter_mut().enumerate() {
+                let (expert, _) = selected[index];
+                let down_weight = self
+                    .down_exps
+                    .expert(expert)
+                    .ok_or(ModelError::InvalidConfig("especialista fora da pilha"))?;
+                products.push((down_weight, &act_used[index], down_out));
+            }
+            backend.mat_vec_many(&mut products)?;
+            for (index, down) in scratch.down_used.iter().enumerate() {
+                let (_, weight) = selected[index];
+                let down = down
                     .as_f32()
                     .ok_or(ModelError::InvalidConfig("saída MoE deve ser F32"))?;
                 for (slot, value) in output.iter_mut().zip(down) {

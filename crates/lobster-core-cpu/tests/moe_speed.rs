@@ -48,6 +48,65 @@ fn matrices() -> Vec<Tensor> {
         .collect()
 }
 
+/// Conjunto grande o bastante para não caber no L3 da máquina de teste.
+const COLD_EXPERTS: usize = 256;
+
+#[test]
+#[ignore = "benchmark opt-in"]
+fn moe_sintetico_frio() {
+    // Um token do Qwen4 lê 16 especialistas distintos por camada (gate e up)
+    // e nenhum deles se repete no token seguinte. Aqui cada grupo de oito
+    // produtos usa matrizes diferentes, então os dados vêm da RAM.
+    let input = Tensor::from_f32(
+        Shape::new(vec![COLS]),
+        (0..COLS).map(|i| (i % 13) as f32 * 0.05 - 0.3).collect(),
+    )
+    .expect("entrada");
+    let weights: Vec<Tensor> = (0..COLD_EXPERTS)
+        .map(|index| {
+            Tensor::from_quantized(
+                DType::IQ4_XS,
+                Shape::new(vec![ROWS, COLS]),
+                blocks(ROWS, COLS, 0x9000 + index as u64),
+            )
+            .expect("tensor quantizado")
+        })
+        .collect();
+    let bytes: usize = weights
+        .iter()
+        .map(|weight| weight.as_bytes().map_or(0, <[u8]>::len))
+        .sum();
+    for threads in [1usize, 4] {
+        let backend = CpuBackend::with_threads(threads).expect("backend");
+        let mut outputs: Vec<Tensor> = (0..COLD_EXPERTS)
+            .map(|_| Tensor::zeros_f32(Shape::new(vec![ROWS])).expect("saída"))
+            .collect();
+        let start = Instant::now();
+        let mut rounds = 0usize;
+        for chunk in outputs.chunks_mut(EXPERTS) {
+            let mut dispatch: Vec<(&Tensor, &mut Tensor)> = chunk
+                .iter_mut()
+                .enumerate()
+                .map(|(offset, output)| (&weights[rounds * EXPERTS + offset], output))
+                .collect();
+            backend
+                .mat_vec_group(&input, &mut dispatch)
+                .expect("mat_vec_group");
+            rounds += 1;
+        }
+        let per_dispatch = start.elapsed().as_secs_f64() / rounds as f64;
+        let per_product = per_dispatch / EXPERTS as f64;
+        let macs = (ROWS * COLS) as f64;
+        println!(
+            "frio threads {threads}: {:.1} MB de pesos | {:.3} ms/produto ({:.1} GMAC/s) | grupo {:.3} ms",
+            bytes as f64 / 1e6,
+            per_product * 1e3,
+            macs / per_product / 1e9,
+            per_dispatch * 1e3,
+        );
+    }
+}
+
 #[test]
 #[ignore = "benchmark opt-in"]
 fn moe_sintetico_serial_contra_grupo() {

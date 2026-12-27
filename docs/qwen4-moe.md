@@ -604,6 +604,55 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   backend com entrada por produto (`mat_vec_many`); no delta net, o alvo é a
   cadeia de projeções com alocações por token.
 
+**Resultado (parcial): grupo misto do MoE, downs agrupados e spin adaptativo.**
+
+- **Causa do gate/up lento:** o `mat_vec_group` do backend CPU tem um caminho
+  inteiro para Q8_0; quando o grupo tem algum Q8_0 mas não é todo Q8_0, ele cai
+  no laço sequencial de `mat_vec` por produto (`backend.rs`). O gate/up dos 8
+  especialistas escolhidos mais os 2 do compartilhado (Q8_0) formavam um grupo
+  misto de 18 produtos, então tudo rodava em um fio só. O compartilhado agora
+  sai num `mat_vec_group` próprio (todo Q8_0, usa o caminho inteiro Q8_0) e o
+  grupo dos 16 roteados vira um despacho paralelo.
+- **Downs agrupados:** cada `down` tem a própria entrada (a ativação SiLU do
+  especialista), e o `mat_vec` de 512×2048 tem 1M de operações, abaixo do
+  limiar de 3M; os 8 produtos rodavam em série. O contrato `Backend` ganhou
+  `mat_vec_many` (implementação padrão sequencial); no CPU,
+  `projection_group::eligible_many/execute_many` agrupa produtos com entrada
+  própria num único despacho do pool, com blocos Q8_K por produto e o mesmo
+  caminho de repack Q4_K. `MoeScratch::down_used` guarda as 8 saídas e o
+  acúmulo ponderado continua na ordem dos especialistas escolhidos.
+- **Spin do pool adaptativo:** `SpinPool` só gira (2 ms) por padrão quando
+  `threads * 4 <= processadores lógicos`, deixando ao menos 3/4 das CPUs
+  livres; `LOBSTER_POOL_SPIN_US` sobrepõe. Medido no Qwen4: com 2 ms fixos o
+  decode cai de ~2,4 para ~1,2 tok/s em 6 threads e de ~2,1 para ~0,35 em 16
+  (o padrão do CLI usa todos os lógicos); em 4 threads com núcleos livres o
+  spin rende ~12% no prefill e ~20% no decode (5 rodadas intercaladas).
+- **Desempenho (i5-13400F, 4 threads fixados em P-cores, prompt 16/gen 24,
+  mediana de 3 rodadas intercaladas, spin adaptativo):** versão anterior
+  (commit `4c65243`) `2,76` prefill / `3,31` decode tok/s; agora `3,91` /
+  `4,55` tok/s (+42% prefill, +37% decode). Com
+  `LOBSTER_POOL_SPIN_US=2000` nos dois lados: `3,20/3,96` → `3,92/4,38`. A
+  variação entre janelas é grande, então vale a comparação intercalada.
+- **Perfil por token (4 threads fixados, padrão adaptativo, mediana de 8
+  tokens):** total `260,7 ms`; MoE `72,4` (roteador `3,3`, gate/up `47,4`,
+  down `18,9`, compartilhado `2,9`); atenção `72,2`; `mix` `31,6`; PLE `1,7`.
+  Na mesma janela, a versão anterior com o grupo misto media MoE `163,0`
+  (gate/up `99,4`, down `55,5`): gate/up ~2,1× e down ~2,9× mais rápidos, e a
+  MoE cai de ~34% para ~28% do token.
+- **Micro opt-in (`tests/moe_layer_speed.rs`, down agora via `mat_vec_many`):**
+  grupo de 8 `down` quente em 0,31 ms (IQ4_XS), 0,21 ms (Q4_K) e 0,38 ms
+  (Q5_K), contra 0,80/0,65/0,84 ms em chamadas `mat_vec` separadas; gate/up de
+  16 em 0,75/0,25/0,83 ms. O kernel IQ4_XS segue o mais lento (~13 GMAC/s
+  contra ~38–49 de Q5_K/Q4_K), mas só 8 camadas o usam.
+- **Validação:** novos testes em `tests/projection_group.rs` (produtos com
+  entrada própria contra individuais, erro de forma e lista vazia),
+  `pool_tests.rs` (regra do spin), `tests/moe_speed.rs` (especialistas frios,
+  256 matrizes) e `tests/moe_layer_speed.rs`; geração greedy de 8 tokens
+  idêntica à versão anterior no GGUF real; `cargo fmt --check`, clippy com
+  `-D warnings` e `cargo test --workspace` passam.
+- Próximos candidatos: atenção (delta net, ~72 ms), `mix` (~32 ms), kernel
+  IQ4_XS e prefill em lote.
+
 **Regra de paridade adotada.** O dump do `llama-perplexity` guarda log-probs
 quantizadas em int8 com passo de escala, então ele serve para ordenar tokens,
 não para comparar valores ponto a ponto. Duas saídas contam como paridade se:

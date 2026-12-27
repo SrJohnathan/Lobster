@@ -72,8 +72,9 @@ e a quantização das ativações era escalar.
    ativo quando há F16C e o orçamento de memória permite. Opt-outs:
    `LOBSTER_Q8_0_INTEGER=0`, `LOBSTER_Q8_0_REPACK=0`, `LOBSTER_Q8_0_VNNI=0`.
 5. **Pool**: escalonamento guiado (chunks grandes no início, pequenos no fim),
-   spin padrão de 2 ms (`LOBSTER_POOL_SPIN_US=0` desliga), 128 chunks por
-   thread e teto de 512 grupos (`LOBSTER_POOL_CHUNKS`/`LOBSTER_POOL_CHUNK`).
+   spin adaptativo (2 ms só quando `threads * 4 <=` processadores lógicos;
+   `LOBSTER_POOL_SPIN_US` sobrepõe), 128 chunks por thread e teto de 512 grupos
+   (`LOBSTER_POOL_CHUNKS`/`LOBSTER_POOL_CHUNK`).
 
 ## Honestidade da comparação: build do llama.cpp
 

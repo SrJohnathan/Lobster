@@ -306,8 +306,10 @@ Plano, decisões e números: [docs/qwen4-moe.md](docs/qwen4-moe.md).
 - [x] Paridade: primeiro token greedy igual ao llama.cpp em 5 de 5 prompts;
   em 15 posições de um texto real, 14 com o mesmo top-1 e todas com o mesmo
   top-4.
-- [x] Benchmark comparado (i5-13400F, 4 threads, CPU): prefill 16 tokens
-  ~1,5 tok/s contra 21,8 do llama.cpp e decode ~1,5 contra 7,4 tok/s.
+- [x] Benchmark comparado (i5-13400F, 4 threads fixados, CPU): prefill 16
+  ~3,9 tok/s e decode ~4,6 tok/s contra 21,8/7,4 do llama.cpp. A MoE caiu de
+  ~163 para ~72 ms/token com o compartilhado fora do grupo misto, os `down`
+  agrupados (`mat_vec_many`) e o spin adaptativo do pool.
 - [ ] Template Qwen4 com bloco de raciocínio e ferramentas (hoje o `chat` usa
   o fallback ChatML).
 - [ ] Prefill em lote com atenções vetorizadas, kernels Q5_K/IQ4_XS
@@ -370,6 +372,18 @@ Plano, decisões e números: [docs/qwen4-moe.md](docs/qwen4-moe.md).
 - **Reuso do Core em áudio/imagem:** `lobster-core-tensor`, `lobster-core-quant`, `lobster-core-backend` e `lobster-core-cpu` não dependem de GGUF, Llama ou tokenizer; tensores, quantização, contrato de backend e kernels são genéricos. Porém o contrato atual é focado em transformer LLM (`rope`, `attention` com layout de KV cache `[n_kv, capacity, head_dim]`, `swiglu`, `embedding`); para difusão/áudio/imagem seriam necessárias operações novas (conv2d, GroupNorm/LayerNorm, upsampling, FFT/resample), dtypes/quantizações adicionais e talvez separar operações genéricas das específicas de transformer. Não há estabilidade de API nem FFI publicada; a separação de crates é intencional para permitir esse reuso, mas exigirá refatoração do contrato quando o caso concreto existir.
 
 ## Histórico
+
+- **2026-12-27 — Qwen4 MoE (grupo misto, downs agrupados, spin adaptativo):**
+  o gate/up dos especialistas rodava em um fio porque o especialista
+  compartilhado (Q8_0) entrava no mesmo `mat_vec_group` dos 16 roteados e um
+  grupo misto com Q8_0 cai no laço sequencial do backend CPU; o compartilhado
+  saiu para um grupo próprio. Os 8 `down` passaram a usar o novo
+  `Backend::mat_vec_many` (um despacho do pool com entrada por produto) e o
+  spin do pool virou adaptativo (2 ms só com `threads * 4 <=` lógicos). Com
+  4 threads fixados e prompt 16/gen 24, a mediana intercalada subiu de
+  2,76/3,31 para 3,91/4,55 tok/s (+42%/+37%) e a MoE caiu de ~163 para
+  ~72 ms/token; a geração greedy de 8 tokens ficou idêntica. Detalhes em
+  [docs/qwen4-moe.md](docs/qwen4-moe.md).
 
 - **2026-12-27 — Qwen4 35B-A3B (MoE, multi-shard):** o motor executa
   `general.architecture = "qwen4exp"` de dois shards em CPU, com

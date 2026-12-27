@@ -30,6 +30,22 @@ const CALLER_SPIN_DURATION: Duration = Duration::from_micros(100);
 /// Tempo de espera no condvar antes de reavaliar o estado.
 const PARK_TIMEOUT: Duration = Duration::from_millis(5);
 
+/// Espera ativa padrão quando `LOBSTER_POOL_SPIN_US` não está definido.
+///
+/// Girar compensa quando sobram CPUs ociosas entre os despachos (medido no
+/// Qwen4 em 4 threads: ~12% no prefill e ~20% no decode). Com muitas threads
+/// o spin rouba CPU dos trechos seriais e do próprio despacho (no mesmo host,
+/// 2 ms derrubam o decode de ~2,4 para ~1,2 tok/s em 6 threads e para ~0,35
+/// em 16), então a regra só gira quando ao menos 3/4 dos processadores
+/// lógicos ficam livres.
+fn default_spin(threads: usize, logical: usize) -> Duration {
+    if threads.saturating_mul(4) <= logical {
+        Duration::from_micros(2_000)
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// Tarefa copiável com ponteiro opaco para a closure do chamador.
 #[derive(Clone, Copy)]
 struct Job {
@@ -94,15 +110,17 @@ impl SpinPool {
     /// criada.
     pub(crate) fn new(threads: usize) -> Result<Self, BackendError> {
         let threads = threads.max(1);
+        let logical =
+            std::thread::available_parallelism().map_or(threads, std::num::NonZeroUsize::get);
         let inner = Arc::new(Inner {
-            // 2 ms de espera ativa cobre as pausas entre operações de um token
-            // e mantém os workers quentes; depois disso eles dormem no condvar.
+            // `LOBSTER_POOL_SPIN_US` sobrepõe o padrão adaptativo até 10 ms.
             spin_duration: std::env::var("LOBSTER_POOL_SPIN_US")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
-                .map_or(Duration::from_micros(2_000), |us| {
-                    Duration::from_micros(us.min(10_000))
-                }),
+                .map_or_else(
+                    || default_spin(threads, logical),
+                    |us| Duration::from_micros(us.min(10_000)),
+                ),
             profile: profile::Profile::from_env(threads),
             generation: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),

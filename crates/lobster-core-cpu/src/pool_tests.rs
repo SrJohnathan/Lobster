@@ -3,6 +3,16 @@ use std::sync::Barrier;
 use std::sync::atomic::AtomicUsize;
 
 #[test]
+fn spin_padrao_so_liga_com_cpus_ociosas() {
+    assert_eq!(default_spin(4, 16), Duration::from_micros(2_000));
+    assert_eq!(default_spin(2, 8), Duration::from_micros(2_000));
+    assert_eq!(default_spin(6, 16), Duration::ZERO);
+    assert_eq!(default_spin(16, 16), Duration::ZERO);
+    assert_eq!(default_spin(4, 8), Duration::ZERO);
+    assert_eq!(default_spin(1, 1), Duration::ZERO);
+}
+
+#[test]
 fn executa_em_todos_os_workers() {
     let pool = SpinPool::new(4).expect("pool");
     let counts: [AtomicUsize; 4] = std::array::from_fn(|_| AtomicUsize::new(0));

@@ -95,6 +95,23 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
+    /// Executa produtos matriz-vetor com uma entrada própria por produto.
+    ///
+    /// Cada item contém o peso, a entrada e a saída, com os contratos de
+    /// [`Self::mat_vec`]. Serve para agrupar projeções independentes (como os
+    /// especialistas `down` de um MoE) num único despacho do backend. A
+    /// implementação padrão executa os produtos em sequência. Retorna o
+    /// primeiro erro encontrado, podendo ter escrito saídas anteriores.
+    fn mat_vec_many(
+        &self,
+        products: &mut [(&Tensor, &Tensor, &mut Tensor)],
+    ) -> Result<(), BackendError> {
+        for (weight, input, output) in products {
+            self.mat_vec(weight, input, output)?;
+        }
+        Ok(())
+    }
+
     /// RMSNorm: `output[i] = input[i] * weight[i] / sqrt(mean(input^2) + epsilon)`.
     ///
     /// - `input`, `weight`, `output`: rank 1, mesma forma `[n]`;

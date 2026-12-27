@@ -50,6 +50,19 @@ impl Backend for CpuBackend {
         Ok(())
     }
 
+    fn mat_vec_many(
+        &self,
+        products: &mut [(&Tensor, &Tensor, &mut Tensor)],
+    ) -> Result<(), BackendError> {
+        if crate::projection_group::eligible_many(self, products) {
+            return crate::projection_group::execute_many(self, products);
+        }
+        for (weight, input, output) in products {
+            self.mat_vec(weight, input, output)?;
+        }
+        Ok(())
+    }
+
     fn mat_vec(
         &self,
         weight: &Tensor,
