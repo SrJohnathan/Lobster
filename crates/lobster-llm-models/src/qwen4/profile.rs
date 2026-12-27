@@ -150,6 +150,33 @@ pub(crate) fn finish_token() {
     );
 }
 
+/// Imprime o resumo médio por token de um lote e zera os contadores.
+///
+/// Chamado ao fim de cada chunk do prefill em lote; a média divide o tempo
+/// acumulado pelas seções pelo número de tokens do chunk.
+pub(crate) fn finish_batch(tokens: usize) {
+    if !enabled() || tokens == 0 {
+        return;
+    }
+    let total: u64 = NANOS.iter().map(|cell| cell.load(Ordering::Relaxed)).sum();
+    let first = TOKENS.fetch_add(tokens as u64, Ordering::Relaxed);
+    let divisor = tokens as f64;
+    let parts: Vec<String> = NAMES
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let nanos = NANOS[index].swap(0, Ordering::Relaxed);
+            format!("{name} {:.2}", nanos as f64 / 1e6 / divisor)
+        })
+        .collect();
+    eprintln!(
+        "lote {first}..{}: total {:.1} ms/token | {}",
+        first + tokens as u64,
+        total as f64 / 1e6 / divisor,
+        parts.join(" | ")
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

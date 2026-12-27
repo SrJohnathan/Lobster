@@ -127,6 +127,11 @@ impl Indexer {
         self.kpool
     }
 
+    /// Tamanho da consulta projetada (`n_heads * dim`).
+    pub(super) fn query_len(&self) -> usize {
+        self.n_heads * self.dim
+    }
+
     /// Grava a chave crua do token e, se o bloco fechar, a chave agrupada.
     ///
     /// A chave agrupada é a média das `kpool` chaves cruas do bloco, seguida
@@ -139,7 +144,20 @@ impl Indexer {
         cache: &mut QsaCache,
     ) -> Result<(), ModelError> {
         let raw = linear(backend, &self.k_proj, input, self.dim)?;
-        cache.write_raw_key(position, &raw)?;
+        self.record_key(position, &raw, cache)
+    }
+
+    /// Registra a chave crua já projetada do token e fecha o bloco se preciso.
+    ///
+    /// Usado pelo caminho em lote, que projeta `k_proj` com `mat_mul`; o
+    /// efeito no cache é o mesmo de [`Self::write_keys`].
+    pub(super) fn record_key(
+        &self,
+        position: usize,
+        raw: &[f32],
+        cache: &mut QsaCache,
+    ) -> Result<(), ModelError> {
+        cache.write_raw_key(position, raw)?;
         if (position + 1) % self.kpool != 0 {
             return Ok(());
         }
@@ -162,6 +180,32 @@ impl Indexer {
         cache.write_pooled(block, &normed)
     }
 
+    /// Projeta `k_proj` de um lote `[n_tokens, n_embd]` em ordem de linha.
+    pub(super) fn project_keys_batch(
+        &self,
+        backend: &dyn Backend,
+        input: &Tensor,
+        n_tokens: usize,
+    ) -> Result<Vec<f32>, ModelError> {
+        project_batch(backend, &self.k_proj, input, n_tokens, self.dim)
+    }
+
+    /// Projeta `q_proj` de um lote `[n_tokens, n_embd]` em ordem de linha.
+    pub(super) fn project_queries_batch(
+        &self,
+        backend: &dyn Backend,
+        input: &Tensor,
+        n_tokens: usize,
+    ) -> Result<Vec<f32>, ModelError> {
+        project_batch(
+            backend,
+            &self.q_proj,
+            input,
+            n_tokens,
+            self.n_heads * self.dim,
+        )
+    }
+
     /// Pontua os blocos completos e devolve as células selecionadas.
     ///
     /// Mantém os `top_k / compress_ratio` blocos de maior pontuação (empate
@@ -175,7 +219,26 @@ impl Indexer {
         cache: &QsaCache,
     ) -> Result<Vec<usize>, ModelError> {
         let mut query = linear(backend, &self.q_proj, input, self.n_heads * self.dim)?;
-        math::rms_norm_heads_in_place(&mut query, self.dim, &self.q_norm, self.rms_epsilon);
+        self.select_cells_from_query(&mut query, position, cache)
+    }
+
+    /// Seleciona células a partir da consulta já projetada.
+    ///
+    /// Aplica RMSNorm por cabeça e RoPE Neox na posição em `query`
+    /// (`[n_heads, dim]`) antes de pontuar os blocos; usado também pelo
+    /// caminho em lote.
+    pub(super) fn select_cells_from_query(
+        &self,
+        query: &mut [f32],
+        position: usize,
+        cache: &QsaCache,
+    ) -> Result<Vec<usize>, ModelError> {
+        if query.len() != self.n_heads * self.dim {
+            return Err(ModelError::InvalidConfig(
+                "consulta do indexador com dimensão inválida",
+            ));
+        }
+        math::rms_norm_heads_in_place(query, self.dim, &self.q_norm, self.rms_epsilon);
         for head in query.chunks_exact_mut(self.dim) {
             math::rope_neox(head, self.dim, self.rope_dim, position, self.theta);
         }
@@ -211,4 +274,20 @@ impl Indexer {
         cells.sort_unstable();
         Ok(cells)
     }
+}
+
+// Projeta `[rows, n_embd]` sobre um lote `[n_tokens, n_embd]` em ordem de linha.
+fn project_batch(
+    backend: &dyn Backend,
+    weight: &Tensor,
+    input: &Tensor,
+    n_tokens: usize,
+    rows: usize,
+) -> Result<Vec<f32>, ModelError> {
+    let mut output = Tensor::zeros_f32(Shape::new(vec![n_tokens, rows]))?;
+    backend.mat_mul(weight, input, &mut output)?;
+    let data = output.as_f32().ok_or(ModelError::InvalidConfig(
+        "projeção do indexador deve ser F32",
+    ))?;
+    Ok(data.to_vec())
 }

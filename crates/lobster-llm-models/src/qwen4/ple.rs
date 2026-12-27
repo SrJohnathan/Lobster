@@ -16,6 +16,7 @@ use super::config::{PleConfig, Qwen4Config};
 use super::math;
 use super::ple_cache::PleCache;
 
+mod batch;
 pub(crate) mod hash;
 mod load;
 mod steps;
@@ -211,6 +212,9 @@ impl PleLayer {
             return Err(ModelError::CacheMismatch);
         }
         let layer_cache = cache.ple_mut(self.layer)?;
+        if tokens.len() > 1 {
+            return self.forward_batch_impl(backend, hidden, tokens, layer_cache);
+        }
         let mut outputs = Vec::with_capacity(hidden.len());
         for (index, &token) in tokens.iter().enumerate() {
             let input = &hidden[index * stride..(index + 1) * stride];

@@ -711,6 +711,65 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
   atenção (delta net/QSA ~58 ms) e `mix` (~15 ms); Q4_K in-place e melhor uso
   de banda nos kernels de decode são as alavancas para passar o llama.cpp.
 
+**Resultado (parcial): prefill em lote no Qwen4.**
+
+- `forward_tokens_with` passou a processar o lote em chunks de
+  `LOBSTER_QWEN4_PREFILL_CHUNK` tokens (padrão 32; tokens restantes isolados
+  usam o caminho por token, preservando o decode bit a bit) e chama
+  `Qwen4Model::step_batch` (`qwen4/prefill.rs`), que atravessa o tronco com as
+  operações em lote:
+  - hyper-connections: `HcMixer::mix_batch` e `hc::combine_batch`
+    (`qwen4/hc/batch.rs`) fazem as projeções `down`/`up` com `mat_mul` e
+    mantêm norma agrupada, SiLU, gate e `combine` por token;
+  - delta net: `DeltaNetLayer::forward_batch` projeta `qkvz`, `beta/alpha` e a
+    saída com `mat_mul` (`qwen4/delta_net/batch.rs`); conv, normas, recorrência
+    e norma com gate continuam por token, na ordem do lote;
+  - PLE: `PleLayer::forward_batch` (`qwen4/ple/batch.rs`) usa `embedding_batch`
+    e `mat_mul` em `key`/`value`;
+  - QSA: `QsaLayer::forward_batch` (`qwen4/qsa/batch.rs`) usa `mat_mul` em
+    Q/K/V, nas projeções do indexador e na saída; indexação e atenção seguem
+    por token;
+  - MoE: `MoeLayer::forward_batch` (`moe/batch.rs`, `MoeBatchScratch`) roda o
+    roteador e o especialista compartilhado com `mat_mul` e agrupa os tokens
+    por especialista escolhido, rodando `gate`/`up`/`down` com `mat_mul` sobre
+    o grupo e somando a saída ponderada nas linhas dos tokens;
+  - perfil: `profile::finish_batch` imprime a média por token do chunk.
+- **Desempenho (2 rodadas intercaladas, prompt 16/gen 24, 4 threads fixados):**
+  Lobster prefill `11,71` tok/s (11,23–12,19) contra llama.cpp `12,51`
+  (12,32–12,70) — ~94% do llama.cpp, contra ~57% antes (~1,67× de ganho);
+  decode `5,86` (5,24–6,48) contra `6,71` (6,51–6,91), com a rodada 1 do
+  Lobster ruidosa (o empate de decode da etapa anterior segue dentro do ruído).
+- **Perfil do chunk (16 tokens, média por token):** `mix` 6,1 ms, atenção
+  9,6 ms, MoE 65,0 ms (roteador 0,56, gate/up 38,3, down 24,6, compartilhado
+  0,71), PLE 0,28 ms, cabeça 0,03 ms; os temporizadores aninhados (qkv, index,
+  acore, moe*) aparecem também no total impresso. No decode os mesmos campos
+  são: `mix` ~16, atenção ~61, MoE ~48. A atenção em lote caiu ~5× porque as
+  projeções das 30 camadas delta net e das 10 QSA deixaram de reler ~500 MB de
+  pesos por token; o `mix` caiu ~2,5× pelo mesmo motivo.
+- **Próxima etapa (MoE em lote):** o MoE em lote está *mais lento por token*
+  que o decode (65 contra ~48 ms) apesar de agrupar 128 atribuições em ~35
+  grupos por camada (medido: k=1 em ~15 grupos, máximo 12–16). O motivo é o
+  tipo dos especialistas: `gate`/`up` das camadas 0–7 e 32–39 são `IQ4_XS` e
+  `down` das camadas 0–31 é `Q5_K`, formatos que `ops_quant_batch_fill::
+  for_each_row_chunk` não cobre com o kernel de 4 tokens (`q4_k_q8_k_group4`/
+  `q6_k_q8_k_group4` só valem para Q4_K/Q6_K); nesses formatos o `mat_mul`
+  cai em `dot_row_with` por token, relendo cada linha do peso `k` vezes e
+  perdendo o ganho do agrupamento, além do custo de despacho por grupo. A
+  alavanca seguinte é um kernel de múltiplos tokens para `Q5_K` e `IQ4_XS` ×
+  `Q8_K` no `mat_mul` (ou juntar os grupos de k=1 em um `mat_vec_many`), que
+  deve derrubar o MoE do prefill para perto do decode ou menos. Depois vêm o
+  núcleo da atenção (delta net/QSA por token), o `mix` (~6 ms) e um teste real
+  opt-in comparando o lote com o passo por token no modelo real.
+- **Testes novos:** `qwen4/tests/hc_batch.rs`, `qwen4/tests/qsa_batch.rs` e
+  `moe/tests/batch.rs` (lote contra por token nas três injeções HC, QSA denso e
+  indexado em pedaços, MoE com e sem compartilhado, inclusive lote de 1 token e
+  rejeições); os testes existentes de delta net e PLE em lote cobrem os novos
+  caminhos, e `tests/qwen4_model.rs` continua com igualdade exata entre lote e
+  token a token no GGUF sintético.
+- **Validação:** `cargo fmt --all --check`, clippy com `-D warnings`,
+  `cargo test --workspace` (98 binários de teste ok) e
+  `cargo check --workspace --target aarch64-linux-android` passam.
+
 **Regra de paridade adotada.** O dump do `llama-perplexity` guarda log-probs
 quantizadas em int8 com passo de escala, então ele serve para ordenar tokens,
 não para comparar valores ponto a ponto. Duas saídas contam como paridade se:

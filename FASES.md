@@ -388,6 +388,24 @@ Plano, decisões e números: [docs/qwen4-moe.md](docs/qwen4-moe.md).
   `-D warnings`, `cargo test --workspace` e check Android passam. Detalhes em
   [docs/qwen4-moe.md](docs/qwen4-moe.md).
 
+- **2026-12-27 — Qwen4 prefill em lote (chunks com `mat_mul`):**
+  `forward_tokens_with` processa o lote em chunks de
+  `LOBSTER_QWEN4_PREFILL_CHUNK` (padrão 32) por `qwen4/prefill.rs`, com
+  operações em lote para HC (`mix_batch`/`combine_batch`), delta net
+  (projeções `mat_mul`), PLE (`embedding_batch` + `mat_mul`), QSA (Q/K/V,
+  indexador e saída em `mat_mul`) e MoE (roteador + compartilhado em `mat_mul`
+  e tokens agrupados por especialista). Mediana intercalada (2 rodadas, prompt
+  16/gen 24, 4 threads fixados): prefill 11,71 tok/s (11,23–12,19) contra 12,51
+  do llama.cpp (~94%, contra ~57% antes, ~1,67× de ganho); decode 5,86 contra
+  6,71 (ruidoso). Perfil do chunk por token: mix 6,1, atenção 9,6, MoE 65,0
+  (gate/up 38,3, down 24,6). Próxima etapa: o MoE em lote ainda perde para o
+  decode porque `gate`/`up` das camadas 0–7/32–39 são IQ4_XS e `down` 0–31 é
+  Q5_K, formatos sem kernel de 4 tokens no `mat_mul` (caem em `dot_row_with`
+  por token). Testes novos em `qwen4/tests/hc_batch.rs`,
+  `qwen4/tests/qsa_batch.rs` e `moe/tests/batch.rs`; fmt, clippy
+  `-D warnings`, `cargo test --workspace` (98 binários ok) e check Android
+  passam. Detalhes em [docs/qwen4-moe.md](docs/qwen4-moe.md).
+
 - **2026-12-27 — Qwen4 MoE (grupo misto, downs agrupados, spin adaptativo):**
   o gate/up dos especialistas rodava em um fio porque o especialista
   compartilhado (Q8_0) entrava no mesmo `mat_vec_group` dos 16 roteados e um

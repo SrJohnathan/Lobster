@@ -12,17 +12,17 @@ use super::scratch::MoeScratch;
 
 /// Camada MoE de um bloco: roteador, especialistas roteados e compartilhado.
 pub struct MoeLayer {
-    n_embd: usize,
-    n_expert: usize,
-    n_expert_used: usize,
-    n_ff: usize,
-    shared_ff: Option<usize>,
-    weight_scale: f32,
-    router: Tensor,
-    gate_exps: ExpertStack,
-    up_exps: ExpertStack,
-    down_exps: ExpertStack,
-    shared: Option<SharedExpert>,
+    pub(super) n_embd: usize,
+    pub(super) n_expert: usize,
+    pub(super) n_expert_used: usize,
+    pub(super) n_ff: usize,
+    pub(super) shared_ff: Option<usize>,
+    pub(super) weight_scale: f32,
+    pub(super) router: Tensor,
+    pub(super) gate_exps: ExpertStack,
+    pub(super) up_exps: ExpertStack,
+    pub(super) down_exps: ExpertStack,
+    pub(super) shared: Option<SharedExpert>,
 }
 
 impl MoeLayer {

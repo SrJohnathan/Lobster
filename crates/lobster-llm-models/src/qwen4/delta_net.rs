@@ -13,6 +13,7 @@ use super::cache::Qwen4Cache;
 use super::delta_cache::DeltaCache;
 use super::math;
 
+mod batch;
 mod load;
 mod steps;
 
@@ -179,6 +180,9 @@ impl DeltaNetLayer {
             return Err(ModelError::CacheMismatch);
         }
         let layer_cache = cache.delta_mut(self.layer)?;
+        if n_tokens > 1 {
+            return self.forward_batch_impl(backend, tokens, n_tokens, layer_cache);
+        }
         let mut outputs = Vec::with_capacity(n_tokens * self.n_embd);
         for token in 0..n_tokens {
             let input = &tokens[token * self.n_embd..(token + 1) * self.n_embd];
@@ -223,14 +227,44 @@ impl DeltaNetLayer {
                 linear(backend, alpha, &input_tensor, self.n_v_heads)?,
             ),
         };
-        let mut conv_out = vec![0.0f32; self.channels];
+        let mut recurrent = vec![0.0f32; self.value_dim];
         let (history, state) = layer_cache.parts_mut();
+        self.token_step(
+            history,
+            state,
+            &qkv,
+            &z,
+            &beta_raw,
+            &alpha_raw,
+            &mut recurrent,
+        );
+        let gated = Tensor::from_f32(Shape::new(vec![self.value_dim]), recurrent)?;
+        linear(backend, &self.output, &gated, self.n_embd)
+    }
+
+    // Aplica conv causal, normas, recorrência e norma com gate a um token.
+    //
+    // `qkv` tem `channels` valores, `z`/`out` têm `value_dim`, `beta_raw` e
+    // `alpha_raw` têm `n_v_heads`; atualiza `history`/`state` e escreve a
+    // saída já com a norma com gate em `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn token_step(
+        &self,
+        history: &mut [f32],
+        state: &mut [f32],
+        qkv: &[f32],
+        z: &[f32],
+        beta_raw: &[f32],
+        alpha_raw: &[f32],
+        out: &mut [f32],
+    ) {
+        let mut conv_out = vec![0.0f32; self.channels];
         steps::conv_step(
             history,
             self.channels,
             self.conv_kernel,
             &self.conv1d,
-            &qkv,
+            qkv,
             &mut conv_out,
         );
         let mut q = conv_out[..self.key_dim].to_vec();
@@ -245,7 +279,6 @@ impl DeltaNetLayer {
             beta[head] = math::sigmoid(beta_raw[head]);
             gate[head] = steps::softplus(alpha_raw[head] + self.dt[head]) * self.ssm_a[head];
         }
-        let mut recurrent = vec![0.0f32; self.value_dim];
         steps::delta_recurrence(
             state,
             &q,
@@ -255,17 +288,9 @@ impl DeltaNetLayer {
             &beta,
             self.n_k_heads,
             self.head_dim,
-            &mut recurrent,
+            out,
         );
-        steps::gated_norm_heads(
-            &mut recurrent,
-            &z,
-            &self.norm,
-            self.head_dim,
-            self.rms_epsilon,
-        );
-        let gated = Tensor::from_f32(Shape::new(vec![self.value_dim]), recurrent)?;
-        linear(backend, &self.output, &gated, self.n_embd)
+        steps::gated_norm_heads(out, z, &self.norm, self.head_dim, self.rms_epsilon);
     }
 
     // Dimensões do cache esperadas por esta camada.

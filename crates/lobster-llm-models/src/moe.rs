@@ -10,11 +10,14 @@
 //! sem cópia dos bytes do mmap. O especialista compartilhado é uma FFN SiLU
 //! densa com gate sigmoide `sigmoid(x · ffn_gate_inp_shexp)`.
 
+mod batch;
+mod batch_scratch;
 mod experts;
 mod layer;
 mod routing;
 mod scratch;
 
+pub use batch_scratch::MoeBatchScratch;
 pub use experts::{ExpertStack, SharedExpert};
 pub use layer::MoeLayer;
 pub use scratch::MoeScratch;

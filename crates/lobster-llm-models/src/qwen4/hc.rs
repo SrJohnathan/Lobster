@@ -7,7 +7,9 @@ use crate::error::ModelError;
 
 use super::math;
 
+mod batch;
 mod scratch;
+pub(crate) use batch::{HcBatchScratch, combine_batch};
 pub(crate) use scratch::HcScratch;
 
 /// Forma como a injeção das hyper-connections vem no arquivo.

@@ -14,6 +14,7 @@ use super::cache::Qwen4Cache;
 use super::math;
 
 mod attention;
+mod batch;
 mod indexer;
 mod load;
 
@@ -116,6 +117,39 @@ impl QsaLayer {
         cache: &mut Qwen4Cache,
     ) -> Result<Vec<f32>, ModelError> {
         self.forward_impl(backend, input, cache, false)
+    }
+
+    /// Executa um lote de tokens em sequência na camada QSA com o indexador.
+    ///
+    /// `inputs` tem `n_tokens * n_embd` valores F32 em ordem; o resultado tem
+    /// a mesma forma e equivale a repetir [`Self::forward_token`] avançando o
+    /// cache entre os tokens. O cache **não** avança sozinho (use
+    /// [`Qwen4Cache::advance_by`]). Erros: lote vazio ou forma inválida,
+    /// capacidade insuficiente, cache incompatível ou erro do backend.
+    pub fn forward_batch(
+        &self,
+        backend: &dyn Backend,
+        inputs: &[f32],
+        cache: &mut Qwen4Cache,
+    ) -> Result<Vec<f32>, ModelError> {
+        if inputs.is_empty() || inputs.len() % self.n_embd != 0 {
+            return Err(ModelError::InvalidConfig("lote QSA com dimensão inválida"));
+        }
+        self.forward_batch_impl(backend, inputs, cache, true)
+    }
+
+    // Variante densa do lote, sem o indexador (usada pelos testes).
+    #[cfg(test)]
+    pub(crate) fn forward_dense_batch(
+        &self,
+        backend: &dyn Backend,
+        inputs: &[f32],
+        cache: &mut Qwen4Cache,
+    ) -> Result<Vec<f32>, ModelError> {
+        if inputs.is_empty() || inputs.len() % self.n_embd != 0 {
+            return Err(ModelError::InvalidConfig("lote QSA com dimensão inválida"));
+        }
+        self.forward_batch_impl(backend, inputs, cache, false)
     }
 
     // Corpo comum dos forwards por token.

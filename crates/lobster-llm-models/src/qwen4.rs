@@ -15,6 +15,7 @@ mod math;
 mod model;
 mod ple;
 mod ple_cache;
+mod prefill;
 pub(crate) mod profile;
 mod qsa;
 mod qsa_cache;

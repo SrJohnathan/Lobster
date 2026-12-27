@@ -58,13 +58,15 @@ impl Qwen4Model {
         self.step(backend, token, cache, workspace)
     }
 
-    /// Executa um lote de tokens em sequência e devolve o estado oculto de
-    /// todos eles (`n_tokens * n_embd`, na ordem de entrada).
+    /// Executa um lote de tokens e devolve o estado oculto de todos eles
+    /// (`n_tokens * n_embd`, na ordem de entrada).
     ///
-    /// O caminho é sequencial (um token por vez) e avança o cache ao fim de
-    /// cada token, como o decode incremental. Um erro no meio do lote deixa o
-    /// cache com os tokens já processados; use [`super::Qwen4Cache::reset`]
-    /// antes de recomeçar.
+    /// O lote é processado em chunks de até `LOBSTER_QWEN4_PREFILL_CHUNK`
+    /// tokens (padrão 32) com as operações em lote (`mat_mul`); tokens
+    /// restantes isolados usam o caminho por token. O cache avança ao fim de
+    /// cada chunk/token, como o decode incremental. Um erro no meio do lote
+    /// deixa o cache com os tokens já processados; use
+    /// [`super::Qwen4Cache::reset`] antes de recomeçar.
     ///
     /// # Errors
     ///
@@ -108,11 +110,18 @@ impl Qwen4Model {
             .checked_add(tokens.len())
             .filter(|&end| end <= capacity)
             .ok_or(ModelError::ContextLengthExceeded { capacity })?;
+        let chunk = super::prefill::prefill_chunk();
         let mut outputs = Vec::with_capacity(tokens.len() * self.config().n_embd);
-        for &token in tokens {
-            self.step(backend, token, cache, workspace)?;
-            outputs.extend_from_slice(workspace.hidden());
-            cache.advance()?;
+        for part in tokens.chunks(chunk) {
+            if part.len() == 1 {
+                self.step(backend, part[0], cache, workspace)?;
+                outputs.extend_from_slice(workspace.hidden());
+                cache.advance()?;
+            } else {
+                let hidden = self.step_batch(backend, part, cache)?;
+                outputs.extend_from_slice(&hidden);
+                cache.advance_by(part.len())?;
+            }
         }
         debug_assert_eq!(cache.len(), end);
         Ok(outputs)
