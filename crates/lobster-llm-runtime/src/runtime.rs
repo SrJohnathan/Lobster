@@ -4,7 +4,7 @@ use std::path::Path;
 
 use lobster_core_backend::Backend;
 use lobster_core_tensor::{Shape, Tensor};
-use lobster_llm_gguf::GgufFile;
+use lobster_llm_gguf::{GgufFile, GgufSet};
 use lobster_llm_models::{Architecture, LlamaConfig, ModelError};
 use lobster_llm_vision::{Gemma4Vision, LlavaVision};
 
@@ -51,8 +51,8 @@ impl Runtime {
     /// Retorna erro de leitura GGUF, modelo inválido ou falha ao criar o pool
     /// de threads.
     pub fn open_with_threads(path: impl AsRef<Path>, threads: usize) -> Result<Self, RuntimeError> {
-        let gguf = GgufFile::open(path)?;
-        Self::from_gguf_with_threads(&gguf, threads)
+        let set = GgufSet::open(path)?;
+        Self::from_gguf_set_with_threads(&set, threads)
     }
 
     /// Abre um arquivo GGUF e seleciona explicitamente o backend.
@@ -68,8 +68,48 @@ impl Runtime {
         backend: BackendKind,
         threads: usize,
     ) -> Result<Self, RuntimeError> {
-        let gguf = GgufFile::open(path)?;
-        Self::from_gguf_with_backend(&gguf, backend, threads)
+        let set = GgufSet::open(path)?;
+        Self::from_gguf_set_with_backend(&set, backend, threads)
+    }
+
+    /// Carrega o modelo a partir de um conjunto de shards com backend CPU em 1 thread.
+    ///
+    /// Aceita arquivo único ou conjunto dividido, inclusive o Qwen4 de dois
+    /// shards.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de arquitetura não suportada, metadados ou tensores
+    /// inválidos, ou tipos não suportados.
+    pub fn from_gguf_set(set: &GgufSet) -> Result<Self, RuntimeError> {
+        Self::from_gguf_set_with_threads(set, 1)
+    }
+
+    /// Carrega o modelo a partir de um conjunto de shards com o número de threads.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de arquitetura não suportada, modelo inválido ou falha ao
+    /// criar o pool de threads.
+    pub fn from_gguf_set_with_threads(set: &GgufSet, threads: usize) -> Result<Self, RuntimeError> {
+        Self::from_gguf_set_with_backend(set, BackendKind::Cpu, threads)
+    }
+
+    /// Carrega o modelo a partir de um conjunto de shards com backend explícito.
+    ///
+    /// `threads` só se aplica ao backend CPU; para Vulkan e WGPU é ignorado.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de arquitetura não suportada, modelo inválido, pool de
+    /// threads inválido ou falha ao inicializar o backend GPU escolhido.
+    pub fn from_gguf_set_with_backend(
+        set: &GgufSet,
+        backend: BackendKind,
+        threads: usize,
+    ) -> Result<Self, RuntimeError> {
+        let model = Model::load(set)?;
+        Self::build(model, backend, threads)
     }
 
     /// Carrega o modelo a partir de um GGUF já aberto com backend CPU em 1 thread.
@@ -106,7 +146,12 @@ impl Runtime {
         backend: BackendKind,
         threads: usize,
     ) -> Result<Self, RuntimeError> {
-        let model = Model::load(gguf)?;
+        let model = Model::load_file(gguf)?;
+        Self::build(model, backend, threads)
+    }
+
+    // Selecione o backend, pré-carrega os pesos e monta o runtime.
+    fn build(model: Model, backend: BackendKind, threads: usize) -> Result<Self, RuntimeError> {
         let selected = create_backend(backend, threads)?;
         model.preload(selected.as_ref())?;
         // O WGPU compila/aciona pipelines sob demanda no primeiro uso; um

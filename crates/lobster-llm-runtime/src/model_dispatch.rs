@@ -2,26 +2,41 @@
 
 use lobster_core_backend::Backend;
 use lobster_core_tensor::Tensor;
-use lobster_llm_gguf::GgufFile;
+use lobster_llm_gguf::{GgufFile, GgufSet};
+use lobster_llm_models::qwen4::{Qwen4Cache, Qwen4Model};
 use lobster_llm_models::{Gemma4Cache, Gemma4Model, KvCache, LlamaConfig, LlamaModel, ModelError};
 
 pub(crate) enum Model {
     Llama(Box<LlamaModel>),
     Gemma4(Box<Gemma4Model>),
+    Qwen4(Box<Qwen4Model>),
 }
 
 pub(crate) enum Cache {
     Llama(Box<KvCache>),
     Gemma4(Box<Gemma4Cache>),
+    Qwen4(Box<Qwen4Cache>),
 }
 
 impl Model {
-    // A arquitetura declarada no GGUF determina o carregador.
-    pub(crate) fn load(gguf: &GgufFile) -> Result<Self, ModelError> {
-        if gguf.metadata().get_str("general.architecture") == Some("gemma4") {
-            Ok(Self::Gemma4(Box::new(Gemma4Model::from_gguf(gguf)?)))
+    // A arquitetura declarada no GGUF determina o carregador; o conjunto cobre
+    // tanto um arquivo único quanto os shards do Qwen4.
+    pub(crate) fn load(set: &GgufSet) -> Result<Self, ModelError> {
+        if set.metadata().get_str("general.architecture") == Some("qwen4exp") {
+            Ok(Self::Qwen4(Box::new(Qwen4Model::from_gguf(set)?)))
         } else {
-            Ok(Self::Llama(Box::new(LlamaModel::from_gguf(gguf)?)))
+            Self::load_file(set.primary())
+        }
+    }
+
+    // Carregador para um GGUF único (Llama ou Gemma 4).
+    pub(crate) fn load_file(gguf: &GgufFile) -> Result<Self, ModelError> {
+        match gguf.metadata().get_str("general.architecture") {
+            Some("gemma4") => Ok(Self::Gemma4(Box::new(Gemma4Model::from_gguf(gguf)?))),
+            Some("qwen4exp") => Err(ModelError::InvalidConfig(
+                "Qwen4 exige o conjunto de shards; abra o modelo pelo caminho",
+            )),
+            _ => Ok(Self::Llama(Box::new(LlamaModel::from_gguf(gguf)?))),
         }
     }
 
@@ -29,14 +44,17 @@ impl Model {
         match self {
             Self::Llama(model) => model.config(),
             Self::Gemma4(model) => model.config().summary(),
+            Self::Qwen4(model) => model.summary(),
         }
     }
 
-    // Ambos os caminhos pré-carregam os pesos lineares no backend escolhido.
+    // Llama e Gemma 4 pré-carregam os pesos lineares; o Qwen4 lê os
+    // especialistas sob demanda e não tem etapa de pré-carga.
     pub(crate) fn preload(&self, backend: &dyn Backend) -> Result<(), ModelError> {
         match self {
             Self::Llama(model) => model.preload_weights(backend),
             Self::Gemma4(model) => model.preload_weights(backend),
+            Self::Qwen4(_) => Ok(()),
         }
     }
 
@@ -44,6 +62,10 @@ impl Model {
         match self {
             Self::Llama(model) => Ok(Cache::Llama(Box::new(model.new_cache(capacity)?))),
             Self::Gemma4(model) => Ok(Cache::Gemma4(Box::new(model.new_cache(capacity)?))),
+            Self::Qwen4(model) => Ok(Cache::Qwen4(Box::new(Qwen4Cache::new(
+                model.config(),
+                capacity,
+            )?))),
         }
     }
 
@@ -60,6 +82,27 @@ impl Model {
             }
             (Self::Gemma4(model), Cache::Gemma4(cache)) => {
                 model.forward(backend, tokens, cache, logits)
+            }
+            (Self::Qwen4(model), Cache::Qwen4(cache)) => {
+                // O Qwen4 devolve o oculto de cada token; os logits saem do
+                // último deles.
+                let hidden = model.forward_tokens(backend, tokens, cache)?;
+                let n_embd = model.config().n_embd;
+                let last = hidden
+                    .len()
+                    .checked_sub(n_embd)
+                    .ok_or(ModelError::InvalidConfig("forward Qwen4 sem tokens"))?;
+                let values = model.logits(backend, &hidden[last..])?;
+                let data = logits
+                    .as_f32_mut()
+                    .ok_or(ModelError::InvalidConfig("logits devem ser F32"))?;
+                if data.len() != values.len() {
+                    return Err(ModelError::InvalidConfig(
+                        "buffer de logits com vocabulário divergente",
+                    ));
+                }
+                data.copy_from_slice(&values);
+                Ok(())
             }
             _ => Err(ModelError::CacheMismatch),
         }
@@ -79,6 +122,9 @@ impl Model {
             (Self::Gemma4(model), Cache::Gemma4(cache)) => {
                 model.forward_embeddings(backend, embeddings, cache, logits)
             }
+            (Self::Qwen4(_), _) => Err(ModelError::InvalidConfig(
+                "embeddings externos ainda não suportados no Qwen4",
+            )),
             _ => Err(ModelError::InvalidConfig(
                 "embeddings externos ainda não suportados no Gemma 4",
             )),
@@ -91,6 +137,7 @@ impl Cache {
         match self {
             Self::Llama(c) => c.len(),
             Self::Gemma4(c) => c.len(),
+            Self::Qwen4(c) => c.len(),
         }
     }
 
@@ -98,6 +145,7 @@ impl Cache {
         match self {
             Self::Llama(c) => c.capacity(),
             Self::Gemma4(c) => c.capacity(),
+            Self::Qwen4(c) => c.capacity(),
         }
     }
 
@@ -105,6 +153,7 @@ impl Cache {
         match self {
             Self::Llama(c) => c.reset(),
             Self::Gemma4(c) => c.reset(),
+            Self::Qwen4(c) => c.reset(),
         }
     }
 }

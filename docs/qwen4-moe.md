@@ -466,10 +466,28 @@ documento/FASES quando aplicável. Testes com o GGUF real ficam opt-in
 - Testes: `tests/qwen4_model.rs` (carga do tronco com MoE, lote igual a token a
   token, reset, workspace, erros de vocabulário/lote/capacidade) e o teste real
   opt-in passou com dois tokens e logits no GGUF de dois shards (14 s).
-- Pendente nesta fase: `model_dispatch`, `Runtime::open` com `GgufSet`,
-  tokenizer `qwen4`/`qwen35` com `ignore_merges`, template fallback, template
-  de chat e comandos do CLI; paridade de texto com o llama.cpp é o critério de
-  conclusão.
+- **Runtime e CLI ligados.** `Architecture::Qwen4` e `Qwen4Config::summary()`
+  expõem o resumo comum; `model_dispatch` ganhou `Model::Qwen4` e
+  `Cache::Qwen4` (o forward grava os logits do último token); `Runtime::open*`
+  abre por `GgufSet` (`from_gguf_set*`) e aceita arquivo único ou shards;
+  `generate`, `chat` e o servidor abrem o conjunto e leem o tokenizer do
+  primeiro shard. `Qwen4Model::from_gguf` não usa pré-carga; embeddings
+  externos (visão) não são suportados no Qwen4.
+- **Tokenizer `qwen4`/`qwen35`.** `parse_pre` aceita `qwen35` e `qwen4`
+  (este com `ignore_merges`, como o llama.cpp) e `PreTokenizer::Qwen35` porta
+  o `unicode_split_qwen35` (letras com `\p{M}`, dígitos separados, pontuação
+  sem marcas, contrações sem caixa); testes unitários em `pretok.rs` para
+  marcas combinantes, dígitos, espaços, pontuação e contrações.
+- **Execução real:** `lobster generate` no primeiro shard com
+  `--prompt "The capital of France is" --max 4 --context 64 --threads 8`
+  gerou `" Paris. The Eiff"`; `lobster chat` roda e responde, mas o fallback
+  ChatML não reproduz o bloco ` thinking` do template Qwen4, então as
+  respostas saem sem o bloco de raciocínio do template real. `inspect` já
+  funcionava no primeiro shard.
+- Pendente nesta fase: template Qwen4 completo (bloco de raciocínio, tools),
+  prefill em chunks com atenções vetorizadas, paridade de texto greedy com o
+  llama.cpp (critério de conclusão, também base da B6) e testes automatizados
+  do dispatch sem depender do GGUF real.
 
 ### Fase B6 — Paridade, benchmark e desempenho (contínuo)
 

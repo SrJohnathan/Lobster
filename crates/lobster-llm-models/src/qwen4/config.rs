@@ -2,7 +2,7 @@
 
 use lobster_llm_gguf::GgufSet;
 
-use crate::config::{optional_f32, optional_u32, required_u32};
+use crate::config::{Architecture, LlamaConfig, optional_f32, optional_u32, required_u32};
 use crate::error::ModelError;
 
 mod validate;
@@ -244,6 +244,30 @@ impl Qwen4Config {
             indexer_top_k,
             ple,
         })
+    }
+
+    /// Resumo da configuração no formato comum [`LlamaConfig`].
+    ///
+    /// Runtime, CLI e servidor leem dimensões por esse resumo; os campos
+    /// específicos do `qwen4exp` continuam disponíveis neste tipo. O `n_ffn`
+    /// do resumo é a largura do especialista compartilhado, a única FFN densa
+    /// do bloco.
+    #[must_use]
+    pub fn summary(&self) -> LlamaConfig {
+        LlamaConfig {
+            architecture: Architecture::Qwen4,
+            n_vocab: self.n_vocab,
+            n_embd: self.n_embd,
+            n_layers: self.n_layers,
+            n_heads: self.n_heads,
+            n_kv_heads: self.n_kv_heads,
+            head_dim: self.head_dim,
+            n_ffn: self.expert_shared_ff,
+            context_length: self.context_length,
+            rms_epsilon: self.rms_epsilon,
+            rope_theta: self.rope_theta,
+            rope_dim: self.rope_dim,
+        }
     }
 
     /// Indica se a camada é uma atenção linear (delta net).

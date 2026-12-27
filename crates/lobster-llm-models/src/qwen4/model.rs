@@ -4,6 +4,7 @@ use lobster_core_backend::Backend;
 use lobster_core_tensor::{Shape, Tensor};
 use lobster_llm_gguf::GgufSet;
 
+use crate::config::LlamaConfig;
 use crate::error::ModelError;
 
 use super::config::Qwen4Config;
@@ -17,6 +18,8 @@ use super::weights::Qwen4Weights;
 pub struct Qwen4Model {
     pub(super) config: Qwen4Config,
     pub(super) weights: Qwen4Weights,
+    /// Resumo no formato comum, usado por runtime, CLI e servidor.
+    summary: LlamaConfig,
 }
 
 impl std::fmt::Debug for Qwen4Model {
@@ -37,13 +40,24 @@ impl Qwen4Model {
     pub fn from_gguf(set: &GgufSet) -> Result<Self, ModelError> {
         let config = Qwen4Config::from_gguf(set)?;
         let weights = Qwen4Weights::load(set, &config)?;
-        Ok(Self { config, weights })
+        let summary = config.summary();
+        Ok(Self {
+            config,
+            weights,
+            summary,
+        })
     }
 
     /// Configuração validada do modelo.
     #[must_use]
     pub fn config(&self) -> &Qwen4Config {
         &self.config
+    }
+
+    /// Resumo da configuração no formato comum [`LlamaConfig`].
+    #[must_use]
+    pub fn summary(&self) -> &LlamaConfig {
+        &self.summary
     }
 
     /// Calcula os logits `[n_vocab]` a partir de um estado oculto F32.

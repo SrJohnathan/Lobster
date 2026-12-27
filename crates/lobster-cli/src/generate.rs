@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use lobster_llm_gguf::GgufFile;
+use lobster_llm_gguf::GgufSet;
 use lobster_llm_runtime::{BackendKind, GenerationConfig, Runtime, SamplingParams, StopSequences};
 use lobster_llm_tokenizer::Tokenizer;
 
@@ -138,9 +138,9 @@ pub fn parse(args: &[String]) -> Result<GenerateOptions, String> {
 /// ou execução.
 pub fn run(options: &GenerateOptions) -> Result<(), String> {
     options.validate()?;
-    let gguf = GgufFile::open(&options.path).map_err(|err| err.to_string())?;
-    let tokenizer = Tokenizer::from_gguf(&gguf).map_err(|err| err.to_string())?;
-    let runtime = Runtime::from_gguf_with_backend(&gguf, options.backend, options.threads)
+    let set = GgufSet::open(&options.path).map_err(|err| err.to_string())?;
+    let tokenizer = Tokenizer::from_gguf(set.primary()).map_err(|err| err.to_string())?;
+    let runtime = Runtime::from_gguf_set_with_backend(&set, options.backend, options.threads)
         .map_err(|err| err.to_string())?;
 
     let vision = crate::generate_vision::VisionPrompt::prepare(options, &tokenizer)?;

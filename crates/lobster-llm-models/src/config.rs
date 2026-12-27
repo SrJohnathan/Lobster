@@ -14,6 +14,8 @@ pub enum Architecture {
     Qwen2,
     /// Gemma 4 denso, com atenção local e global.
     Gemma4,
+    /// Qwen4 (`qwen4exp`): hyper-connections, QSA, delta net, PLE e MoE.
+    Qwen4,
 }
 
 impl Architecture {
@@ -24,6 +26,7 @@ impl Architecture {
             Self::Llama => "llama",
             Self::Qwen2 => "qwen2",
             Self::Gemma4 => "gemma4",
+            Self::Qwen4 => "qwen4exp",
         }
     }
 
@@ -32,7 +35,7 @@ impl Architecture {
     pub fn rope_type(self) -> RopeType {
         match self {
             Self::Llama => RopeType::Normal,
-            Self::Qwen2 | Self::Gemma4 => RopeType::Neox,
+            Self::Qwen2 | Self::Gemma4 | Self::Qwen4 => RopeType::Neox,
         }
     }
 
@@ -108,7 +111,7 @@ impl LlamaConfig {
             optional_f32(metadata, keys.rope_freq_base)?.unwrap_or(match architecture {
                 Architecture::Llama => 10_000.0,
                 Architecture::Qwen2 => 1_000_000.0,
-                Architecture::Gemma4 => 1_000_000.0,
+                Architecture::Gemma4 | Architecture::Qwen4 => 1_000_000.0,
             });
 
         if n_embd == 0 || n_layers == 0 || n_heads == 0 || n_kv_heads == 0 || n_ffn == 0 {
@@ -258,6 +261,21 @@ impl Keys {
                 rope_dim: "gemma4.rope.dimension_count",
                 key_length: "gemma4.attention.key_length",
                 value_length: "gemma4.attention.value_length",
+            },
+            // `qwen4exp` tem configuração própria (`Qwen4Config`); as chaves
+            // abaixo existem só para manter o mapeamento completo.
+            Architecture::Qwen4 => Self {
+                embedding_length: "qwen4exp.embedding_length",
+                block_count: "qwen4exp.block_count",
+                head_count: "qwen4exp.attention.head_count",
+                head_count_kv: "qwen4exp.attention.head_count_kv",
+                feed_forward_length: "qwen4exp.expert_feed_forward_length",
+                context_length: "qwen4exp.context_length",
+                rms_epsilon: "qwen4exp.attention.layer_norm_rms_epsilon",
+                rope_freq_base: "qwen4exp.rope.freq_base",
+                rope_dim: "qwen4exp.rope.dimension_count",
+                key_length: "qwen4exp.attention.key_length",
+                value_length: "qwen4exp.attention.value_length",
             },
         }
     }

@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use lobster_llm_gguf::GgufFile;
+use lobster_llm_gguf::GgufSet;
 use lobster_llm_runtime::{
     BackendKind, ChatMessage, ChatTemplate, GenerationConfig, Runtime, SamplingParams, Session,
     StopSequences,
@@ -213,16 +213,17 @@ fn run_turn(
 /// contexto ou execução.
 pub fn run(options: &ChatOptions) -> Result<(), String> {
     options.validate()?;
-    let gguf = GgufFile::open(&options.path).map_err(|err| err.to_string())?;
-    let tokenizer = Tokenizer::from_gguf(&gguf).map_err(|err| err.to_string())?;
-    let runtime = Runtime::from_gguf_with_backend(&gguf, options.backend, options.threads)
+    let set = GgufSet::open(&options.path).map_err(|err| err.to_string())?;
+    let tokenizer = Tokenizer::from_gguf(set.primary()).map_err(|err| err.to_string())?;
+    let runtime = Runtime::from_gguf_set_with_backend(&set, options.backend, options.threads)
         .map_err(|err| err.to_string())?;
     let eos_text = tokenizer
         .eos_token_id()
         .and_then(|id| tokenizer.token_text(id))
         .unwrap_or("")
         .to_owned();
-    let template = ChatTemplate::from_gguf(&gguf, &eos_text).map_err(|err| err.to_string())?;
+    let template =
+        ChatTemplate::from_gguf(set.primary(), &eos_text).map_err(|err| err.to_string())?;
     let mut history = Vec::new();
     if let Some(system) = &options.system {
         history.push(ChatMessage::system(system.clone()));

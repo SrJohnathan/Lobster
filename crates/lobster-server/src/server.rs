@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::thread;
 
-use lobster_llm_gguf::{GgufError, GgufFile};
+use lobster_llm_gguf::{GgufError, GgufSet};
 use lobster_llm_runtime::{BackendKind, ChatTemplate, Runtime, RuntimeError};
 use lobster_llm_tokenizer::{Tokenizer, TokenizerError};
 use serde_json::json;
@@ -135,15 +135,15 @@ pub fn serve(config: ServerConfig) -> Result<(), ServerError> {
             "context precisa ser maior que zero".to_owned(),
         ));
     }
-    let gguf = GgufFile::open(&config.path)?;
-    let tokenizer = Tokenizer::from_gguf(&gguf)?;
-    let runtime = Runtime::from_gguf_with_backend(&gguf, config.backend, config.threads)?;
+    let set = GgufSet::open(&config.path)?;
+    let tokenizer = Tokenizer::from_gguf(set.primary())?;
+    let runtime = Runtime::from_gguf_set_with_backend(&set, config.backend, config.threads)?;
     let eos_text = tokenizer
         .eos_token_id()
         .and_then(|id| tokenizer.token_text(id))
         .unwrap_or("")
         .to_owned();
-    let template = ChatTemplate::from_gguf(&gguf, &eos_text)?;
+    let template = ChatTemplate::from_gguf(set.primary(), &eos_text)?;
     let model_name = config.model_name.clone().unwrap_or_else(|| {
         config
             .path

@@ -29,6 +29,10 @@ pub(crate) fn parse_pre(name: &str) -> Result<BpePreConfig, TokenizerError> {
         | "jina-v5-nano" | "lfm2" => (PreTokenizer::Llama3, true, true),
         "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "domyn-edge" | "stablelm2"
         | "hunyuan" | "solar-open" | "grok-2" => (PreTokenizer::Qwen2, false, false),
+        "qwen35" => (PreTokenizer::Qwen35, false, false),
+        // Qwen4 usa o mesmo pré-tokenizador do qwen35, mas ignora as mesclagens
+        // do BPE (como no llama.cpp): cada pedaço vira um único token.
+        "qwen4" => (PreTokenizer::Qwen35, true, false),
         other => {
             return Err(TokenizerError::UnsupportedPreTokenizer(other.to_owned()));
         }

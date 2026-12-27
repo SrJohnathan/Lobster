@@ -1,8 +1,9 @@
 //! Pré-tokenizadores BPE e codificação de bytes estilo GPT-2.
 //!
 //! Os algoritmos de divisão são portes diretos de `unicode_split_gpt2`,
-//! `unicode_split_llama3` e `unicode_split_qwen2` do `llama.cpp` (MIT), que
-//! operam sobre pontos de código Unicode em vez de expressões regulares.
+//! `unicode_split_llama3`, `unicode_split_qwen2` e `unicode_split_qwen35` do
+//! `llama.cpp` (MIT), que operam sobre pontos de código Unicode em vez de
+//! expressões regulares.
 
 use unicode_general_category::{GeneralCategory, get_general_category};
 
@@ -15,6 +16,9 @@ pub(crate) enum PreTokenizer {
     Llama3,
     /// Padrão Qwen 2: igual ao LLaMA 3, mas cada dígito é um pedaço separado.
     Qwen2,
+    /// Padrão Qwen 3.5/4: como o Qwen 2, mas letras incluem marcas combinantes
+    /// (`\p{M}`) e a pontuação as exclui.
+    Qwen35,
     /// Gemma 4 usa BPE com espaços escapados e separação de quebras de linha.
     Gemma4,
 }
@@ -23,6 +27,7 @@ pub(crate) enum PreTokenizer {
 #[derive(Debug, Clone, Copy)]
 struct Kind {
     letter: bool,
+    mark: bool,
     number: bool,
     whitespace: bool,
 }
@@ -30,8 +35,8 @@ struct Kind {
 /// Classifica um caractere nas categorias usadas pelos padrões (`\p{L}`, `\p{N}`, `\s`).
 fn kind(c: char) -> Kind {
     use GeneralCategory::{
-        DecimalNumber, LetterNumber, LowercaseLetter, ModifierLetter, OtherLetter, OtherNumber,
-        TitlecaseLetter, UppercaseLetter,
+        DecimalNumber, EnclosingMark, LetterNumber, LowercaseLetter, ModifierLetter,
+        NonspacingMark, OtherLetter, OtherNumber, SpacingMark, TitlecaseLetter, UppercaseLetter,
     };
     let category = get_general_category(c);
     Kind {
@@ -39,9 +44,15 @@ fn kind(c: char) -> Kind {
             category,
             UppercaseLetter | LowercaseLetter | TitlecaseLetter | ModifierLetter | OtherLetter
         ),
+        mark: matches!(category, NonspacingMark | SpacingMark | EnclosingMark),
         number: matches!(category, DecimalNumber | LetterNumber | OtherNumber),
         whitespace: c.is_whitespace(),
     }
+}
+
+/// Indica se o caractere conta como letra no pré-tokenizador (`\p{M}` opcional).
+fn is_letter(k: Kind, marks: bool) -> bool {
+    k.letter || (marks && k.mark)
 }
 
 /// Divide `text` em pedaços segundo o pré-tokenizador escolhido.
@@ -49,8 +60,9 @@ pub(crate) fn split(pre: PreTokenizer, text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     match pre {
         PreTokenizer::Gpt2 => split_gpt2(&chars),
-        PreTokenizer::Llama3 => split_llama_like(&chars, false),
-        PreTokenizer::Qwen2 => split_llama_like(&chars, true),
+        PreTokenizer::Llama3 => split_llama_like(&chars, false, false),
+        PreTokenizer::Qwen2 => split_llama_like(&chars, true, false),
+        PreTokenizer::Qwen35 => split_llama_like(&chars, true, true),
         PreTokenizer::Gemma4 => split_gemma4(&chars),
     }
 }
@@ -167,8 +179,9 @@ fn split_gpt2(chars: &[char]) -> Vec<String> {
     words
 }
 
-/// Padrões LLaMA 3 e Qwen 2 (mesma estrutura, com números agrupados ou não).
-fn split_llama_like(chars: &[char], single_digits: bool) -> Vec<String> {
+/// Padrões LLaMA 3, Qwen 2 e Qwen 3.5/4 (mesma estrutura, com números
+/// agrupados ou não e marcas combinantes dentro ou fora das letras).
+fn split_llama_like(chars: &[char], single_digits: bool, marks: bool) -> Vec<String> {
     let mut words = Vec::new();
     let mut pos = 0;
     while pos < chars.len() {
@@ -179,10 +192,10 @@ fn split_llama_like(chars: &[char], single_digits: bool) -> Vec<String> {
         }
         let c = chars[pos];
         let base = kind(c);
-        let next_letter = kind_at(chars, pos + 1).is_some_and(|f| f.letter);
-        if !(c == '\r' || c == '\n' || base.number) && (base.letter || next_letter) {
+        let next_letter = kind_at(chars, pos + 1).is_some_and(|f| is_letter(f, marks));
+        if !(c == '\r' || c == '\n' || base.number) && (is_letter(base, marks) || next_letter) {
             let mut end = pos + 1;
-            while kind_at(chars, end).is_some_and(|f| f.letter) {
+            while kind_at(chars, end).is_some_and(|f| is_letter(f, marks)) {
                 end += 1;
             }
             push_word(&mut words, chars, pos, end);
@@ -214,9 +227,11 @@ fn split_llama_like(chars: &[char], single_digits: bool) -> Vec<String> {
             Some(base)
         };
         if let Some(k) = target {
-            if !(k.whitespace || k.letter || k.number) {
+            if !(k.whitespace || is_letter(k, marks) || k.number) {
                 let mut end = pos + usize::from(c == ' ');
-                while kind_at(chars, end).is_some_and(|f| !(f.whitespace || f.letter || f.number)) {
+                while kind_at(chars, end)
+                    .is_some_and(|f| !(f.whitespace || is_letter(f, marks) || f.number))
+                {
                     end += 1;
                 }
                 while end < chars.len() && (chars[end] == '\r' || chars[end] == '\n') {
@@ -262,4 +277,66 @@ fn whitespace_split(chars: &[char], pos: usize, newlines: bool) -> (usize, usize
         return (pos + count, count);
     }
     (pos + 1, 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Aplicação do pré-tokenizador escolhido sobre um texto.
+    fn words(pre: PreTokenizer, text: &str) -> Vec<String> {
+        split(pre, text)
+    }
+
+    #[test]
+    fn qwen35_mantem_marcas_combinantes_junto_das_letras() {
+        let text = "e\u{301}te";
+        assert_eq!(words(PreTokenizer::Qwen35, text), vec![text.to_string()]);
+        // No Qwen 2 a marca não é letra: ela entra como prefixo opcional do
+        // pedaço de letras seguinte, como na expressão regular do llama.cpp.
+        assert_eq!(
+            words(PreTokenizer::Qwen2, text),
+            vec!["e".to_string(), "\u{301}te".to_string()]
+        );
+    }
+
+    #[test]
+    fn qwen35_separa_digitos_espacos_e_pontuacao_como_o_qwen2() {
+        let pre = PreTokenizer::Qwen35;
+        assert_eq!(
+            words(pre, "abc123"),
+            vec!["abc", "1", "2", "3"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            words(pre, "hi there"),
+            vec!["hi", " there"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            words(pre, "a. b"),
+            vec!["a", ".", " b"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            words(pre, "fim!\r\nin\u{ed}cio"),
+            vec!["fim", "!\r\n", "in\u{ed}cio"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            words(pre, "IT'S ok"),
+            vec!["IT", "'S", " ok"]
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        );
+    }
 }
