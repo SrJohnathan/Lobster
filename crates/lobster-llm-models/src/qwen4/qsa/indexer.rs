@@ -166,7 +166,7 @@ impl Indexer {
         let mut pooled = vec![0.0f32; self.dim];
         for member in 0..self.kpool {
             let key = cache.raw_key(first + member)?;
-            for (slot, &value) in pooled.iter_mut().zip(key) {
+            for (slot, &value) in pooled.iter_mut().zip(&key) {
                 *slot += value;
             }
         }
@@ -254,14 +254,15 @@ impl Indexer {
         let simd = self.dim % 8 == 0 && super::super::simd::available();
         #[cfg(not(target_arch = "x86_64"))]
         let simd = false;
+        let mut pooled = vec![0.0f32; self.dim];
         for block in 0..blocks {
-            let pooled = cache.pooled_key(block)?;
+            cache.pooled_key_into(block, &mut pooled)?;
             let score = if simd {
                 #[cfg(target_arch = "x86_64")]
                 // SAFETY: AVX2/FMA detectados, `dim` múltiplo de 8 e `query`
                 // tem `n_heads * dim` valores (validado no início da função).
                 unsafe {
-                    super::super::simd::indexer_score(query, pooled, self.n_heads, self.dim, scale)
+                    super::super::simd::indexer_score(query, &pooled, self.n_heads, self.dim, scale)
                 }
                 #[cfg(not(target_arch = "x86_64"))]
                 unreachable!("simd só é verdadeiro em x86_64")
@@ -269,7 +270,7 @@ impl Indexer {
                 let mut score = 0.0f32;
                 for head in 0..self.n_heads {
                     let q = &query[head * self.dim..(head + 1) * self.dim];
-                    score += dot(q, pooled).max(0.0) * scale;
+                    score += dot(q, &pooled).max(0.0) * scale;
                 }
                 score
             };

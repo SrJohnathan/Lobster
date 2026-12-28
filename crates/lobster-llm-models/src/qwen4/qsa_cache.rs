@@ -4,12 +4,58 @@ use lobster_core_tensor::{DType, F16, Shape, Tensor};
 
 use crate::error::ModelError;
 
+// Chaves do indexador em F32 ou F16 compacto.
+enum IndexStorage {
+    F32(Vec<f32>),
+    F16(Vec<F16>),
+}
+
+impl IndexStorage {
+    fn zeros(len: usize, compact: bool) -> Self {
+        if compact {
+            Self::F16(vec![F16::from_f32(0.0); len])
+        } else {
+            Self::F32(vec![0.0; len])
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::F32(values) => values.len(),
+            Self::F16(values) => values.len(),
+        }
+    }
+
+    fn write(&mut self, base: usize, key: &[f32]) {
+        match self {
+            Self::F32(values) => values[base..base + key.len()].copy_from_slice(key),
+            Self::F16(values) => {
+                for (slot, &value) in values[base..base + key.len()].iter_mut().zip(key) {
+                    *slot = F16::from_f32(value);
+                }
+            }
+        }
+    }
+
+    fn read_into(&self, base: usize, out: &mut [f32]) {
+        let len = out.len();
+        match self {
+            Self::F32(values) => out.copy_from_slice(&values[base..base + len]),
+            Self::F16(values) => {
+                for (slot, &value) in out.iter_mut().zip(&values[base..base + len]) {
+                    *slot = value.to_f32();
+                }
+            }
+        }
+    }
+}
+
 /// Tensores e chaves do indexador de uma camada QSA.
 pub(super) struct QsaCache {
     keys: Tensor,
     values: Tensor,
-    index_raw: Vec<f32>,
-    index_pooled: Vec<f32>,
+    index_raw: IndexStorage,
+    index_pooled: IndexStorage,
     n_kv_heads: usize,
     capacity: usize,
     head_dim: usize,
@@ -63,8 +109,8 @@ impl QsaCache {
             } else {
                 Tensor::zeros_f32(kv_shape)?
             },
-            index_raw: vec![0.0; raw_len],
-            index_pooled: vec![0.0; pooled_len],
+            index_raw: IndexStorage::zeros(raw_len, compact),
+            index_pooled: IndexStorage::zeros(pooled_len, compact),
             n_kv_heads,
             capacity,
             head_dim,
@@ -202,19 +248,21 @@ impl QsaCache {
             ));
         }
         let base = position * self.indexer_dim;
-        self.index_raw[base..base + self.indexer_dim].copy_from_slice(key);
+        self.index_raw.write(base, key);
         Ok(())
     }
 
-    /// Chave crua do indexador na posição `position`.
-    pub(super) fn raw_key(&self, position: usize) -> Result<&[f32], ModelError> {
+    /// Chave crua do indexador na posição `position`, convertida para F32.
+    pub(super) fn raw_key(&self, position: usize) -> Result<Vec<f32>, ModelError> {
         if position >= self.capacity {
             return Err(ModelError::InvalidConfig(
                 "chave crua do indexador fora da capacidade",
             ));
         }
         let base = position * self.indexer_dim;
-        Ok(&self.index_raw[base..base + self.indexer_dim])
+        let mut key = vec![0.0f32; self.indexer_dim];
+        self.index_raw.read_into(base, &mut key);
+        Ok(key)
     }
 
     /// Guarda a chave agrupada (norma + RoPE já aplicadas) do bloco `block`.
@@ -225,18 +273,19 @@ impl QsaCache {
             ));
         }
         let base = block * self.indexer_dim;
-        self.index_pooled[base..base + self.indexer_dim].copy_from_slice(key);
+        self.index_pooled.write(base, key);
         Ok(())
     }
 
-    /// Chave agrupada do bloco `block`.
-    pub(super) fn pooled_key(&self, block: usize) -> Result<&[f32], ModelError> {
-        if block >= self.max_blocks() {
+    /// Copia a chave agrupada do bloco `block` para `out` em F32.
+    pub(super) fn pooled_key_into(&self, block: usize, out: &mut [f32]) -> Result<(), ModelError> {
+        if block >= self.max_blocks() || out.len() != self.indexer_dim {
             return Err(ModelError::InvalidConfig(
                 "chave agrupada do indexador fora da capacidade",
             ));
         }
         let base = block * self.indexer_dim;
-        Ok(&self.index_pooled[base..base + self.indexer_dim])
+        self.index_pooled.read_into(base, out);
+        Ok(())
     }
 }
