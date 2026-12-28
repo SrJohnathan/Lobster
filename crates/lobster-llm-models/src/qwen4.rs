@@ -13,6 +13,7 @@ mod forward;
 mod hc;
 mod math;
 mod model;
+pub(crate) mod mtp;
 mod ple;
 mod ple_cache;
 mod prefill;

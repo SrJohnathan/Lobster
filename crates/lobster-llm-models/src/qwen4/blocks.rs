@@ -48,7 +48,7 @@ impl TrunkBlock {
         config: &Qwen4Config,
         layer: usize,
     ) -> Result<Self, ModelError> {
-        if layer >= config.n_layers {
+        if layer >= config.n_layers + config.nextn_predict_layers {
             return Err(ModelError::InvalidConfig("camada fora do tronco Qwen4"));
         }
         let attn_mix =

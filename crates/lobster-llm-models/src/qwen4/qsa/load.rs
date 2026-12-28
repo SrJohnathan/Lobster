@@ -16,7 +16,7 @@ impl QsaLayer {
     /// em F16 quando exatos). Erros: camada inválida, tensor ausente, forma
     /// divergente ou tipo não suportado.
     pub fn load(set: &GgufSet, config: &Qwen4Config, layer: usize) -> Result<Self, ModelError> {
-        if layer >= config.n_layers {
+        if layer >= config.n_layers + config.nextn_predict_layers {
             return Err(ModelError::InvalidConfig(
                 "camada QSA fora do tronco do modelo",
             ));
@@ -88,7 +88,7 @@ impl QsaLayer {
         output: lobster_core_tensor::Tensor,
         indexer: IndexerWeights,
     ) -> Result<Self, ModelError> {
-        if layer >= config.n_layers || config.is_recurrent(layer) {
+        if layer >= config.n_layers + config.nextn_predict_layers || config.is_recurrent(layer) {
             return Err(ModelError::InvalidConfig("camada QSA inválida"));
         }
         let head_dim = config.head_dim;

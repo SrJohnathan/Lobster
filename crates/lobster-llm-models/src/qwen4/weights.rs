@@ -22,6 +22,8 @@ pub(crate) struct Qwen4Weights {
     pub(crate) ple: Option<PleLayer>,
     /// Blocos do tronco (sem o bloco MTP), na ordem das camadas.
     pub(crate) blocks: Vec<TrunkBlock>,
+    /// Bloco MTP (`nextn`), quando o arquivo declara um.
+    pub(crate) mtp: Option<super::mtp::MtpBlock>,
 }
 
 impl Qwen4Weights {
@@ -82,12 +84,22 @@ impl Qwen4Weights {
         for layer in 0..config.n_layers {
             blocks.push(TrunkBlock::load(set, config, layer)?);
         }
+        let mtp = if config.nextn_predict_layers == 1
+            && set
+                .find_tensor(&format!("blk.{}.nextn.eh_proj.weight", config.n_layers))
+                .is_some()
+        {
+            Some(super::mtp::MtpBlock::load(set, config, config.n_layers)?)
+        } else {
+            None
+        };
         Ok(Self {
             token_embd,
             output,
             head,
             ple,
             blocks,
+            mtp,
         })
     }
 }

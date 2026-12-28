@@ -54,6 +54,12 @@ impl Qwen4Model {
         &self.config
     }
 
+    /// Indica se o bloco MTP (`nextn`) foi carregado.
+    #[must_use]
+    pub fn has_mtp(&self) -> bool {
+        self.weights.mtp.is_some()
+    }
+
     /// Resumo da configuração no formato comum [`LlamaConfig`].
     #[must_use]
     pub fn summary(&self) -> &LlamaConfig {
