@@ -128,6 +128,10 @@ pub enum ChatTemplate {
     /// Tools e parâmetros de raciocínio configuráveis ficam para o template
     /// Jinja completo.
     Qwen4,
+    /// Template Jinja arbitrário renderizado pelo `minijinja`; guarda o texto
+    /// de `tokenizer.chat_template`. Cobre formatos fora dos atalhos acima e
+    /// templates com tools, raciocínio, macros ou ordenação de mensagens.
+    Jinja(String),
 }
 
 impl ChatTemplate {
@@ -175,6 +179,9 @@ impl ChatTemplate {
                 eos_token: eos_token.to_owned(),
             });
         }
+        if crate::chat_jinja::compiles(template) {
+            return Ok(Self::Jinja(template.to_owned()));
+        }
         Err(RuntimeError::UnsupportedChatTemplate)
     }
 
@@ -216,6 +223,14 @@ impl ChatTemplate {
         }
         if *self == Self::Qwen4 {
             return crate::chat_qwen4::render(messages, add_generation_prompt, options);
+        }
+        if let Self::Jinja(source) = self {
+            return crate::chat_jinja::render_jinja(
+                source,
+                messages,
+                add_generation_prompt,
+                options,
+            );
         }
         if !options.tools.is_empty() {
             return Err(RuntimeError::InvalidChat(
@@ -265,6 +280,7 @@ impl ChatTemplate {
                 }
             }
             Self::Qwen4 => unreachable!("Qwen4 é renderizado por chat_qwen4"),
+            Self::Jinja(_) => unreachable!("Jinja é renderizado por chat_jinja"),
         }
         Ok(prompt)
     }

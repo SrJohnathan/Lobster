@@ -164,9 +164,21 @@ fn renderiza_qwen4_com_tools_e_esforco_configuravel() {
 }
 
 #[test]
-fn rejeita_template_desconhecido_e_mensagens_vazias() {
+fn template_desconhecido_usa_jinja_e_invalido_e_rejeitado() {
+    let template = ChatTemplate::from_jinja(
+        "{% for m in messages %}{{ '<' + m.role + '>' + m.content }}{% endfor %}",
+        "",
+    )
+    .expect("template Jinja arbitrário");
+    assert!(matches!(template, ChatTemplate::Jinja(_)));
+    assert_eq!(
+        template
+            .render(&[ChatMessage::user("oi")], false)
+            .expect("render Jinja"),
+        "<user>oi"
+    );
     assert!(matches!(
-        ChatTemplate::from_jinja("{{ messages }}", ""),
+        ChatTemplate::from_jinja("{% if %}", ""),
         Err(RuntimeError::UnsupportedChatTemplate)
     ));
     let template = ChatTemplate::ChatMl;

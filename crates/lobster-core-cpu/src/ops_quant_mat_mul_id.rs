@@ -247,6 +247,60 @@ unsafe fn fill_id_row(
         }
         index += 4;
     }
+    #[cfg(target_arch = "x86_64")]
+    if index < assigns.len() {
+        // Sobra de 1 a 3 atribuições. Com 2 ou 3, completa o quarteto repetindo
+        // a primeira linha de entrada: o kernel decodifica o peso uma vez só
+        // (o custo dominante) e os valores das posições extras são
+        // descartados. Com 1 atribuição o kernel de um token é mais barato,
+        // exceto no Q6_K de linhas curtas (2 blocos), onde o kernel de 4
+        // amortiza a inicialização por linha.
+        let remaining = assigns.len() - index;
+        let pad = remaining > 1 || dtype == DType::Q6_K;
+        if pad {
+            let r0 = row_map[assigns[index]];
+            let r1 = if remaining > 1 {
+                row_map[assigns[index + 1]]
+            } else {
+                r0
+            };
+            let r2 = if remaining > 2 {
+                row_map[assigns[index + 2]]
+            } else {
+                r0
+            };
+            let q8_refs = [
+                &q8_blocks[r0 * per_token..(r0 + 1) * per_token],
+                &q8_blocks[r1 * per_token..(r1 + 1) * per_token],
+                &q8_blocks[r2 * per_token..(r2 + 1) * per_token],
+                &q8_blocks[r0 * per_token..(r0 + 1) * per_token],
+            ];
+            let mut values = [0.0f32; 4];
+            // SAFETY: o caminho agrupado exige AVX2/FMA e formato K-quant completo.
+            unsafe {
+                match dtype {
+                    DType::Q4_K => {
+                        crate::simd_avx2::q4_k_q8_k_group4_avx2(row_data, &q8_refs, &mut values);
+                    }
+                    DType::Q5_K => {
+                        crate::simd_avx2::q5_k_q8_k_group4_avx2(row_data, &q8_refs, &mut values);
+                    }
+                    DType::Q6_K => {
+                        crate::simd_avx2::q6_k_q8_k_group4_avx2(row_data, &q8_refs, &mut values);
+                    }
+                    DType::IQ4_XS => {
+                        crate::simd_avx2::iq4_xs_q8_k_group4_avx2(row_data, &q8_refs, &mut values);
+                    }
+                    _ => unreachable!("mat_mul_id agrupado só cobre formatos K-quant"),
+                }
+                for (offset, value) in values[..remaining].iter().enumerate() {
+                    let assignment = assigns[index + offset];
+                    base.write(assignment * rows + row, *value);
+                }
+            }
+            index = assigns.len();
+        }
+    }
     while index < assigns.len() {
         let assignment = assigns[index];
         let input_row = row_map[assignment];

@@ -94,10 +94,16 @@ pub(super) fn mtp_trace_enabled() -> bool {
         .unwrap_or(false)
 }
 
+// Quantidade padrão de rascunhos por rodada.
+//
+// Medição intercalada no Qwen4 real (4 threads em P-cores, 48 tokens):
+// rascunho 1 e 2 ficam dentro do ruído do greedy (~6,5-7,0 tok/s) e o
+// rascunho 3 perde ~20% porque a aceitação cai (29/60 contra 20/28) e
+// cada rascunho ainda paga a projeção de logits (~540 MB de pesos Q8_0).
 pub(super) fn mtp_max_drafts() -> usize {
     std::env::var("LOBSTER_QWEN4_MTP_DRAFT")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(3)
+        .unwrap_or(1)
         .min(16)
 }

@@ -72,7 +72,7 @@ impl Qwen4Model {
     /// (`n_tokens * n_embd`, na ordem de entrada).
     ///
     /// O lote é processado em chunks de até `LOBSTER_QWEN4_PREFILL_CHUNK`
-    /// tokens (padrão 32) com as operações em lote (`mat_mul`); tokens
+    /// tokens (padrão 128) com as operações em lote (`mat_mul`); tokens
     /// restantes isolados usam o caminho por token. O cache avança ao fim de
     /// cada chunk/token, como o decode incremental. Um erro no meio do lote
     /// deixa o cache com os tokens já processados; use

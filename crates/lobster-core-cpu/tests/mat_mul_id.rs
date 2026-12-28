@@ -56,6 +56,7 @@ fn mat_mul_id_k_quant_bate_com_produtos_individuais() {
         weight(DType::Q4_K, rows, cols, 0x101),
         weight(DType::Q5_K, rows, cols, 0x102),
         weight(DType::Q6_K, rows, cols, 0x103),
+        weight(DType::Q5_K, rows, cols, 0x104),
     ];
     let input_rows = 5;
     let input = Tensor::from_f32(
@@ -64,8 +65,10 @@ fn mat_mul_id_k_quant_bate_com_produtos_individuais() {
     )
     .expect("entrada");
     // Repete especialistas e usa row_map fora de ordem, como o MoE agrupado.
-    let ids = [0usize, 2, 0, 1, 0, 2, 2, 1, 0];
-    let row_map = [4usize, 0, 1, 2, 3, 4, 2, 0, 1];
+    // Contagens por especialista: 0 -> 5 (grupo de 4 + sobra 1), 1 -> 1
+    // (caminho de um token), 2 -> 3 e 3 -> 2 (sobras completadas no quarteto).
+    let ids = [0usize, 2, 0, 1, 0, 2, 2, 3, 0, 3, 0];
+    let row_map = [4usize, 0, 1, 2, 3, 4, 2, 0, 1, 3, 0];
     let n_out = ids.len();
     let mut output = Tensor::zeros_f32(Shape::new(vec![n_out, rows])).expect("saída");
     cpu.mat_mul_id(&weights, &input, &row_map, &ids, &mut output)

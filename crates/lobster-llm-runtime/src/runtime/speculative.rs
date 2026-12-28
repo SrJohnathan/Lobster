@@ -2,7 +2,7 @@
 //!
 //! Ativada por `LOBSTER_QWEN4_MTP=1` e restrita a amostragem greedy sem
 //! penalidades (`temperature <= 0` ou `top_k == 1`, sem penalidades). O bloco
-//! MTP rascunha até `LOBSTER_QWEN4_MTP_DRAFT` tokens (padrão 3), o tronco
+//! MTP rascunha até `LOBSTER_QWEN4_MTP_DRAFT` tokens (padrão 1), o tronco
 //! verifica o lote e os tokens aceitos são emitidos; em rejeição parcial o
 //! estado recorrente do tronco é restaurado e o prefixo aceito é reprocessado.
 

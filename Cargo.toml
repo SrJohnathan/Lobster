@@ -35,6 +35,8 @@ lobster-llm-models = { path = "crates/lobster-llm-models" }
 lobster-llm-vision = { path = "crates/lobster-llm-vision" }
 lobster-llm-runtime = { path = "crates/lobster-llm-runtime" }
 lobster-server = { path = "crates/lobster-server" }
+minijinja = { version = "3", features = ["serde", "json", "preserve_order"] }
+serde_json = "1"
 
 [workspace.lints.rust]
 missing_docs = "warn"

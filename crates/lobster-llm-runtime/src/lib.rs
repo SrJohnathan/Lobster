@@ -9,6 +9,7 @@
 
 mod backend;
 mod chat;
+mod chat_jinja;
 mod chat_qwen4;
 mod error;
 mod model_dispatch;
@@ -21,6 +22,7 @@ pub use backend::BackendKind;
 pub use chat::{
     ChatMessage, ChatRenderOptions, ChatTemplate, ReasoningEffort, Role, ToolCall, ToolDefinition,
 };
+pub use chat_jinja::render_jinja;
 pub use error::RuntimeError;
 pub use lobster_llm_vision::{Gemma4Vision, LlavaVision};
 pub use runtime::{Runtime, Session};
