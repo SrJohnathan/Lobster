@@ -55,6 +55,7 @@ pub struct CpuBackend {
     repack_cache: Arc<RepackCache>,
     q6_repack_cache: Arc<Q6KRepackCache>,
     repack_budget: Arc<RepackBudget>,
+    expert_cache: Arc<crate::expert_cache::ExpertCache>,
 }
 
 impl CpuBackend {
@@ -107,6 +108,7 @@ impl CpuBackend {
             repack_cache: Arc::new(RepackCache::new(Arc::clone(&budget))),
             q6_repack_cache: Arc::new(Q6KRepackCache::new(Arc::clone(&budget))),
             repack_budget: budget,
+            expert_cache: Arc::new(crate::expert_cache::ExpertCache::from_env()),
         }
     }
 
@@ -177,6 +179,14 @@ impl CpuBackend {
             return None;
         }
         self.repack_cache.get_or_repack(weight, self.pool())
+    }
+
+    /// Repack Q4_K sob demanda dentro do cache de especialistas (decode).
+    pub(crate) fn expert_q4k(&self, weight: &Tensor) -> Option<Arc<RepackedQ4K>> {
+        if !repack_available() {
+            return None;
+        }
+        self.expert_cache.q4k(weight, self.pool())
     }
 
     /// Bytes da cópia repackada Q4_K quando o peso é elegível ao layout 8×8.

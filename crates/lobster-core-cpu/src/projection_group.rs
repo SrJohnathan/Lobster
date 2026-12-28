@@ -164,7 +164,7 @@ fn prepare<'a>(
     // Decode (`mat_vec_group`): só Q4_K usa o repack GEMV; Q6_K segue no
     // kernel bruto, mais barato em banda para um token.
     #[cfg(target_arch = "x86_64")]
-    let packed = cpu.repacked_q4k(weight);
+    let packed = cpu.repacked_q4k(weight).or_else(|| cpu.expert_q4k(weight));
     let values = output.as_f32_mut().expect("saída F32 elegível");
     Ok(Projection {
         matrix,

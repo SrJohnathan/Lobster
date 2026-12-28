@@ -19,6 +19,7 @@ mod dense_batch_f32;
 mod dense_simd;
 #[cfg(target_arch = "x86_64")]
 mod dense_vec;
+mod expert_cache;
 mod memory;
 mod ops;
 mod ops_batch;

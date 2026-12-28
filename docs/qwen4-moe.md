@@ -97,7 +97,10 @@ no motor. Máquina de medição: Intel Core i5-13400F, 63,8 GB de RAM, Windows.
   para gate/up do especialista compartilhado em lote, com buffers
   reutilizados no `MoeBatchScratch` entre camadas; KV das camadas QSA e
   chaves cruas/agrupadas do indexador podem ser compactados em F16 com
-  `LOBSTER_QWEN4_KV_F16=1` (opção; padrão F32); chunk padrão
+  `LOBSTER_QWEN4_KV_F16=1` (opção; padrão F32); cache opcional de repack
+  Q4_K dos especialistas roteados no decode com
+  `LOBSTER_QWEN4_EXPERT_CACHE_MB=N` (padrão desligado; sem cópia total);
+  chunk padrão
   do prefill em 128 tokens. No Qwen4 real (4 threads em P-cores, medição
   intercalada), o prefill ficou em ~20 tok/s no prompt 16 contra ~19 do
   llama.cpp e ~34,5–35,4 tok/s no prompt 128 contra ~35,8 (antes: ~12,9 e
@@ -159,9 +162,9 @@ não o melhor número isolado.
    net; o `mix` já é vetorizado e limitado pela banda dos pesos Q8_0.
 3. Jinja arbitrário (tools/raciocínio do template Qwen4 em texto puro já
    validados no modelo real via servidor).
-4. Cache de especialistas, GPU híbrida (ativos na GPU, resto na CPU), MTP
-   (`nextn`) e contexto longo (KV QSA e chaves do indexador em F16 opt-in
-   já disponíveis; falta validar o contexto nativo de 1M).
+4. GPU híbrida (ativos na GPU, resto na CPU), MTP (`nextn`) e contexto
+   longo (KV QSA e chaves do indexador em F16 opt-in já disponíveis; cache
+   de repack de especialistas Q4_K opcional já disponível; falta validar 1M).
 
 ## Riscos e decisões
 
