@@ -75,8 +75,12 @@ impl MoeLayer {
             let ff = self
                 .shared_ff
                 .ok_or(ModelError::InvalidConfig("largura compartilhada ausente"))?;
-            let gate = project(backend, &shared.gate, input, batch, ff)?;
-            let up = project(backend, &shared.up, input, batch, ff)?;
+            let mut gate = Tensor::zeros_f32(Shape::new(vec![batch, ff]))?;
+            let mut up = Tensor::zeros_f32(Shape::new(vec![batch, ff]))?;
+            backend.mat_mul_group(
+                input,
+                &mut [(&shared.gate, &mut gate), (&shared.up, &mut up)],
+            )?;
             let mut act = Tensor::zeros_f32(Shape::new(vec![batch, ff]))?;
             backend.swiglu(&gate, &up, &mut act)?;
             let down = project(backend, &shared.down, &act, batch, self.n_embd)?;

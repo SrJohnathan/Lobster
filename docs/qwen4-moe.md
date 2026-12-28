@@ -89,7 +89,8 @@ no motor. Máquina de medição: Intel Core i5-13400F, 63,8 GB de RAM, Windows.
   processando duas linhas do estado por vez; `mat_mul_id` no contrato do
   backend para o MoE em lote (CPU quantiza o lote uma única vez e distribui
   as linhas de todos os especialistas no pool, sem gather por especialista;
-  cobre K-quant e Q8_0, com fallback para F16/demais formatos), com buffers
+  cobre K-quant e Q8_0, com fallback para F16/demais formatos), `mat_mul_group`
+  para gate/up do especialista compartilhado em lote, com buffers
   reutilizados no `MoeBatchScratch` entre camadas; KV das camadas QSA e
   chaves cruas/agrupadas do indexador podem ser compactados em F16 com
   `LOBSTER_QWEN4_KV_F16=1` (opção; padrão F32); chunk padrão

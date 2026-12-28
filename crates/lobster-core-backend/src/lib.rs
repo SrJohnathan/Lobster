@@ -142,6 +142,22 @@ pub trait Backend: Send + Sync {
         mat_mul_id::fallback(self, weights, input, row_map, ids, output)
     }
 
+    /// Executa produtos matriz-matriz que compartilham a mesma entrada em lote.
+    ///
+    /// Cada par contém o peso e a saída, com os contratos de [`Self::mat_mul`].
+    /// A implementação padrão executa os produtos em sequência. Retorna o
+    /// primeiro erro encontrado, podendo ter escrito saídas anteriores.
+    fn mat_mul_group(
+        &self,
+        input: &Tensor,
+        products: &mut [(&Tensor, &mut Tensor)],
+    ) -> Result<(), BackendError> {
+        for (weight, output) in products {
+            self.mat_mul(weight, input, output)?;
+        }
+        Ok(())
+    }
+
     /// RMSNorm: `output[i] = input[i] * weight[i] / sqrt(mean(input^2) + epsilon)`.
     ///
     /// - `input`, `weight`, `output`: rank 1, mesma forma `[n]`;

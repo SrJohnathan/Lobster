@@ -173,6 +173,23 @@ impl Backend for CpuBackend {
         lobster_core_backend::mat_mul_id_fallback(self, weights, input, row_map, ids, output)
     }
 
+    fn mat_mul_group(
+        &self,
+        input: &Tensor,
+        products: &mut [(&Tensor, &mut Tensor)],
+    ) -> Result<(), BackendError> {
+        if self.pool().is_some()
+            && crate::ops_quant_mat_mul_group::eligible(input, products)
+            && crate::ops_quant_mat_mul_group::mat_mul_group(self, input, products)?
+        {
+            return Ok(());
+        }
+        for (weight, output) in products {
+            self.mat_mul(weight, input, output)?;
+        }
+        Ok(())
+    }
+
     fn embedding_batch(
         &self,
         table: &Tensor,

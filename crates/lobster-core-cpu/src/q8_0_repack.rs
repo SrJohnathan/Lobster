@@ -97,7 +97,7 @@ impl Packed {
     /// # Safety
     /// Requer AVX2/FMA/F16C, grupo válido e um bloco de entrada por coluna de bloco.
     #[target_feature(enable = "avx2,fma,f16c")]
-    pub(super) unsafe fn dot(&self, group: usize, input: &[Block]) -> [f32; 8] {
+    pub(crate) unsafe fn dot(&self, group: usize, input: &[Block]) -> [f32; 8] {
         if super::vnni_enabled() {
             // SAFETY: VNNI, AVX2, FMA e F16C detectados em runtime.
             unsafe { self.dot_vnni(group, input) }
@@ -197,7 +197,7 @@ impl Packed {
     /// # Safety
     /// Requer AVX2/FMA/F16C, grupo válido e um bloco de entrada por coluna de
     /// bloco em cada ativação.
-    pub(super) unsafe fn gemm4(&self, group: usize, x: [&[Block]; 4]) -> [[f32; 8]; 4] {
+    pub(crate) unsafe fn gemm4(&self, group: usize, x: [&[Block]; 4]) -> [[f32; 8]; 4] {
         let blocks = self.group_blocks(group);
         let mut out = [[0.0f32; 8]; 4];
         // SAFETY: o repack só existe com F16C/AVX2/FMA e o grupo é completo.
