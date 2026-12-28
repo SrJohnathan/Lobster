@@ -1,6 +1,6 @@
 //! Cache de uma camada QSA: KV F32 e chaves cruas/agrupadas do indexador.
 
-use lobster_core_tensor::{Shape, Tensor};
+use lobster_core_tensor::{DType, F16, Shape, Tensor};
 
 use crate::error::ModelError;
 
@@ -25,6 +25,21 @@ impl QsaCache {
         kpool: usize,
         capacity: usize,
     ) -> Result<Self, ModelError> {
+        let compact = std::env::var("LOBSTER_QWEN4_KV_F16")
+            .map(|value| value != "0" && !value.is_empty())
+            .unwrap_or(false);
+        Self::new_with_compact(n_kv_heads, head_dim, indexer_dim, kpool, capacity, compact)
+    }
+
+    // Aloca o cache KV em F32 ou F16 compacto.
+    pub(super) fn new_with_compact(
+        n_kv_heads: usize,
+        head_dim: usize,
+        indexer_dim: usize,
+        kpool: usize,
+        capacity: usize,
+        compact: bool,
+    ) -> Result<Self, ModelError> {
         let kv_shape = Shape::new(vec![n_kv_heads, capacity, head_dim]);
         let raw_len = capacity
             .checked_mul(indexer_dim)
@@ -38,8 +53,16 @@ impl QsaCache {
                 "tamanho das chaves QSA excede usize",
             ))?;
         Ok(Self {
-            keys: Tensor::zeros_f32(kv_shape.clone())?,
-            values: Tensor::zeros_f32(kv_shape)?,
+            keys: if compact {
+                Tensor::zeros_f16(kv_shape.clone())?
+            } else {
+                Tensor::zeros_f32(kv_shape.clone())?
+            },
+            values: if compact {
+                Tensor::zeros_f16(kv_shape)?
+            } else {
+                Tensor::zeros_f32(kv_shape)?
+            },
             index_raw: vec![0.0; raw_len],
             index_pooled: vec![0.0; pooled_len],
             n_kv_heads,
@@ -94,6 +117,33 @@ impl QsaCache {
         }
         let capacity = self.capacity;
         let head_dim = self.head_dim;
+        if self.keys.dtype() == DType::F16 {
+            let key_data = self
+                .keys
+                .as_f16_mut()
+                .ok_or(ModelError::InvalidConfig("cache KV deve ser F16"))?;
+            let value_data = self
+                .values
+                .as_f16_mut()
+                .ok_or(ModelError::InvalidConfig("cache KV deve ser F16"))?;
+            for head in 0..self.n_kv_heads {
+                let source = head * head_dim..(head + 1) * head_dim;
+                let base = (head * capacity + position) * head_dim;
+                for (slot, &value) in key_data[base..base + head_dim]
+                    .iter_mut()
+                    .zip(&keys[source.clone()])
+                {
+                    *slot = F16::from_f32(value);
+                }
+                for (slot, &value) in value_data[base..base + head_dim]
+                    .iter_mut()
+                    .zip(&values[source])
+                {
+                    *slot = F16::from_f32(value);
+                }
+            }
+            return Ok(());
+        }
         let key_data = self
             .keys
             .as_f32_mut()
@@ -111,6 +161,11 @@ impl QsaCache {
         Ok(())
     }
 
+    /// Indica se o cache KV está compactado em F16.
+    pub(super) fn is_compact(&self) -> bool {
+        self.keys.dtype() == DType::F16
+    }
+
     /// Chaves de K do cache como fatia F32.
     pub(super) fn key_data(&self) -> Result<&[f32], ModelError> {
         self.keys
@@ -123,6 +178,20 @@ impl QsaCache {
         self.values
             .as_f32()
             .ok_or(ModelError::InvalidConfig("cache KV deve ser F32"))
+    }
+
+    /// Chaves de K do cache como fatia F16.
+    pub(super) fn key_f16_data(&self) -> Result<&[F16], ModelError> {
+        self.keys
+            .as_f16()
+            .ok_or(ModelError::InvalidConfig("cache KV deve ser F16"))
+    }
+
+    /// Valores de V do cache como fatia F16.
+    pub(super) fn value_f16_data(&self) -> Result<&[F16], ModelError> {
+        self.values
+            .as_f16()
+            .ok_or(ModelError::InvalidConfig("cache KV deve ser F16"))
     }
 
     /// Guarda a chave crua do indexador de um token.

@@ -68,8 +68,53 @@ pub(super) fn selected(
             "atenção QSA selecionada com dimensão ou célula inválida",
         ));
     }
+    if cache.is_compact() {
+        // Converte apenas as células selecionadas para F32; o cache continua
+        // compacto em F16.
+        let keys = cache.key_f16_data()?;
+        let values = cache.value_f16_data()?;
+        let mut compact_keys = Vec::with_capacity(n_kv * selected.len() * head_dim);
+        let mut compact_values = Vec::with_capacity(n_kv * selected.len() * head_dim);
+        for kv in 0..n_kv {
+            for &position in selected {
+                let base = (kv * capacity + position) * head_dim;
+                compact_keys.extend(keys[base..base + head_dim].iter().map(|v| v.to_f32()));
+                compact_values.extend(values[base..base + head_dim].iter().map(|v| v.to_f32()));
+            }
+        }
+        let compact_selected: Vec<usize> = (0..selected.len()).collect();
+        return selected_f32(
+            query,
+            &compact_keys,
+            &compact_values,
+            &compact_selected,
+            n_heads,
+            n_kv,
+            head_dim,
+            selected.len(),
+            scale,
+        );
+    }
     let keys = cache.key_data()?;
     let values = cache.value_data()?;
+    selected_f32(
+        query, keys, values, selected, n_heads, n_kv, head_dim, capacity, scale,
+    )
+}
+
+// Executa a atenção selecionada sobre fatias F32 contíguas.
+#[allow(clippy::too_many_arguments)]
+fn selected_f32(
+    query: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    selected: &[usize],
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    capacity: usize,
+    scale: f32,
+) -> Result<Vec<f32>, ModelError> {
     let group = n_heads / n_kv;
     let mut output = vec![0.0f32; n_heads * head_dim];
     let mut scores = vec![0.0f32; selected.len()];
@@ -115,4 +160,55 @@ pub(super) fn selected(
         }
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atencao_selecionada_compacta_bate_com_f32() {
+        let (n_heads, n_kv, head_dim, capacity) = (4usize, 2usize, 16usize, 8usize);
+        let values = |seed: u64, count: usize| -> Vec<f32> {
+            let mut state = seed;
+            (0..count)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (((state >> 40) as u32) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * 0.4
+                })
+                .collect()
+        };
+        let mut wide =
+            QsaCache::new_with_compact(n_kv, head_dim, 8, 2, capacity, false).expect("cache F32");
+        let mut compact =
+            QsaCache::new_with_compact(n_kv, head_dim, 8, 2, capacity, true).expect("cache F16");
+        let keys = values(0xA1, n_kv * capacity * head_dim);
+        let vals = values(0xB2, n_kv * capacity * head_dim);
+        let row = n_kv * head_dim;
+        for position in 0..capacity {
+            wide.write_kv(
+                position,
+                &keys[position * row..(position + 1) * row],
+                &vals[position * row..(position + 1) * row],
+            )
+            .expect("write F32");
+            compact
+                .write_kv(
+                    position,
+                    &keys[position * row..(position + 1) * row],
+                    &vals[position * row..(position + 1) * row],
+                )
+                .expect("write F16");
+        }
+        let query = values(0xC3, n_heads * head_dim);
+        let cells = [0usize, 2, 5, 7];
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let expected = selected(&query, &wide, &cells, n_heads, scale).expect("F32");
+        let actual = selected(&query, &compact, &cells, n_heads, scale).expect("F16");
+        for (a, e) in actual.iter().zip(&expected) {
+            assert!((a - e).abs() <= 3e-3 * (1.0 + e.abs()), "{a} vs {e}");
+        }
+    }
 }
