@@ -72,7 +72,10 @@ no motor. Máquina de medição: Intel Core i5-13400F, 63,8 GB de RAM, Windows.
   `build_qwen4exp`; `Architecture::Qwen4`, `Model::Qwen4`/`Cache::Qwen4`,
   `Runtime::open*` por `GgufSet`, tokenizer `qwen4`/`qwen35`; `inspect`,
   `bench`, `generate`, `chat` e servidor aceitam o primeiro shard. O `chat`
-  usa fallback ChatML, sem o bloco de raciocínio do template real.
+  reconhece o template Qwen4 em texto puro: mensagem de sistema com esforço
+  de raciocínio fixo em `high`, ChatML e bloco `<think>` nas respostas e no
+  prompt de geração; tools e parâmetros configuráveis ficam para o template
+  Jinja completo.
 - **B6 — Paridade e desempenho (parcial):** kernels AVX2 de Q5_K/IQ4_XS,
   gate/up/down dos especialistas agrupados num despacho do pool
   (`mat_vec_group`/`mat_vec_many`), compartilhado fora do grupo misto, spin
@@ -146,7 +149,8 @@ não o melhor número isolado.
    llama.cpp no prompt 128.
 2. Revisar o perfil de decode após a vetorização do núcleo QSA e da delta
    net; o `mix` já é vetorizado e limitado pela banda dos pesos Q8_0.
-3. Template Qwen4 completo (bloco de raciocínio, tools).
+3. Template Qwen4 com tools e parâmetros de raciocínio configuráveis (texto
+   puro com `<think>` já implementado).
 4. Cache de especialistas, GPU híbrida (ativos na GPU, resto na CPU), MTP
    (`nextn`) e contexto longo com KV compactado.
 

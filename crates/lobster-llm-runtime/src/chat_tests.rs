@@ -68,6 +68,35 @@ fn renderiza_chatml() {
 }
 
 #[test]
+fn renderiza_qwen4_texto_com_bloco_de_raciocinio() {
+    let jinja = "{% set effort = reasoning_effort | default('high') %}{{ '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' + '<|im_end|>\\n' }}{% for message in messages %}{{ '<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>\\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{{ '<think>' }}{% endif %}";
+    let template = ChatTemplate::from_jinja(jinja, "").expect("template Qwen4");
+    assert_eq!(template, ChatTemplate::Qwen4);
+    let messages = [
+        ChatMessage::system("Sistema"),
+        ChatMessage::user("Pergunta"),
+        ChatMessage::assistant("  Resposta  "),
+    ];
+    assert_eq!(
+        template.render(&messages, true).expect("render"),
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+         <|im_start|>system\nSistema<|im_end|>\n\
+         <|im_start|>user\nPergunta<|im_end|>\n\
+         <|im_start|>assistant\n<think></think>Resposta<|im_end|>\n\
+         <|im_start|>assistant\n<think>"
+    );
+    assert_eq!(
+        template
+            .render(&messages, false)
+            .expect("render sem geração"),
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+         <|im_start|>system\nSistema<|im_end|>\n\
+         <|im_start|>user\nPergunta<|im_end|>\n\
+         <|im_start|>assistant\n<think></think>Resposta<|im_end|>\n"
+    );
+}
+
+#[test]
 fn rejeita_template_desconhecido_e_mensagens_vazias() {
     assert!(matches!(
         ChatTemplate::from_jinja("{{ messages }}", ""),

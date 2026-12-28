@@ -83,6 +83,11 @@ pub enum ChatTemplate {
     ChatMl,
     /// Turnos Gemma 4 com o papel `model` para respostas.
     Gemma4,
+    /// Qwen4 em texto puro: sistema de esforço de raciocínio fixo em `high`,
+    /// mensagens ChatML e bloco `<think>` na resposta e no prompt de geração.
+    /// Tools e parâmetros de raciocínio configuráveis ficam para o template
+    /// Jinja completo.
+    Qwen4,
 }
 
 impl ChatTemplate {
@@ -112,6 +117,12 @@ impl ChatTemplate {
     pub fn from_jinja(template: &str, eos_token: &str) -> Result<Self, RuntimeError> {
         if template.contains("<|turn>") && template.contains("<turn|>") {
             return Ok(Self::Gemma4);
+        }
+        if template.contains("<think>")
+            && template.contains("Reasoning effort is set to")
+            && template.contains("<|im_start|>")
+        {
+            return Ok(Self::Qwen4);
         }
         if template.contains("<|im_start|>") && template.contains("<|im_end|>") {
             return Ok(Self::ChatMl);
@@ -184,6 +195,30 @@ impl ChatTemplate {
                 }
                 if add_generation_prompt {
                     prompt.push_str("<|im_start|>assistant\n");
+                }
+            }
+            Self::Qwen4 => {
+                prompt.push_str("<|im_start|>system\n");
+                prompt.push_str("Reasoning effort is set to high.");
+                prompt.push_str("<|im_end|>\n");
+                for message in messages {
+                    match message.role {
+                        Role::Assistant => {
+                            prompt.push_str("<|im_start|>assistant\n<think></think>");
+                            prompt.push_str(message.content.trim());
+                            prompt.push_str("<|im_end|>\n");
+                        }
+                        role => {
+                            prompt.push_str("<|im_start|>");
+                            prompt.push_str(role.as_str());
+                            prompt.push('\n');
+                            prompt.push_str(&message.content);
+                            prompt.push_str("<|im_end|>\n");
+                        }
+                    }
+                }
+                if add_generation_prompt {
+                    prompt.push_str("<|im_start|>assistant\n<think>");
                 }
             }
         }
