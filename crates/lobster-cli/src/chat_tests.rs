@@ -42,6 +42,20 @@ fn padroes_e_opcoes() {
     assert_eq!(options.sampling.temperature, 0.5);
     assert_eq!(options.sampling.top_k, 10);
     assert_eq!(options.sampling.seed, 7);
+
+    let options = parse(&args(&[
+        "m.gguf",
+        "--reasoning-effort",
+        "low",
+        "--enable-thinking",
+        "false",
+        "--preserve-thinking",
+        "false",
+    ]))
+    .expect("opções de raciocínio");
+    assert_eq!(options.reasoning_effort, Some(ReasoningEffort::Low));
+    assert_eq!(options.enable_thinking, Some(false));
+    assert!(!options.preserve_thinking);
 }
 
 #[test]
@@ -53,4 +67,6 @@ fn argumentos_invalidos() {
     assert!(parse(&args(&["m.gguf", "--temp", "-1"])).is_err());
     assert!(parse(&args(&["m.gguf", "--threads", "0"])).is_err());
     assert!(parse(&args(&["m.gguf", "--max", "x"])).is_err());
+    assert!(parse(&args(&["m.gguf", "--reasoning-effort", "extremo"])).is_err());
+    assert!(parse(&args(&["m.gguf", "--enable-thinking", "talvez"])).is_err());
 }

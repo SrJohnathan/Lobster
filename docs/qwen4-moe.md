@@ -75,7 +75,8 @@ no motor. Máquina de medição: Intel Core i5-13400F, 63,8 GB de RAM, Windows.
   reconhece o template Qwen4 em texto puro com `reasoning_effort`
   (`xhigh`/`high`/`low`/`off`), `enable_thinking`, `preserve_thinking`,
   bloco `<think>` nas respostas/prompt de geração e renderização de `tools`,
-  `tool_calls` e mensagens `tool`.
+  `tool_calls` e mensagens `tool`; o CLI `chat` aceita
+  `--reasoning-effort`, `--enable-thinking` e `--preserve-thinking`.
 - **B6 — Paridade e desempenho (parcial):** kernels AVX2 de Q5_K/IQ4_XS,
   gate/up/down dos especialistas agrupados num despacho do pool
   (`mat_vec_group`/`mat_vec_many`), compartilhado fora do grupo misto, spin

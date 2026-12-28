@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use lobster_llm_gguf::GgufSet;
 use lobster_llm_runtime::{
-    BackendKind, ChatMessage, ChatTemplate, GenerationConfig, Runtime, SamplingParams, Session,
-    StopSequences,
+    BackendKind, ChatMessage, ChatRenderOptions, ChatTemplate, GenerationConfig, ReasoningEffort,
+    Runtime, SamplingParams, Session, StopSequences,
 };
 use lobster_llm_tokenizer::Tokenizer;
 
@@ -33,6 +33,12 @@ pub struct ChatOptions {
     pub sampling: SamplingParams,
     /// Sequências de parada opcionais.
     pub stop: Vec<String>,
+    /// Esforço de raciocínio do template Qwen4.
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Liga/desliga raciocínio do template Qwen4.
+    pub enable_thinking: Option<bool>,
+    /// Mantém raciocínio de turnos antigos no prompt.
+    pub preserve_thinking: bool,
 }
 
 impl ChatOptions {
@@ -50,6 +56,9 @@ impl ChatOptions {
             backend: BackendKind::Cpu,
             sampling: SamplingParams::default(),
             stop: Vec::new(),
+            reasoning_effort: None,
+            enable_thinking: None,
+            preserve_thinking: true,
         }
     }
 
@@ -114,6 +123,37 @@ pub fn parse(args: &[String]) -> Result<ChatOptions, String> {
                     .cloned()
                     .ok_or_else(|| "--stop exige um texto".to_owned())?,
             ),
+            "--reasoning-effort" => {
+                let text = value
+                    .cloned()
+                    .ok_or_else(|| "--reasoning-effort exige xhigh, high, low ou off".to_owned())?;
+                options.reasoning_effort = Some(match text.as_str() {
+                    "xhigh" => ReasoningEffort::XHigh,
+                    "high" => ReasoningEffort::High,
+                    "low" => ReasoningEffort::Low,
+                    "off" => ReasoningEffort::Off,
+                    other => {
+                        return Err(format!("--reasoning-effort inválido: {other}"));
+                    }
+                });
+            }
+            "--enable-thinking" => {
+                let text = value
+                    .cloned()
+                    .ok_or_else(|| "--enable-thinking exige true ou false".to_owned())?;
+                options.enable_thinking = Some(
+                    text.parse::<bool>()
+                        .map_err(|_| "--enable-thinking exige true ou false".to_owned())?,
+                );
+            }
+            "--preserve-thinking" => {
+                let text = value
+                    .cloned()
+                    .ok_or_else(|| "--preserve-thinking exige true ou false".to_owned())?;
+                options.preserve_thinking = text
+                    .parse::<bool>()
+                    .map_err(|_| "--preserve-thinking exige true ou false".to_owned())?;
+            }
             other => return Err(format!("opção desconhecida em chat: {other}")),
         }
         index += 2;
@@ -133,8 +173,14 @@ fn run_turn(
     options: &ChatOptions,
 ) -> Result<(), String> {
     history.push(ChatMessage::user(user_message));
+    let render_options = ChatRenderOptions {
+        reasoning_effort: options.reasoning_effort,
+        enable_thinking: options.enable_thinking,
+        preserve_thinking: options.preserve_thinking,
+        tools: Vec::new(),
+    };
     let rendered = template
-        .render(history, true)
+        .render_with_options(history, true, &render_options)
         .map_err(|err| err.to_string())?;
     let prompt_ids = match tokenizer.encode_with_special(&rendered, true) {
         Ok(ids) => ids,
