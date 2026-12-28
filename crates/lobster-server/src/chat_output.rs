@@ -4,11 +4,23 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
+const OPEN: &str = "<think>";
+const CLOSE: &str = "</think>";
+
 /// Saída do assistente separada em raciocínio, conteúdo e tool calls.
 pub(crate) struct ParsedOutput {
     pub(crate) reasoning: Option<String>,
     pub(crate) content: String,
     pub(crate) tool_calls: Vec<Value>,
+}
+
+/// Pedaço de saída incremental do assistente.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DeltaPiece {
+    /// Texto de raciocínio (`reasoning_content`).
+    Reasoning(String),
+    /// Texto de resposta (`content`).
+    Content(String),
 }
 
 // Lê o valor de um parâmetro: tenta JSON e cai em string.
@@ -29,7 +41,6 @@ fn parse_tool_call(block: &str, index: usize) -> Option<Value> {
         let after = after.strip_prefix('\n').unwrap_or(after);
         let (value, next) = after.split_once('\n')?;
         if !next.starts_with("</parameter>") {
-            // Valor com quebras internas: procura o fechamento do parâmetro.
             let end = next.find("\n</parameter>")?;
             let full = format!("{value}\n{}", &next[..end]);
             arguments.insert(key.trim().to_owned(), parse_value(&full));
@@ -50,16 +61,27 @@ fn parse_tool_call(block: &str, index: usize) -> Option<Value> {
     }))
 }
 
-/// Separa `<think>`, `<tool_call>` e o texto restante da resposta.
-pub(crate) fn parse(text: &str) -> ParsedOutput {
+/// Separa raciocínio, `<tool_call>` e texto da resposta completa.
+///
+/// `thinking_open` indica que o prompt terminou com `<think>` (o modelo começa
+/// pelo raciocínio e fecha com `</think>`).
+pub(crate) fn parse(text: &str, thinking_open: bool) -> ParsedOutput {
     let trimmed = text.trim_start();
-    let (reasoning, body) = if let Some(rest) = trimmed.strip_prefix("<think>") {
-        match rest.find("</think>") {
+    let (reasoning, body) = if let Some(rest) = trimmed.strip_prefix(OPEN) {
+        match rest.find(CLOSE) {
             Some(index) => (
                 Some(rest[..index].trim().to_owned()),
-                &rest[index + "</think>".len()..],
+                &rest[index + CLOSE.len()..],
             ),
             None => (Some(rest.trim().to_owned()), ""),
+        }
+    } else if thinking_open {
+        match text.find(CLOSE) {
+            Some(index) => (
+                Some(text[..index].trim().to_owned()),
+                &text[index + CLOSE.len()..],
+            ),
+            None => (Some(text.trim().to_owned()), ""),
         }
     } else {
         (None, text)
@@ -71,7 +93,6 @@ pub(crate) fn parse(text: &str) -> ParsedOutput {
         content.push_str(&cursor[..start]);
         let after = &cursor[start..];
         let Some(end) = after.find("</tool_call>") else {
-            // Bloco incompleto (geração cortada): mantém como texto.
             content.push_str(after);
             cursor = "";
             break;
@@ -92,6 +113,99 @@ pub(crate) fn parse(text: &str) -> ParsedOutput {
     }
 }
 
+/// Separa incrementalmente raciocínio e conteúdo em streaming.
+pub(crate) struct ThinkStream {
+    thinking_open: bool,
+    buffer: String,
+    content: bool,
+    started: bool,
+}
+
+impl ThinkStream {
+    /// Cria o separador; `thinking_open` é o estado do prompt de geração.
+    pub(crate) fn new(thinking_open: bool) -> Self {
+        Self {
+            thinking_open,
+            buffer: String::new(),
+            content: false,
+            started: false,
+        }
+    }
+
+    // Prefixo mais longo do buffer que pode ser começo de `</think>`.
+    fn hold_suffix(&self) -> usize {
+        let max = CLOSE.len().min(self.buffer.len());
+        (1..=max)
+            .rev()
+            .find(|&len| self.buffer.ends_with(&CLOSE[..len]))
+            .unwrap_or(0)
+    }
+
+    /// Processa um pedaço de texto e devolve os pedaços já classificados.
+    pub(crate) fn push(&mut self, delta: &str) -> Vec<DeltaPiece> {
+        self.buffer.push_str(delta);
+        let mut pieces = Vec::new();
+        loop {
+            if self.content {
+                if !self.buffer.is_empty() {
+                    pieces.push(DeltaPiece::Content(std::mem::take(&mut self.buffer)));
+                }
+                break;
+            }
+            if !self.thinking_open && !self.started {
+                if self.buffer.is_empty() {
+                    break;
+                }
+                if let Some(rest) = self.buffer.strip_prefix(OPEN) {
+                    let rest = rest.to_owned();
+                    self.buffer = rest;
+                    self.thinking_open = true;
+                    self.started = true;
+                    continue;
+                }
+                if OPEN.starts_with(&self.buffer) {
+                    break;
+                }
+                self.content = true;
+                continue;
+            }
+            if !self.content && self.buffer.starts_with(OPEN) && self.thinking_open {
+                self.buffer.drain(..OPEN.len());
+            }
+            self.started = true;
+            if let Some(index) = self.buffer.find(CLOSE) {
+                if index > 0 {
+                    pieces.push(DeltaPiece::Reasoning(self.buffer[..index].to_owned()));
+                }
+                self.buffer.drain(..index + CLOSE.len());
+                self.content = true;
+                continue;
+            }
+            let hold = self.hold_suffix();
+            let emit = self.buffer.len() - hold;
+            if emit > 0 {
+                pieces.push(DeltaPiece::Reasoning(self.buffer[..emit].to_owned()));
+                self.buffer.drain(..emit);
+            }
+            break;
+        }
+        pieces
+    }
+
+    /// Finaliza e devolve o que sobrou no buffer.
+    pub(crate) fn finish(&mut self) -> Vec<DeltaPiece> {
+        if self.buffer.is_empty() {
+            return Vec::new();
+        }
+        let text = std::mem::take(&mut self.buffer);
+        if self.content || !self.thinking_open {
+            vec![DeltaPiece::Content(text)]
+        } else {
+            vec![DeltaPiece::Reasoning(text)]
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,7 +215,7 @@ mod tests {
         let text = "<think>pensando\nmais</think>Vou somar.\
                     <tool_call>\n<function=soma>\n<parameter=a>\n1\n</parameter>\
                     \n<parameter=b>\ntexto\n</parameter>\n</function>\n</tool_call>";
-        let parsed = parse(text);
+        let parsed = parse(text, true);
         assert_eq!(parsed.reasoning.as_deref(), Some("pensando\nmais"));
         assert_eq!(parsed.content, "Vou somar.");
         assert_eq!(parsed.tool_calls.len(), 1);
@@ -111,10 +225,43 @@ mod tests {
     }
 
     #[test]
+    fn raciocinio_sem_tag_de_abertura_quando_prompt_abriu() {
+        let parsed = parse("penso</think>resposta", true);
+        assert_eq!(parsed.reasoning.as_deref(), Some("penso"));
+        assert_eq!(parsed.content, "resposta");
+        let truncated = parse("só pensando", true);
+        assert_eq!(truncated.reasoning.as_deref(), Some("só pensando"));
+        assert!(truncated.content.is_empty());
+    }
+
+    #[test]
     fn texto_sem_tags_fica_intacto() {
-        let parsed = parse("  Olá mundo  ");
+        let parsed = parse("  Olá mundo  ", false);
         assert!(parsed.reasoning.is_none());
         assert_eq!(parsed.content, "Olá mundo");
         assert!(parsed.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn stream_separa_tag_cortada_entre_deltas() {
+        let mut stream = ThinkStream::new(true);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for delta in ["pens", "ando</thi", "nk>Olá", " mundo"] {
+            for piece in stream.push(delta) {
+                match piece {
+                    DeltaPiece::Reasoning(text) => reasoning.push_str(&text),
+                    DeltaPiece::Content(text) => content.push_str(&text),
+                }
+            }
+        }
+        for piece in stream.finish() {
+            match piece {
+                DeltaPiece::Reasoning(text) => reasoning.push_str(&text),
+                DeltaPiece::Content(text) => content.push_str(&text),
+            }
+        }
+        assert_eq!(reasoning, "pensando");
+        assert_eq!(content, "Olá mundo");
     }
 }

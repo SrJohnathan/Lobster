@@ -77,6 +77,18 @@ impl Default for ChatRenderOptions {
     }
 }
 
+impl ChatRenderOptions {
+    /// Esforço de raciocínio efetivo como o template Qwen4 resolve.
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`RuntimeError::InvalidChat`] para combinações conflitantes de
+    /// `enable_thinking` e `reasoning_effort`.
+    pub fn resolved_effort(&self) -> Result<ReasoningEffort, RuntimeError> {
+        resolve_effort(self)
+    }
+}
+
 // Resolve o esforço efetivo como o template Jinja do Qwen4.
 fn resolve_effort(options: &ChatRenderOptions) -> Result<ReasoningEffort, RuntimeError> {
     if options.enable_thinking == Some(true)

@@ -50,6 +50,12 @@ pub(crate) fn handle(
         state.next_id.fetch_add(1, Ordering::Relaxed)
     );
     let created = params::now_secs();
+    let thinking_open = state.template == lobster_llm_runtime::ChatTemplate::Qwen4
+        && request
+            .render
+            .resolved_effort()
+            .map_err(|err| ApiError::BadRequest(err.to_string()))?
+            != lobster_llm_runtime::ReasoningEffort::Off;
 
     if request.stream {
         if request.logprobs {
@@ -67,6 +73,7 @@ pub(crate) fn handle(
             &model,
             created,
             request.max_tokens,
+            thinking_open,
             stream,
         );
     }
@@ -114,7 +121,7 @@ pub(crate) fn handle(
     } else {
         false
     };
-    let parsed = crate::chat_output::parse(&text);
+    let parsed = crate::chat_output::parse(&text, thinking_open);
     let finish = if stopped {
         "stop"
     } else if !parsed.tool_calls.is_empty() {
@@ -177,6 +184,31 @@ fn chat_logprobs(
         .collect()
 }
 
+// Envia pedaços classificados como `reasoning_content` ou `content`.
+fn write_pieces(
+    stream: &mut TcpStream,
+    pieces: Vec<crate::chat_output::DeltaPiece>,
+    id: &str,
+    model: &str,
+    created: u64,
+) -> bool {
+    for piece in pieces {
+        let delta = match piece {
+            crate::chat_output::DeltaPiece::Reasoning(text) => json!({"reasoning_content": text}),
+            crate::chat_output::DeltaPiece::Content(text) => json!({"content": text}),
+        };
+        let chunk = json!({
+            "id": id, "object": "chat.completion.chunk", "created": created,
+            "model": model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+        });
+        if http::write_sse_data(stream, &chunk).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Envia a resposta em SSE, respeitando sequências de parada.
 #[allow(clippy::too_many_arguments)]
 fn stream_chat(
@@ -189,8 +221,11 @@ fn stream_chat(
     model: &str,
     created: u64,
     max_tokens: usize,
+    thinking_open: bool,
     stream: &mut TcpStream,
 ) -> Result<(), ApiError> {
+    use crate::chat_output::ThinkStream;
+
     http::start_sse(stream)?;
     let first = json!({
         "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
@@ -199,6 +234,7 @@ fn stream_chat(
     if http::write_sse_data(stream, &first).is_err() {
         return Ok(());
     }
+    let mut parser = ThinkStream::new(thinking_open);
     let mut generated = Vec::new();
     let mut last_text = String::new();
     let mut stopped = false;
@@ -209,16 +245,9 @@ fn stream_chat(
             generated.push(token);
             last_text = state.tokenizer.decode(&generated).unwrap_or_default();
             let (delta, hit) = stops.process(&last_text);
-            if !delta.is_empty() {
-                let chunk = json!({
-                    "id": id, "object": "chat.completion.chunk", "created": created,
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": null}]
-                });
-                if http::write_sse_data(stream, &chunk).is_err() {
-                    write_failed = true;
-                    return false;
-                }
+            if !delta.is_empty() && !write_pieces(stream, parser.push(&delta), id, model, created) {
+                write_failed = true;
+                return false;
             }
             if hit {
                 stopped = true;
@@ -235,14 +264,13 @@ fn stream_chat(
     }
     let tail = stops.flush(&last_text);
     if !tail.is_empty() {
-        let chunk = json!({
-            "id": id, "object": "chat.completion.chunk", "created": created,
-            "model": model,
-            "choices": [{"index": 0, "delta": {"content": tail}, "finish_reason": null}]
-        });
-        if http::write_sse_data(stream, &chunk).is_err() {
+        let mut pieces = parser.push(&tail);
+        pieces.extend(parser.finish());
+        if !write_pieces(stream, pieces, id, model, created) {
             return Ok(());
         }
+    } else if !write_pieces(stream, parser.finish(), id, model, created) {
+        return Ok(());
     }
     let finish = if stopped {
         "stop"
