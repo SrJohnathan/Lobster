@@ -61,10 +61,11 @@ documentos de cada tema em `docs/`.
   gate/up/down dos especialistas, SIMD do token, pré-carga de pesos lineares
   e prefill em lote. Paridade com o llama.cpp dentro da regra adotada
   (top-1 em 14 de 15 posições, top-4 igual em todas; a troca é quase
-  empate). Benchmark em CPU (i5-13400F, 4 threads fixados): decode
-  6,58 tok/s contra 6,77 do llama.cpp (empate dentro do ruído) e prefill em
-  lote 11,71 contra 12,51 tok/s (~94%). Detalhes, decisões e números em
-  [docs/qwen4-moe.md](docs/qwen4-moe.md).
+  empate). Benchmark em CPU (i5-13400F, 4 threads fixados em P-cores,
+  medição intercalada): prefill em lote ~20,0 tok/s contra ~19,2 do
+  llama.cpp no prompt 16 e ~34,5–35,4 contra ~35,8 no prompt 128; decode ~6,7
+  contra ~7,3 tok/s na última janela (já empatou em janela anterior).
+  Detalhes, decisões e números em [docs/qwen4-moe.md](docs/qwen4-moe.md).
 
 ## Pendente
 
@@ -80,9 +81,9 @@ documentos de cada tema em `docs/`.
   autenticação, limite de concorrência e teste e2e do servidor; templates
   Jinja arbitrários; cache incremental entre turnos no `chat`/servidor.
 - Validar GPU em outro driver/hardware, incluindo adaptadores integrados.
-- Qwen4: kernel de múltiplos tokens para Q5_K/IQ4_XS no `mat_mul` (gargalo
-  atual do prefill em lote), template com bloco de raciocínio e ferramentas,
-  cache de especialistas, GPU híbrida, MTP (`nextn`) e contexto longo.
+- Qwen4: revisar o perfil de prefill após o `mat_mul_id` agrupado e o
+  chunk 128, template com bloco de raciocínio e ferramentas, cache de
+  especialistas, GPU híbrida, MTP (`nextn`) e contexto longo.
 
 ## Decisões registradas
 

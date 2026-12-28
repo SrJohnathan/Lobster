@@ -1,9 +1,10 @@
 //! Testes do forward MoE em lote contra o caminho por token.
 
 use lobster_core_cpu::CpuBackend;
-use lobster_core_tensor::{Shape, Tensor};
+use lobster_core_quant::q4_k;
+use lobster_core_tensor::{DType, Shape, Tensor};
 
-use super::common::{assert_close, pseudo_values, q8_matrix, stack_from};
+use super::common::{assert_close, pseudo_values, q8_matrix, stack_from, stack_from_dtype};
 use crate::ModelError;
 use crate::moe::{MoeBatchScratch, MoeLayer, MoeScratch, SharedExpert};
 
@@ -95,6 +96,72 @@ fn lote_moe_sem_compartilhado_equivale_ao_por_token() {
 fn lote_moe_de_um_token_equivale_ao_por_token() {
     let layer = build_layer(true);
     assert_batch_matches(&layer, 1);
+}
+
+// Quantiza uma matriz Q4_K com valores pseudoaleatórios.
+fn q4_matrix(seed: u64, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+    let values = pseudo_values(seed, rows * cols, scale);
+    let mut bytes = vec![0u8; rows * cols / q4_k::BLOCK_VALUES * q4_k::BLOCK_BYTES];
+    q4_k::quantize_row(&values, &mut bytes).expect("quantizar Q4_K");
+    bytes
+}
+
+// Camada MoE com especialistas Q4_K, para exercitar o `mat_mul_many` agrupado.
+fn build_layer_q4k() -> MoeLayer {
+    let (n_embd, n_ff, n_expert, k) = (256usize, 256usize, 4usize, 2usize);
+    let router = Tensor::from_f32(
+        Shape::new(vec![n_expert, n_embd]),
+        pseudo_values(960, n_expert * n_embd, 0.1),
+    )
+    .expect("roteador F32");
+    let mut gate_bytes = Vec::new();
+    let mut up_bytes = Vec::new();
+    let mut down_bytes = Vec::new();
+    for expert in 0..n_expert {
+        gate_bytes.push(q4_matrix(970 + expert as u64, n_ff, n_embd, 0.08));
+        up_bytes.push(q4_matrix(980 + expert as u64, n_ff, n_embd, 0.08));
+        down_bytes.push(q4_matrix(990 + expert as u64, n_embd, n_ff, 0.08));
+    }
+    MoeLayer::new(
+        router,
+        stack_from_dtype(DType::Q4_K, &gate_bytes, n_ff, n_embd),
+        stack_from_dtype(DType::Q4_K, &up_bytes, n_ff, n_embd),
+        stack_from_dtype(DType::Q4_K, &down_bytes, n_embd, n_ff),
+        k,
+        1.0,
+        None,
+    )
+    .expect("camada MoE Q4_K válida")
+}
+
+#[test]
+fn lote_moe_q4k_com_pool_equivale_ao_por_token() {
+    let layer = build_layer_q4k();
+    let batch = 5;
+    let n_embd = layer.n_embd();
+    let backend = CpuBackend::with_repack_limit(4, 0).expect("pool");
+    let inputs: Vec<f32> = pseudo_values(995, batch * n_embd, 0.2);
+    let mut expected = vec![0.0f32; batch * n_embd];
+    let mut single = MoeScratch::new(&layer).expect("workspace MoE");
+    for token in 0..batch {
+        let input = &inputs[token * n_embd..(token + 1) * n_embd];
+        let output = &mut expected[token * n_embd..(token + 1) * n_embd];
+        layer
+            .forward(&backend, input, output, &mut single)
+            .expect("forward por token");
+    }
+    let input_tensor = Tensor::from_f32(Shape::new(vec![batch, n_embd]), inputs).expect("lote F32");
+    let mut output_tensor = Tensor::zeros_f32(Shape::new(vec![batch, n_embd])).expect("saída F32");
+    let mut scratch = MoeBatchScratch::new(&layer, batch).expect("workspace em lote");
+    layer
+        .forward_batch(&backend, &input_tensor, &mut output_tensor, &mut scratch)
+        .expect("forward em lote");
+    assert_close(
+        output_tensor.as_f32().expect("saída F32"),
+        &expected,
+        1e-4,
+        "MoE Q4_K em lote",
+    );
 }
 
 #[test]

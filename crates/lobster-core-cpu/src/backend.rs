@@ -148,6 +148,22 @@ impl Backend for CpuBackend {
         batch::mat_mul(self, weight, input, output)
     }
 
+    fn mat_mul_id(
+        &self,
+        weights: &[Tensor],
+        input: &Tensor,
+        row_map: &[usize],
+        ids: &[usize],
+        output: &mut Tensor,
+    ) -> Result<(), BackendError> {
+        if self.pool().is_some() && crate::ops_quant_mat_mul_id::eligible(weights, input, output) {
+            return crate::ops_quant_mat_mul_id::mat_mul_id(
+                self, weights, input, row_map, ids, output,
+            );
+        }
+        lobster_core_backend::mat_mul_id_fallback(self, weights, input, row_map, ids, output)
+    }
+
     fn embedding_batch(
         &self,
         table: &Tensor,

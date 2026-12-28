@@ -16,7 +16,7 @@ use crate::simd_avx2::hsum_float_8;
 /// # Safety
 /// Requer AVX2, garantido pelos chamadores.
 #[target_feature(enable = "avx2,fma")]
-unsafe fn mul_add_i8(x: __m256i, y: __m256i) -> __m256i {
+pub(super) unsafe fn mul_add_i8(x: __m256i, y: __m256i) -> __m256i {
     let abs_x = _mm256_sign_epi8(x, x);
     let signed_y = _mm256_sign_epi8(y, x);
     _mm256_maddubs_epi16(abs_x, signed_y)
@@ -27,7 +27,7 @@ unsafe fn mul_add_i8(x: __m256i, y: __m256i) -> __m256i {
 /// # Safety
 /// Requer AVX2 (leitura de 16 bytes de uma tabela estática).
 #[target_feature(enable = "avx2,fma")]
-unsafe fn values_128() -> __m128i {
+pub(super) unsafe fn values_128() -> __m128i {
     // SAFETY: `KVALUES` tem 16 bytes e `loadu` aceita ponteiro desalinhado.
     unsafe { _mm_loadu_si128(iq4_nl::KVALUES.as_ptr().cast::<__m128i>()) }
 }

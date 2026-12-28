@@ -73,6 +73,27 @@ pub(super) fn selected(
     let group = n_heads / n_kv;
     let mut output = vec![0.0f32; n_heads * head_dim];
     let mut scores = vec![0.0f32; selected.len()];
+    #[cfg(target_arch = "x86_64")]
+    if head_dim % 8 == 0 && super::super::simd::available() {
+        // SAFETY: AVX2/FMA detectados, `head_dim` múltiplo de 8, `n_heads % n_kv
+        // == 0` e `selected` já foi validado dentro da capacidade.
+        unsafe {
+            super::super::simd::selected_attention(
+                query,
+                keys,
+                values,
+                selected,
+                n_heads,
+                n_kv,
+                head_dim,
+                capacity,
+                scale,
+                &mut scores,
+                &mut output,
+            );
+        }
+        return Ok(output);
+    }
     for head in 0..n_heads {
         let kv = head / group;
         let q = &query[head * head_dim..(head + 1) * head_dim];

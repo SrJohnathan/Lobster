@@ -9,11 +9,13 @@
 
 mod attention;
 mod error;
+mod mat_mul_id;
 mod plan;
 
 use lobster_core_tensor::Tensor;
 
 pub use error::BackendError;
+pub use mat_mul_id::fallback as mat_mul_id_fallback;
 pub use plan::{DevicePlan, DeviceTensorId};
 
 /// Convenção de pareamento do RoPE.
@@ -110,6 +112,34 @@ pub trait Backend: Send + Sync {
             self.mat_vec(weight, input, output)?;
         }
         Ok(())
+    }
+
+    /// Executa produtos matriz-matriz escolhendo o peso por linha de saída.
+    ///
+    /// - `weights`: lista de pesos `[linhas, colunas]` de mesma forma;
+    /// - `input`: rank 2, forma `[n_linhas_entrada, colunas]`;
+    /// - `row_map` e `ids`: mesmo tamanho `n_saida`, escolhendo a linha de
+    ///   `input` e o peso de `weights` de cada linha de saída;
+    /// - `output`: rank 2, forma `[n_saida, linhas]`.
+    ///
+    /// Para cada atribuição `i`, escreve
+    /// `output[i] = weights[ids[i]] * input[row_map[i]]`. Serve ao MoE em lote
+    /// sem gather por especialista: `gate`/`up` usam `row_map` para os tokens
+    /// originais e `down` usa o mapeamento identidade sobre as ativações.
+    /// A implementação padrão agrupa por especialista e chama [`Self::mat_mul`].
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de forma, parâmetro ou tipo conforme a validação.
+    fn mat_mul_id(
+        &self,
+        weights: &[Tensor],
+        input: &Tensor,
+        row_map: &[usize],
+        ids: &[usize],
+        output: &mut Tensor,
+    ) -> Result<(), BackendError> {
+        mat_mul_id::fallback(self, weights, input, row_map, ids, output)
     }
 
     /// RMSNorm: `output[i] = input[i] * weight[i] / sqrt(mean(input^2) + epsilon)`.

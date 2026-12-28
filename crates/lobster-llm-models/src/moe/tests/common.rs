@@ -33,21 +33,24 @@ pub(super) fn q8_matrix(seed: u64, rows: usize, cols: usize, scale: f32) -> (Vec
 
 // Monta uma pilha de especialistas a partir dos bytes de cada especialista.
 pub(super) fn stack_from(expert_bytes: &[Vec<u8>], rows: usize, cols: usize) -> ExpertStack {
+    stack_from_dtype(DType::Q8_0, expert_bytes, rows, cols)
+}
+
+// Monta uma pilha de especialistas do tipo quantizado indicado.
+pub(super) fn stack_from_dtype(
+    dtype: DType,
+    expert_bytes: &[Vec<u8>],
+    rows: usize,
+    cols: usize,
+) -> ExpertStack {
     let mut data = Vec::new();
     for bytes in expert_bytes {
         data.extend_from_slice(bytes);
     }
     let len = data.len();
     let source: SharedBytes = Arc::new(data);
-    ExpertStack::from_shared(
-        DType::Q8_0,
-        [rows, cols],
-        expert_bytes.len(),
-        source,
-        0,
-        len,
-    )
-    .expect("montar pilha de especialistas")
+    ExpertStack::from_shared(dtype, [rows, cols], expert_bytes.len(), source, 0, len)
+        .expect("montar pilha de especialistas")
 }
 
 // Produto matriz-vetor escalar com matriz row-major `[rows, cols]`.

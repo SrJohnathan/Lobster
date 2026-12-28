@@ -23,10 +23,11 @@ use super::profile::{self, Section, Timer};
 /// Quantidade padrão de tokens processados por chunk no prefill.
 ///
 /// O chunk maior amortiza a leitura dos pesos (sobretudo os especialistas
-/// MoE) por mais tokens; o limite prático é a memória dos buffers temporários
-/// e o tamanho de prompt típico. `LOBSTER_QWEN4_PREFILL_CHUNK` sobrescreve o
+/// MoE) por mais tokens e aumenta a reutilização por especialista; 128 tokens
+/// mediram ~31 tok/s no prompt 128 contra ~22 tok/s com 32, com poucos MB a
+/// mais de buffers temporários. `LOBSTER_QWEN4_PREFILL_CHUNK` sobrescreve o
 /// valor para medição A/B (mínimo 1).
-const DEFAULT_CHUNK: usize = 32;
+const DEFAULT_CHUNK: usize = 128;
 
 /// Tamanho do chunk de prefill configurado no ambiente.
 pub(super) fn prefill_chunk() -> usize {
@@ -102,6 +103,7 @@ impl Qwen4Model {
         let mut inject = Tensor::zeros_f32(Shape::new(vec![n, hc_count]))?;
         let mut block = Tensor::zeros_f32(Shape::new(vec![n, n_embd]))?;
         let mut hc_scratch = HcBatchScratch::new(n_embd, hc_count, config.hc_low_rank, n)?;
+        let mut moe_scratch: Option<MoeBatchScratch> = None;
         for (index, trunk) in self.weights.blocks.iter().enumerate() {
             if let Some(ple) = &self.weights.ple {
                 if ple.layer() == index {
@@ -152,10 +154,18 @@ impl Qwen4Model {
             )?;
             drop(timer);
             let timer = Timer::start(Section::Moe);
-            let mut moe_scratch = MoeBatchScratch::new(&trunk.ffn, n)?;
+            if moe_scratch
+                .as_ref()
+                .is_none_or(|scratch| !scratch.matches(&trunk.ffn, n))
+            {
+                moe_scratch = Some(MoeBatchScratch::new(&trunk.ffn, n)?);
+            }
+            let scratch = moe_scratch
+                .as_mut()
+                .ok_or(ModelError::InvalidConfig("workspace MoE ausente"))?;
             trunk
                 .ffn
-                .forward_batch(backend, &mixed, &mut block, &mut moe_scratch)?;
+                .forward_batch(backend, &mixed, &mut block, scratch)?;
             drop(timer);
             hc::combine_batch(&mut residual, &block, &inject, n_embd)?;
         }

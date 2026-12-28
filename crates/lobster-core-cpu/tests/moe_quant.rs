@@ -155,6 +155,41 @@ fn mat_mul_iq4_q5_bate_com_mat_vec() {
 }
 
 #[test]
+fn mat_mul_iq4_q5_lote_usa_group4_e_bate_com_mat_vec() {
+    let backend = CpuBackend::default();
+    for dtype in [DType::IQ4_XS, DType::Q5_K] {
+        let rows = 5;
+        let cols = dtype.block_values() * 2;
+        let batch = 5;
+        let (quantized, _) = pair(dtype, rows, cols);
+        let input_data = values(0x7a, batch * cols);
+        let input =
+            Tensor::from_f32(Shape::new(vec![batch, cols]), input_data.clone()).expect("lote");
+        let mut output = Tensor::zeros_f32(Shape::new(vec![batch, rows])).expect("saída lote");
+        backend
+            .mat_mul(&quantized, &input, &mut output)
+            .unwrap_or_else(|err| panic!("{}: {err}", dtype.as_str()));
+        let actual = output.as_f32().expect("F32").to_vec();
+        for t in 0..batch {
+            let row_input = Tensor::from_f32(
+                Shape::new(vec![cols]),
+                input_data[t * cols..(t + 1) * cols].to_vec(),
+            )
+            .expect("linha");
+            let mut single = Tensor::zeros_f32(Shape::new(vec![rows])).expect("saída");
+            backend
+                .mat_vec(&quantized, &row_input, &mut single)
+                .unwrap_or_else(|err| panic!("{}: {err}", dtype.as_str()));
+            assert_close(
+                &actual[t * rows..(t + 1) * rows],
+                single.as_f32().expect("F32"),
+                1e-4,
+            );
+        }
+    }
+}
+
+#[test]
 fn embedding_iq4_nl_linha_ple_de_128_valores() {
     let backend = CpuBackend::default();
     let configs: [(DType, usize, usize); 3] = [

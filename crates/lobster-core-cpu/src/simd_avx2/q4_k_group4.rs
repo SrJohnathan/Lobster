@@ -107,50 +107,27 @@ macro_rules! q4_k_group4_body {
                     let q4h = _mm256_and_si256(_mm256_srli_epi16::<4>(q4bits), m4);
                     let off = j * 64;
 
-                    let mut apply_half = |q4: __m256i, sc: __m256i, q_off: usize| {
-                        sumi0 = _mm256_add_epi32(
-                            sumi0,
-                            _mm256_madd_epi16(
-                                sc,
-                                _mm256_maddubs_epi16(
-                                    q4,
-                                    _mm256_loadu_si256(y0.qs.as_ptr().add(q_off).cast::<__m256i>()),
-                                ),
+                    let add_pair = |sumi: &mut __m256i, y: &BlockQ8K| {
+                        let low = _mm256_madd_epi16(
+                            scale_l,
+                            _mm256_maddubs_epi16(
+                                q4l,
+                                _mm256_loadu_si256(y.qs.as_ptr().add(off).cast::<__m256i>()),
                             ),
                         );
-                        sumi1 = _mm256_add_epi32(
-                            sumi1,
-                            _mm256_madd_epi16(
-                                sc,
-                                _mm256_maddubs_epi16(
-                                    q4,
-                                    _mm256_loadu_si256(y1.qs.as_ptr().add(q_off).cast::<__m256i>()),
-                                ),
+                        let high = _mm256_madd_epi16(
+                            scale_h,
+                            _mm256_maddubs_epi16(
+                                q4h,
+                                _mm256_loadu_si256(y.qs.as_ptr().add(off + 32).cast::<__m256i>()),
                             ),
                         );
-                        sumi2 = _mm256_add_epi32(
-                            sumi2,
-                            _mm256_madd_epi16(
-                                sc,
-                                _mm256_maddubs_epi16(
-                                    q4,
-                                    _mm256_loadu_si256(y2.qs.as_ptr().add(q_off).cast::<__m256i>()),
-                                ),
-                            ),
-                        );
-                        sumi3 = _mm256_add_epi32(
-                            sumi3,
-                            _mm256_madd_epi16(
-                                sc,
-                                _mm256_maddubs_epi16(
-                                    q4,
-                                    _mm256_loadu_si256(y3.qs.as_ptr().add(q_off).cast::<__m256i>()),
-                                ),
-                            ),
-                        );
+                        *sumi = _mm256_add_epi32(*sumi, _mm256_add_epi32(low, high));
                     };
-                    apply_half(q4l, scale_l, off);
-                    apply_half(q4h, scale_h, off + 32);
+                    add_pair(&mut sumi0, y0);
+                    add_pair(&mut sumi1, y1);
+                    add_pair(&mut sumi2, y2);
+                    add_pair(&mut sumi3, y3);
                 }
                 acc0 = _mm256_fmadd_ps(_mm256_set1_ps(y0.d * d_w), _mm256_cvtepi32_ps(sumi0), acc0);
                 acc1 = _mm256_fmadd_ps(_mm256_set1_ps(y1.d * d_w), _mm256_cvtepi32_ps(sumi1), acc1);

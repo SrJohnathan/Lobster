@@ -69,7 +69,7 @@ impl MoeLayer {
             .as_f32_mut()
             .ok_or(ModelError::InvalidConfig("saída MoE deve ser F32"))?
             .fill(0.0);
-        self.run_experts(backend, x, output, scratch)?;
+        self.run_experts(backend, input, output, scratch)?;
         if let Some(shared) = &self.shared {
             let _timer = Timer::start(Section::MoeShared);
             let ff = self
@@ -135,60 +135,85 @@ impl MoeLayer {
     }
 
     // Agrupa os tokens por especialista e roda `gate`/`up`/`down` em lote.
+    //
+    // As atribuições saem agrupadas por especialista; `mat_mul_id` quantiza a
+    // entrada uma única vez e mapeia cada atribuição para a linha original do
+    // token, sem gather por especialista.
     fn run_experts(
         &self,
         backend: &dyn Backend,
-        x: &[f32],
+        input: &Tensor,
         output: &mut Tensor,
-        scratch: &MoeBatchScratch,
+        scratch: &mut MoeBatchScratch,
     ) -> Result<(), ModelError> {
-        for (expert, group) in scratch.groups.iter().enumerate() {
-            if group.is_empty() {
-                continue;
-            }
-            let count = group.len();
-            let mut gathered = Vec::with_capacity(count * self.n_embd);
+        let MoeBatchScratch {
+            groups,
+            row_map,
+            ids,
+            identity,
+            gate_out,
+            up_out,
+            act,
+            down_out,
+            ..
+        } = &mut *scratch;
+        let total: usize = groups.iter().map(Vec::len).sum();
+        if total == 0 {
+            return Ok(());
+        }
+        if total != identity.len() {
+            return Err(ModelError::InvalidConfig(
+                "workspace MoE incompatível com o roteamento",
+            ));
+        }
+        row_map.clear();
+        ids.clear();
+        identity.clear();
+        for (expert, group) in groups.iter().enumerate() {
             for &(token, _) in group {
-                gathered.extend_from_slice(&x[token * self.n_embd..(token + 1) * self.n_embd]);
+                let assignment = row_map.len();
+                row_map.push(token);
+                ids.push(expert);
+                identity.push(assignment);
             }
-            let gathered = Tensor::from_f32(Shape::new(vec![count, self.n_embd]), gathered)?;
-            let gate_weight = self
-                .gate_exps
-                .expert(expert)
-                .ok_or(ModelError::InvalidConfig("especialista fora da pilha"))?;
-            let up_weight = self
-                .up_exps
-                .expert(expert)
-                .ok_or(ModelError::InvalidConfig("especialista fora da pilha"))?;
-            let down_weight = self
-                .down_exps
-                .expert(expert)
-                .ok_or(ModelError::InvalidConfig("especialista fora da pilha"))?;
-            let (gate, up) = {
-                let _timer = Timer::start(Section::MoeGateUp);
-                (
-                    project(backend, gate_weight, &gathered, count, self.n_ff)?,
-                    project(backend, up_weight, &gathered, count, self.n_ff)?,
-                )
-            };
-            let mut act = Tensor::zeros_f32(Shape::new(vec![count, self.n_ff]))?;
-            backend.swiglu(&gate, &up, &mut act)?;
-            let down = {
-                let _timer = Timer::start(Section::MoeDown);
-                project(backend, down_weight, &act, count, self.n_embd)?
-            };
-            let down_data = down
-                .as_f32()
-                .ok_or(ModelError::InvalidConfig("saída MoE deve ser F32"))?;
-            let out = output
-                .as_f32_mut()
-                .ok_or(ModelError::InvalidConfig("saída MoE deve ser F32"))?;
-            for (slot, &(token, weight)) in group.iter().enumerate() {
-                let row = &down_data[slot * self.n_embd..(slot + 1) * self.n_embd];
+        }
+        {
+            let _timer = Timer::start(Section::MoeGateUp);
+            backend.mat_mul_id(
+                self.gate_exps.experts(),
+                input,
+                row_map,
+                ids,
+                &mut *gate_out,
+            )?;
+            backend.mat_mul_id(self.up_exps.experts(), input, row_map, ids, &mut *up_out)?;
+        }
+        backend.swiglu(&*gate_out, &*up_out, &mut *act)?;
+        {
+            let _timer = Timer::start(Section::MoeDown);
+            backend.mat_mul_id(
+                self.down_exps.experts(),
+                &*act,
+                identity,
+                ids,
+                &mut *down_out,
+            )?;
+        }
+        let down_data = down_out
+            .as_f32()
+            .ok_or(ModelError::InvalidConfig("saída MoE deve ser F32"))?;
+        let out = output
+            .as_f32_mut()
+            .ok_or(ModelError::InvalidConfig("saída MoE deve ser F32"))?;
+        let mut row_index = 0usize;
+        for group in groups.iter() {
+            for &(token, weight) in group {
+                let row = &down_data[row_index * self.n_embd..(row_index + 1) * self.n_embd];
                 let target = &mut out[token * self.n_embd..(token + 1) * self.n_embd];
                 for (dst, &value) in target.iter_mut().zip(row) {
                     *dst += weight * value;
                 }
+                row_index += 1;
             }
         }
         Ok(())

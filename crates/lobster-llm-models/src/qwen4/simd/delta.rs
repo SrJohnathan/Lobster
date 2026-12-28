@@ -43,11 +43,60 @@ pub(in crate::qwen4) unsafe fn delta_recurrence(
         let beta_h = beta[head];
         let decay_v = _mm256_set1_ps(decay);
         let out_h = &mut out[head * head_dim..(head + 1) * head_dim];
-        for ((row, slot), &vj) in cell
-            .chunks_exact_mut(head_dim)
-            .zip(out_h.iter_mut())
-            .zip(vh)
-        {
+        let mut j = 0usize;
+        // Duas linhas por vez reaproveitam `kh`/`qh` e aumentam o ILP; cada
+        // linha mantém exatamente a mesma ordem numérica do caminho de uma.
+        while j + 2 <= head_dim {
+            let (first, rest) = cell[j * head_dim..].split_at_mut(head_dim);
+            let second = &mut rest[..head_dim];
+            let mut acc0 = _mm256_setzero_ps();
+            let mut acc1 = _mm256_setzero_ps();
+            let mut index = 0usize;
+            while index + 8 <= head_dim {
+                // SAFETY: `index + 8 <= head_dim`; as linhas e `kh` têm `head_dim`.
+                unsafe {
+                    let key = _mm256_loadu_ps(kh.as_ptr().add(index));
+                    let value0 = _mm256_loadu_ps(first.as_ptr().add(index));
+                    let value1 = _mm256_loadu_ps(second.as_ptr().add(index));
+                    acc0 = _mm256_fmadd_ps(value0, key, acc0);
+                    acc1 = _mm256_fmadd_ps(value1, key, acc1);
+                }
+                index += 8;
+            }
+            // SAFETY: AVX2/FMA garantidos pelo atributo da função.
+            let projection0 = unsafe { hsum_ps(acc0) };
+            let projection1 = unsafe { hsum_ps(acc1) };
+            let delta0 = (vh[j] - decay * projection0) * beta_h;
+            let delta1 = (vh[j + 1] - decay * projection1) * beta_h;
+            let delta0_v = _mm256_set1_ps(delta0);
+            let delta1_v = _mm256_set1_ps(delta1);
+            let mut read0 = _mm256_setzero_ps();
+            let mut read1 = _mm256_setzero_ps();
+            let mut index = 0usize;
+            while index + 8 <= head_dim {
+                // SAFETY: `index + 8 <= head_dim`; `first`, `second`, `kh` e `qh`
+                // têm `head_dim` valores e cada linha é mutada por este worker.
+                unsafe {
+                    let key = _mm256_loadu_ps(kh.as_ptr().add(index));
+                    let query = _mm256_loadu_ps(qh.as_ptr().add(index));
+                    let value0 = _mm256_loadu_ps(first.as_ptr().add(index));
+                    let updated0 = _mm256_fmadd_ps(value0, decay_v, _mm256_mul_ps(delta0_v, key));
+                    _mm256_storeu_ps(first.as_mut_ptr().add(index), updated0);
+                    read0 = _mm256_fmadd_ps(updated0, query, read0);
+                    let value1 = _mm256_loadu_ps(second.as_ptr().add(index));
+                    let updated1 = _mm256_fmadd_ps(value1, decay_v, _mm256_mul_ps(delta1_v, key));
+                    _mm256_storeu_ps(second.as_mut_ptr().add(index), updated1);
+                    read1 = _mm256_fmadd_ps(updated1, query, read1);
+                }
+                index += 8;
+            }
+            // SAFETY: AVX2/FMA garantidos pelo atributo da função.
+            out_h[j] = unsafe { hsum_ps(read0) } * scale;
+            out_h[j + 1] = unsafe { hsum_ps(read1) } * scale;
+            j += 2;
+        }
+        while j < head_dim {
+            let row = &mut cell[j * head_dim..(j + 1) * head_dim];
             let mut acc = _mm256_setzero_ps();
             let mut index = 0usize;
             while index + 8 <= head_dim {
@@ -61,7 +110,7 @@ pub(in crate::qwen4) unsafe fn delta_recurrence(
             }
             // SAFETY: AVX2/FMA garantidos pelo atributo da função.
             let projection = unsafe { hsum_ps(acc) };
-            let delta = (vj - decay * projection) * beta_h;
+            let delta = (vh[j] - decay * projection) * beta_h;
             let delta_v = _mm256_set1_ps(delta);
             let mut read = _mm256_setzero_ps();
             let mut index = 0usize;
@@ -79,7 +128,8 @@ pub(in crate::qwen4) unsafe fn delta_recurrence(
                 index += 8;
             }
             // SAFETY: AVX2/FMA garantidos pelo atributo da função.
-            *slot = unsafe { hsum_ps(read) } * scale;
+            out_h[j] = unsafe { hsum_ps(read) } * scale;
+            j += 1;
         }
     }
 }

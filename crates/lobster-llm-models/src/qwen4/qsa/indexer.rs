@@ -250,13 +250,29 @@ impl Indexer {
         }
         let scale = 1.0 / (self.dim as f32).sqrt();
         let mut scores = Vec::with_capacity(blocks);
+        #[cfg(target_arch = "x86_64")]
+        let simd = self.dim % 8 == 0 && super::super::simd::available();
+        #[cfg(not(target_arch = "x86_64"))]
+        let simd = false;
         for block in 0..blocks {
             let pooled = cache.pooled_key(block)?;
-            let mut score = 0.0f32;
-            for head in 0..self.n_heads {
-                let q = &query[head * self.dim..(head + 1) * self.dim];
-                score += dot(q, pooled).max(0.0) * scale;
-            }
+            let score = if simd {
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: AVX2/FMA detectados, `dim` múltiplo de 8 e `query`
+                // tem `n_heads * dim` valores (validado no início da função).
+                unsafe {
+                    super::super::simd::indexer_score(query, pooled, self.n_heads, self.dim, scale)
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                unreachable!("simd só é verdadeiro em x86_64")
+            } else {
+                let mut score = 0.0f32;
+                for head in 0..self.n_heads {
+                    let q = &query[head * self.dim..(head + 1) * self.dim];
+                    score += dot(q, pooled).max(0.0) * scale;
+                }
+                score
+            };
             scores.push(score);
         }
         let mut order: Vec<usize> = (0..blocks).collect();

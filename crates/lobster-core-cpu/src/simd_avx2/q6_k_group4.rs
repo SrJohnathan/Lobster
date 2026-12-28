@@ -106,56 +106,54 @@ macro_rules! q6_k_group4_body {
                     let q4bits_h = _mm256_loadu_si256(qh.add(half * 32).cast::<__m256i>());
                     let q_base = half * 128;
 
-                    let mut apply_quarter = |q4: __m256i, offset: usize, sidx: usize| {
-                        let sc = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(
-                            scales,
-                            load_scale_shuffle(sidx),
-                        ));
-                        let q8_0 = _mm256_loadu_si256(y0.qs.as_ptr().add(offset).cast::<__m256i>());
-                        let q8_1 = _mm256_loadu_si256(y1.qs.as_ptr().add(offset).cast::<__m256i>());
-                        let q8_2 = _mm256_loadu_si256(y2.qs.as_ptr().add(offset).cast::<__m256i>());
-                        let q8_3 = _mm256_loadu_si256(y3.qs.as_ptr().add(offset).cast::<__m256i>());
-                        sumi0 = _mm256_add_epi32(
-                            sumi0,
-                            _mm256_madd_epi16(sc, _mm256_maddubs_epi16(q4, q8_0)),
-                        );
-                        sumi1 = _mm256_add_epi32(
-                            sumi1,
-                            _mm256_madd_epi16(sc, _mm256_maddubs_epi16(q4, q8_1)),
-                        );
-                        sumi2 = _mm256_add_epi32(
-                            sumi2,
-                            _mm256_madd_epi16(sc, _mm256_maddubs_epi16(q4, q8_2)),
-                        );
-                        sumi3 = _mm256_add_epi32(
-                            sumi3,
-                            _mm256_madd_epi16(sc, _mm256_maddubs_epi16(q4, q8_3)),
-                        );
-                    };
-
                     let q4_0 = _mm256_or_si256(
                         _mm256_and_si256(q4bits1, m15),
                         _mm256_slli_epi16::<4>(_mm256_and_si256(q4bits_h, m3)),
                     );
-                    apply_quarter(q4_0, q_base, scale_index);
-
                     let q4_1 = _mm256_or_si256(
                         _mm256_and_si256(q4bits2, m15),
                         _mm256_slli_epi16::<2>(_mm256_and_si256(q4bits_h, m12)),
                     );
-                    apply_quarter(q4_1, q_base + 32, scale_index + 1);
-
                     let q4_2 = _mm256_or_si256(
                         _mm256_and_si256(_mm256_srli_epi16::<4>(q4bits1), m15),
                         _mm256_and_si256(q4bits_h, m48),
                     );
-                    apply_quarter(q4_2, q_base + 64, scale_index + 2);
-
                     let q4_3 = _mm256_or_si256(
                         _mm256_and_si256(_mm256_srli_epi16::<4>(q4bits2), m15),
                         _mm256_srli_epi16::<2>(_mm256_and_si256(q4bits_h, m192)),
                     );
-                    apply_quarter(q4_3, q_base + 96, scale_index + 3);
+
+                    let add_pair = |sumi: &mut __m256i,
+                                    y: &BlockQ8K,
+                                    qa: __m256i,
+                                    qb: __m256i,
+                                    off_a: usize,
+                                    off_b: usize,
+                                    sidx: usize| {
+                        let sa = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(
+                            scales,
+                            load_scale_shuffle(sidx),
+                        ));
+                        let sb = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(
+                            scales,
+                            load_scale_shuffle(sidx + 1),
+                        ));
+                        let va =
+                            _mm256_loadu_si256(y.qs.as_ptr().add(q_base + off_a).cast::<__m256i>());
+                        let vb =
+                            _mm256_loadu_si256(y.qs.as_ptr().add(q_base + off_b).cast::<__m256i>());
+                        let pa = _mm256_madd_epi16(sa, _mm256_maddubs_epi16(qa, va));
+                        let pb = _mm256_madd_epi16(sb, _mm256_maddubs_epi16(qb, vb));
+                        *sumi = _mm256_add_epi32(*sumi, _mm256_add_epi32(pa, pb));
+                    };
+                    add_pair(&mut sumi0, y0, q4_0, q4_1, 0, 32, scale_index);
+                    add_pair(&mut sumi1, y1, q4_0, q4_1, 0, 32, scale_index);
+                    add_pair(&mut sumi2, y2, q4_0, q4_1, 0, 32, scale_index);
+                    add_pair(&mut sumi3, y3, q4_0, q4_1, 0, 32, scale_index);
+                    add_pair(&mut sumi0, y0, q4_2, q4_3, 64, 96, scale_index + 2);
+                    add_pair(&mut sumi1, y1, q4_2, q4_3, 64, 96, scale_index + 2);
+                    add_pair(&mut sumi2, y2, q4_2, q4_3, 64, 96, scale_index + 2);
+                    add_pair(&mut sumi3, y3, q4_2, q4_3, 64, 96, scale_index + 2);
                     scale_index += 4;
                 }
                 acc0 = _mm256_fmadd_ps(_mm256_set1_ps(y0.d * d_w), _mm256_cvtepi32_ps(sumi0), acc0);

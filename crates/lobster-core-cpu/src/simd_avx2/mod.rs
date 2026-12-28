@@ -6,6 +6,7 @@
 
 mod attention;
 mod iq4_xs;
+mod iq4_xs_group4;
 mod legacy;
 mod math;
 mod q4_k;
@@ -16,6 +17,7 @@ mod q4_k_8x8_gemm16_vnni;
 mod q4_k_8x8_gemm_vnni;
 mod q4_k_group4;
 mod q5_k;
+mod q5_k_group4;
 mod q6_k;
 mod q6_k_8x8_common;
 mod q6_k_8x8_gemm;
@@ -28,6 +30,7 @@ pub(crate) use attention::{
     attention_batch_f32, attention_batch_pool_f32, attention_f32, attention_pool_f32,
 };
 pub(crate) use iq4_xs::iq4_xs_q8_k_avx2;
+pub(crate) use iq4_xs_group4::iq4_xs_q8_k_group4_avx2;
 pub(crate) use legacy::legacy_dot;
 pub(crate) use math::swiglu_f32;
 pub(crate) use q4_k::q4_k_q8_k_avx2;
@@ -35,6 +38,7 @@ pub(crate) use q4_k_8x8::q4_k_8x8_q8_k_avx2;
 pub(crate) use q4_k_8x8_gemm::{q4_k_8x8_q8_k_gemm4_avx2, q4_k_8x8_q8_k_gemm16_avx2};
 pub(crate) use q4_k_group4::q4_k_q8_k_group4_avx2;
 pub(crate) use q5_k::q5_k_q8_k_avx2;
+pub(crate) use q5_k_group4::q5_k_q8_k_group4_avx2;
 pub(crate) use q6_k::q6_k_q8_k_avx2;
 pub(crate) use q6_k_8x8_gemm::q6_k_8x8_q8_k_gemm4_avx2;
 pub(crate) use q6_k_group4::q6_k_q8_k_group4_avx2;
@@ -227,6 +231,13 @@ mod tests {
         for (t, q8) in refs.iter().enumerate() {
             let scalar = q8k_ref::dot_q4_k_q8_k(&row, q8);
             assert_close(out[t], scalar, 1e-4, "Q4_K grupo 4");
+            // SAFETY: `available()` confirmou AVX2/FMA e os blocos estão completos.
+            let single = unsafe { q4_k_q8_k_avx2(&row, q8) };
+            assert_eq!(
+                out[t].to_bits(),
+                single.to_bits(),
+                "Q4_K grupo 4 vs token único [{t}]"
+            );
         }
     }
 
@@ -258,6 +269,13 @@ mod tests {
         for (t, q8) in refs.iter().enumerate() {
             let scalar = q8k_ref::dot_q6_k_q8_k(&row, q8);
             assert_close(out[t], scalar, 1e-4, "Q6_K grupo 4");
+            // SAFETY: `available()` confirmou AVX2/FMA e os blocos estão completos.
+            let single = unsafe { q6_k_q8_k_avx2(&row, q8) };
+            assert_eq!(
+                out[t].to_bits(),
+                single.to_bits(),
+                "Q6_K grupo 4 vs token único [{t}]"
+            );
         }
     }
 
@@ -319,6 +337,84 @@ mod tests {
         let avx2 = unsafe { q5_k_q8_k_avx2(&row, &q8) };
         let scalar = q8k_ref::dot_q5_k_q8_k(&row, &q8);
         assert_close(avx2, scalar, 1e-4, "Q5_K");
+    }
+
+    #[test]
+    fn q5_k_group4_avx2_bate_com_escalar() {
+        if !available() {
+            return;
+        }
+        let count = 1024;
+        let weights = values(0x5501, count);
+        let mut row = vec![0u8; count / q5_k::BLOCK_VALUES * q5_k::BLOCK_BYTES];
+        q5_k::quantize_row(&weights, &mut row).expect("quantizar Q5_K");
+        let mut blocks = Vec::new();
+        for seed in [0x5511u64, 0x5522, 0x5533, 0x5544] {
+            let activations = values(seed, count);
+            let mut q8 = Vec::new();
+            quantize_row(&activations, &mut q8);
+            blocks.push(q8);
+        }
+        let refs: [&[BlockQ8K]; 4] = [
+            &blocks[0][..],
+            &blocks[1][..],
+            &blocks[2][..],
+            &blocks[3][..],
+        ];
+        let mut out = [0.0f32; 4];
+        // SAFETY: `available()` confirmou AVX2/FMA e os blocos estão completos.
+        unsafe { q5_k_q8_k_group4_avx2(&row, &refs, &mut out) };
+        for (t, q8) in refs.iter().enumerate() {
+            let scalar = q8k_ref::dot_q5_k_q8_k(&row, q8);
+            assert_close(out[t], scalar, 1e-4, "Q5_K grupo 4");
+            // O group4 preserva a ordem do kernel de um token: mesmo resultado
+            // bit a bit, para não deslocar a paridade greedy do prefill.
+            // SAFETY: `available()` confirmou AVX2/FMA e os blocos estão completos.
+            let single = unsafe { q5_k_q8_k_avx2(&row, q8) };
+            assert_eq!(
+                out[t].to_bits(),
+                single.to_bits(),
+                "Q5_K grupo 4 vs token único [{t}]"
+            );
+        }
+    }
+
+    #[test]
+    fn iq4_xs_group4_avx2_bate_com_escalar() {
+        if !available() {
+            return;
+        }
+        let count = 1024;
+        let row = iq4_xs_row(0x9411, count / iq4_xs::BLOCK_VALUES);
+        let mut blocks = Vec::new();
+        for seed in [0x9421u64, 0x9432, 0x9443, 0x9454] {
+            let activations = values(seed, count);
+            let mut q8 = Vec::new();
+            quantize_row(&activations, &mut q8);
+            blocks.push(q8);
+        }
+        let refs: [&[BlockQ8K]; 4] = [
+            &blocks[0][..],
+            &blocks[1][..],
+            &blocks[2][..],
+            &blocks[3][..],
+        ];
+        let mut out = [0.0f32; 4];
+        // SAFETY: `available()` confirmou AVX2/FMA e os blocos estão completos.
+        unsafe { iq4_xs_q8_k_group4_avx2(&row, &refs, &mut out) };
+        for (t, q8) in refs.iter().enumerate() {
+            let scalar = q8k_ref::dot_iq4_xs_q8_k(&row, q8);
+            assert_close(out[t], scalar, 1e-4, "IQ4_XS grupo 4");
+            // O group4 preserva a ordem do kernel de um token: mesmo resultado
+            // bit a bit, para não deslocar a paridade greedy do prefill.
+            // SAFETY: `available()` confirmou AVX2/FMA e os blocos estão completos.
+            let single = unsafe { iq4_xs_q8_k_avx2(&row, q8) };
+            assert_eq!(
+                out[t].to_bits(),
+                single.to_bits(),
+                "IQ4_XS grupo 4 vs token único [{t}]"
+            );
+        }
     }
 
     #[test]

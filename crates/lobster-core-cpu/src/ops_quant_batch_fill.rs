@@ -196,10 +196,15 @@ unsafe fn for_each_row_chunk(
     mut emit: impl FnMut(usize, &[f32]),
 ) {
     let mut t = 0usize;
-    // O kernel de 4 tokens só cobre Q4_K/Q6_K; os demais formatos com q8
-    // (Q5_K, IQ4_XS) seguem no laço de uma linha por vez com `dot_row_with`.
+    // O kernel de 4 tokens cobre os formatos K-quant com ativações Q8_K;
+    // blocos menores ou formatos sem Q8_K seguem no laço por token.
     #[cfg(target_arch = "x86_64")]
-    if let Some(blocks) = q8.filter(|_| matches!(dtype, DType::Q4_K | DType::Q6_K)) {
+    if let Some(blocks) = q8.filter(|_| {
+        matches!(
+            dtype,
+            DType::Q4_K | DType::Q5_K | DType::Q6_K | DType::IQ4_XS
+        )
+    }) {
         while t + 4 <= batch {
             let q8_refs = [
                 &blocks[t * per_token..(t + 1) * per_token],
@@ -208,16 +213,22 @@ unsafe fn for_each_row_chunk(
                 &blocks[(t + 3) * per_token..(t + 4) * per_token],
             ];
             let mut out = [0.0f32; 4];
-            // SAFETY: `q8` só existe com AVX2+FMA e formato Q4_K/Q6_K completo.
+            // SAFETY: `q8` só existe com AVX2+FMA e formato K-quant completo.
             unsafe {
                 match dtype {
                     DType::Q4_K => {
                         crate::simd_avx2::q4_k_q8_k_group4_avx2(row_data, &q8_refs, &mut out);
                     }
+                    DType::Q5_K => {
+                        crate::simd_avx2::q5_k_q8_k_group4_avx2(row_data, &q8_refs, &mut out);
+                    }
                     DType::Q6_K => {
                         crate::simd_avx2::q6_k_q8_k_group4_avx2(row_data, &q8_refs, &mut out);
                     }
-                    _ => unreachable!("q8 só é preparado para Q4_K/Q6_K"),
+                    DType::IQ4_XS => {
+                        crate::simd_avx2::iq4_xs_q8_k_group4_avx2(row_data, &q8_refs, &mut out);
+                    }
+                    _ => unreachable!("q8 só é preparado para formatos K-quant"),
                 }
             }
             emit(t, &out);

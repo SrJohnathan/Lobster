@@ -161,6 +161,12 @@ impl ExpertStack {
     pub fn expert(&self, index: usize) -> Option<&Tensor> {
         self.experts.get(index)
     }
+
+    /// Todos os tensores da pilha, na ordem dos especialistas.
+    #[must_use]
+    pub fn experts(&self) -> &[Tensor] {
+        &self.experts
+    }
 }
 
 /// Especialista compartilhado: FFN SiLU denso com gate sigmoide por token.

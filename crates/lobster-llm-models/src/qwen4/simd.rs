@@ -12,10 +12,12 @@ use std::arch::x86_64::*;
 mod delta;
 mod exp;
 mod hc;
+mod qsa;
 mod ssm;
 
 pub(super) use delta::delta_recurrence;
 pub(super) use hc::{grouped_rms_norm, sigmoid_mix};
+pub(super) use qsa::{indexer_score, selected_attention};
 pub(super) use ssm::{conv_silu, gated_norm_heads, l2_norm_heads};
 
 /// Indica se a CPU suporta AVX2 e FMA (detecção em runtime).

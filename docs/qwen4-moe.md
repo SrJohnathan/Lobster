@@ -78,8 +78,18 @@ no motor. Máquina de medição: Intel Core i5-13400F, 63,8 GB de RAM, Windows.
   (`mat_vec_group`/`mat_vec_many`), compartilhado fora do grupo misto, spin
   adaptativo do pool, SIMD do token (delta net, `exp`, HC, SSM), pré-carga
   dos pesos lineares com fechamento do orçamento de repack e prefill em lote
-  em chunks com `mat_mul` (HC, delta net, PLE, QSA e MoE agrupado por
-  especialista).
+  em chunks com `mat_mul` (HC, delta net, PLE, QSA e MoE); kernels de 4
+  tokens para Q4_K/Q5_K/Q6_K/IQ4_XS no `mat_mul` (bit a bit iguais ao kernel
+  de um token); núcleo QSA vetorizado em AVX2 (atenção sobre células
+  selecionadas e pontuação de blocos do indexador) e recorrência delta net
+  processando duas linhas do estado por vez; `mat_mul_id` no contrato do
+  backend para o MoE em lote (CPU quantiza o lote uma única vez e distribui
+  as linhas de todos os especialistas no pool, sem gather por especialista),
+  com buffers reutilizados no `MoeBatchScratch` entre camadas; chunk padrão
+  do prefill em 128 tokens. No Qwen4 real (4 threads em P-cores, medição
+  intercalada), o prefill ficou em ~20 tok/s no prompt 16 contra ~19 do
+  llama.cpp e ~34,5–35,4 tok/s no prompt 128 contra ~35,8 (antes: ~12,9 e
+  ~20,0 tok/s).
 
 ## Paridade
 
@@ -101,37 +111,43 @@ manual contra o dump do `llama-perplexity`.
 
 ## Desempenho medido
 
-CPU apenas, 4 threads fixados em P-cores, prompt 16/gen 24, rodadas
-intercaladas com o llama.cpp na mesma janela. A variação entre janelas é
-grande; vale a comparação intercalada, não o melhor número isolado.
+CPU apenas, 4 threads fixados em P-cores (máscara `0x55`), shards em `E:/`,
+medição intercalada com o llama.cpp (`build-bench-static`, `0fd7adf`,
+`-ngl 0`). A variação entre janelas é grande; vale a comparação intercalada,
+não o melhor número isolado.
 
-- **Decode:** Lobster **6,58 tok/s** (6,09–7,69) contra llama.cpp **6,77**
-  (5,81–7,30) — empate dentro do ruído.
-- **Prefill em lote:** Lobster **11,71 tok/s** (11,23–12,19) contra
-  llama.cpp **12,51** (12,32–12,70) — ~94%.
-- **Perfil quente do decode por token:** total ~157 ms; atenção 56–58,
-  MoE 37 (roteador 3,2, gate/up 19,9, down 10,8, compartilhado 2,9),
-  `mix` 15, PLE 1,5, mais ~19 ms de logits fora do total medido.
-- **Perfil do prefill em lote por token:** MoE 65,0 ms (gate/up 38,3,
-  down 24,6), atenção 9,6, `mix` 6,1, PLE 0,28.
+- **Prefill prompt 16 (última medição, pós `mat_mul_id` e chunk 128):**
+  Lobster **19,9–20,5 tok/s** contra llama.cpp **18,7–19,7**.
+- **Prefill prompt 128:** Lobster **34,5–35,4 tok/s** contra llama.cpp
+  **35,8** (~96–99%).
+- **Decode prompt 16/gen 24 (mesma janela):** Lobster **~6,7 tok/s** contra
+  llama.cpp **~7,3**; em janela anterior ficou empatado dentro do ruído.
+- **Perfil do prefill prompt 16 por token:** MoE **33,1 ms** (gate/up 18,3,
+  down 12,5, roteador 0,5, compartilhado 0,7), atenção 9,1, `mix` 5,6,
+  PLE 0,3.
+- **Perfil quente do decode (medição anterior, perfil sem `mat_mul_id`):**
+  total ~157 ms; atenção 56–58, MoE 37 (roteador 3,2, gate/up 19,9,
+  down 10,8, compartilhado 2,9), `mix` 15, PLE 1,5, mais ~19 ms de logits
+  fora do total medido.
 - Carga por mmap sem cópia (~0,2 s); memória residente amostrada em
-  12,38 GB durante o decode (não é pico; falta amostrar os dois motores do
-  mesmo jeito).
+  12,38 GB durante o decode em medição anterior. Amostragem de pico de RSS
+  no mesmo teste (`prompt 16`, `gen 8`, 4 threads em P-cores, amostra a cada
+  100 ms, incluindo páginas residentes do mmap): Lobster **8,85 GB** contra
+  **20,24 GB** do llama.cpp.
 - Os 6,9 GB de Q4_K dos especialistas ficam no kernel bruto: repack ganharia
   ~1 ms/token (~0,9%) e custaria RAM e tempo de carga. O llama.cpp repacka
   Q4_K in-place; o Lobster ainda não tem esse layout.
 
 ## Próximo
 
-1. **Kernel de múltiplos tokens para Q5_K/IQ4_XS** no `mat_mul` (ou juntar
-   grupos de k=1 em `mat_vec_many`): é o gargalo do prefill em lote, onde o
-   MoE gasta 65 ms/token contra ~48 no decode porque esses formatos caem em
-   `dot_row_with` por token.
-2. Núcleo da atenção (delta net/QSA) e `mix` no decode.
+1. Revisar o perfil de prefill após o `mat_mul_id` e o chunk 128; o MoE
+   caiu de ~60 para ~33 ms/token no prompt 16 e o prefill está ~96% do
+   llama.cpp no prompt 128.
+2. Revisar o perfil de decode após a vetorização do núcleo QSA e da delta
+   net; o `mix` já é vetorizado e limitado pela banda dos pesos Q8_0.
 3. Template Qwen4 completo (bloco de raciocínio, tools).
 4. Cache de especialistas, GPU híbrida (ativos na GPU, resto na CPU), MTP
    (`nextn`) e contexto longo com KV compactado.
-5. Amostragem de RSS dos dois motores do mesmo jeito.
 
 ## Riscos e decisões
 
