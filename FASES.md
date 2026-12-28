@@ -80,9 +80,8 @@ documentos de cada tema em `docs/`.
 - NEON (aarch64) e validação em aparelho Android real (Fase 5).
 - Kernel AVX2 dedicado para Q4_0.
 - Benchmarks em hardware mais limitado e em ambiente ocioso.
-- Validação com GGUF Qwen2/Qwen2.5 real; `logprobs`/`top_logprobs` em
-  streaming; templates Jinja arbitrários; cache incremental entre turnos no
-  `chat`/servidor.
+- Validação com GGUF Qwen2/Qwen2.5 real; templates Jinja arbitrários; cache
+  incremental entre turnos no `chat`/servidor.
 - Validar GPU em outro driver/hardware, incluindo adaptadores integrados.
 - Qwen4: revisar o perfil de prefill após o `mat_mul_id` agrupado e o
   chunk 128, cache de especialistas, GPU híbrida, MTP (`nextn`) e contexto longo

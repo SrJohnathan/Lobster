@@ -3,7 +3,7 @@
 use std::net::TcpStream;
 use std::sync::atomic::Ordering;
 
-use lobster_llm_runtime::{GenerationConfig, StopSequences};
+use lobster_llm_runtime::{GenerationConfig, SampledToken, StopSequences};
 use serde_json::json;
 
 use crate::api;
@@ -58,11 +58,6 @@ pub(crate) fn handle(
             != lobster_llm_runtime::ReasoningEffort::Off;
 
     if request.stream {
-        if request.logprobs {
-            return Err(ApiError::BadRequest(
-                "logprobs com streaming ainda não suportado".to_owned(),
-            ));
-        }
         return stream_chat(
             state,
             &mut session,
@@ -74,6 +69,8 @@ pub(crate) fn handle(
             created,
             request.max_tokens,
             thinking_open,
+            request.logprobs,
+            request.top_logprobs,
             stream,
         );
     }
@@ -185,6 +182,7 @@ fn chat_logprobs(
 }
 
 // Envia pedaços classificados como `reasoning_content` ou `content`.
+#[allow(clippy::too_many_arguments)]
 fn write_pieces(
     stream: &mut TcpStream,
     pieces: Vec<crate::chat_output::DeltaPiece>,
@@ -193,6 +191,7 @@ fn write_pieces(
     created: u64,
     tool_index: &mut usize,
     saw_tool: &mut bool,
+    logprobs: Option<&serde_json::Value>,
 ) -> bool {
     for piece in pieces {
         let delta = match piece {
@@ -208,13 +207,18 @@ fn write_pieces(
         let chunk = json!({
             "id": id, "object": "chat.completion.chunk", "created": created,
             "model": model,
-            "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+            "choices": [{"index": 0, "delta": delta, "logprobs": logprobs, "finish_reason": null}]
         });
         if http::write_sse_data(stream, &chunk).is_err() {
             return false;
         }
     }
     true
+}
+
+// Logprobs de streaming de um token no formato de chat.
+fn stream_token_logprobs(state: &ServerState, sampled: &SampledToken) -> serde_json::Value {
+    json!({"content": chat_logprobs(state, std::slice::from_ref(sampled))})
 }
 
 /// Envia a resposta em SSE, respeitando sequências de parada.
@@ -230,6 +234,8 @@ fn stream_chat(
     created: u64,
     max_tokens: usize,
     thinking_open: bool,
+    logprobs: bool,
+    top_logprobs: usize,
     stream: &mut TcpStream,
 ) -> Result<(), ApiError> {
     use crate::chat_output::ThinkStream;
@@ -249,32 +255,44 @@ fn stream_chat(
     let mut last_text = String::new();
     let mut stopped = false;
     let mut write_failed = false;
-    let result = state
-        .runtime
-        .generate(session, prompt_ids, config, |token| {
-            generated.push(token);
-            last_text = state.tokenizer.decode(&generated).unwrap_or_default();
-            let (delta, hit) = stops.process(&last_text);
-            if !delta.is_empty()
-                && !write_pieces(
-                    stream,
-                    parser.push(&delta),
-                    id,
-                    model,
-                    created,
-                    &mut tool_index,
-                    &mut saw_tool,
-                )
-            {
-                write_failed = true;
-                return false;
-            }
-            if hit {
-                stopped = true;
-                return false;
-            }
-            true
-        });
+    let mut process = |token: u32, sampled: Option<&SampledToken>| -> bool {
+        generated.push(token);
+        last_text = state.tokenizer.decode(&generated).unwrap_or_default();
+        let (delta, hit) = stops.process(&last_text);
+        let token_logprobs = sampled.map(|s| stream_token_logprobs(state, s));
+        if !delta.is_empty()
+            && !write_pieces(
+                stream,
+                parser.push(&delta),
+                id,
+                model,
+                created,
+                &mut tool_index,
+                &mut saw_tool,
+                token_logprobs.as_ref(),
+            )
+        {
+            write_failed = true;
+            return false;
+        }
+        if hit {
+            stopped = true;
+            return false;
+        }
+        true
+    };
+    let result = if logprobs {
+        state
+            .runtime
+            .generate_with_logprobs(session, prompt_ids, config, top_logprobs, |sampled| {
+                process(sampled.token, Some(sampled))
+            })
+    } else {
+        state
+            .runtime
+            .generate(session, prompt_ids, config, |token| process(token, None))
+    };
+    drop(process);
     if write_failed {
         return Ok(());
     }
@@ -294,6 +312,7 @@ fn stream_chat(
             created,
             &mut tool_index,
             &mut saw_tool,
+            None,
         ) {
             return Ok(());
         }
@@ -305,6 +324,7 @@ fn stream_chat(
         created,
         &mut tool_index,
         &mut saw_tool,
+        None,
     ) {
         return Ok(());
     }

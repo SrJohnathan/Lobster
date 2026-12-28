@@ -3,7 +3,7 @@
 use std::net::TcpStream;
 use std::sync::atomic::Ordering;
 
-use lobster_llm_runtime::{GenerationConfig, StopSequences};
+use lobster_llm_runtime::{GenerationConfig, SampledToken, StopSequences};
 use serde_json::json;
 
 use crate::api;
@@ -45,11 +45,6 @@ pub(crate) fn handle(
     let created = params::now_secs();
 
     if request.stream {
-        if request.logprobs {
-            return Err(ApiError::BadRequest(
-                "logprobs com streaming ainda não suportado".to_owned(),
-            ));
-        }
         return stream_completion(
             state,
             &mut session,
@@ -60,6 +55,8 @@ pub(crate) fn handle(
             &model,
             created,
             request.max_tokens,
+            request.logprobs,
+            request.top_logprobs,
             stream,
         );
     }
@@ -164,6 +161,22 @@ fn completion_logprobs(
     })
 }
 
+// Logprobs de streaming de um token no formato de completions.
+fn stream_completion_logprobs(
+    state: &ServerState,
+    sampled: &SampledToken,
+    offset: usize,
+) -> serde_json::Value {
+    let value = completion_logprobs(state, std::slice::from_ref(sampled));
+    let text = value["tokens"][0].clone();
+    json!({
+        "tokens": [text],
+        "token_logprobs": [sampled.logprob],
+        "top_logprobs": [value["top_logprobs"][0].clone()],
+        "text_offset": [offset],
+    })
+}
+
 /// Envia a resposta em SSE, respeitando sequências de parada.
 #[allow(clippy::too_many_arguments)]
 fn stream_completion(
@@ -176,6 +189,8 @@ fn stream_completion(
     model: &str,
     created: u64,
     max_tokens: usize,
+    logprobs: bool,
+    top_logprobs: usize,
     stream: &mut TcpStream,
 ) -> Result<(), ApiError> {
     http::start_sse(stream)?;
@@ -183,29 +198,46 @@ fn stream_completion(
     let mut last_text = String::new();
     let mut stopped = false;
     let mut write_failed = false;
-    let result = state
-        .runtime
-        .generate(session, prompt_ids, config, |token| {
-            generated.push(token);
-            last_text = state.tokenizer.decode(&generated).unwrap_or_default();
-            let (delta, hit) = stops.process(&last_text);
-            if !delta.is_empty() {
-                let chunk = json!({
-                    "id": id, "object": "text_completion", "created": created,
-                    "model": model,
-                    "choices": [{"text": delta, "index": 0, "logprobs": null, "finish_reason": null}]
-                });
-                if http::write_sse_data(stream, &chunk).is_err() {
-                    write_failed = true;
-                    return false;
-                }
-            }
-            if hit {
-                stopped = true;
+    let mut offset = 0usize;
+    let mut process = |token: u32, sampled: Option<&SampledToken>| -> bool {
+        generated.push(token);
+        let token_text = state.tokenizer.decode(&[token]).unwrap_or_default();
+        let token_offset = offset;
+        offset += token_text.len();
+        last_text = state.tokenizer.decode(&generated).unwrap_or_default();
+        let (delta, hit) = stops.process(&last_text);
+        if !delta.is_empty() {
+            let token_logprobs = sampled
+                .map(|item| stream_completion_logprobs(state, item, token_offset))
+                .unwrap_or(serde_json::Value::Null);
+            let chunk = json!({
+                "id": id, "object": "text_completion", "created": created,
+                "model": model,
+                "choices": [{"text": delta, "index": 0, "logprobs": token_logprobs, "finish_reason": null}]
+            });
+            if http::write_sse_data(stream, &chunk).is_err() {
+                write_failed = true;
                 return false;
             }
-            true
-        });
+        }
+        if hit {
+            stopped = true;
+            return false;
+        }
+        true
+    };
+    let result = if logprobs {
+        state
+            .runtime
+            .generate_with_logprobs(session, prompt_ids, config, top_logprobs, |sampled| {
+                process(sampled.token, Some(sampled))
+            })
+    } else {
+        state
+            .runtime
+            .generate(session, prompt_ids, config, |token| process(token, None))
+    };
+    drop(process);
     if write_failed {
         return Ok(());
     }
