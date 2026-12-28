@@ -28,6 +28,7 @@ mod ops_quant_batch;
 mod ops_quant_batch_fill;
 mod ops_quant_embed;
 mod ops_quant_mat_mul_id;
+mod ops_quant_mat_mul_id_q8_0;
 mod pool;
 mod projection_group;
 mod q4_k_8x8;

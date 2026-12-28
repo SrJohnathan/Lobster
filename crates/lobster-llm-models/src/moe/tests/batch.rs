@@ -58,7 +58,7 @@ fn build_layer(with_shared: bool) -> MoeLayer {
 // Confere o lote contra o forward por token para um conjunto de entradas.
 fn assert_batch_matches(layer: &MoeLayer, batch: usize) {
     let n_embd = layer.n_embd();
-    let backend = CpuBackend::default();
+    let backend = CpuBackend::with_repack_limit(4, 0).expect("pool");
     let inputs: Vec<f32> = pseudo_values(950, batch * n_embd, 0.2);
     let mut expected = vec![0.0f32; batch * n_embd];
     let mut single = MoeScratch::new(layer).expect("workspace MoE");

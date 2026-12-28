@@ -84,8 +84,9 @@ no motor. Máquina de medição: Intel Core i5-13400F, 63,8 GB de RAM, Windows.
   selecionadas e pontuação de blocos do indexador) e recorrência delta net
   processando duas linhas do estado por vez; `mat_mul_id` no contrato do
   backend para o MoE em lote (CPU quantiza o lote uma única vez e distribui
-  as linhas de todos os especialistas no pool, sem gather por especialista),
-  com buffers reutilizados no `MoeBatchScratch` entre camadas; chunk padrão
+  as linhas de todos os especialistas no pool, sem gather por especialista;
+  cobre K-quant e Q8_0, com fallback para F16/demais formatos), com buffers
+  reutilizados no `MoeBatchScratch` entre camadas; chunk padrão
   do prefill em 128 tokens. No Qwen4 real (4 threads em P-cores, medição
   intercalada), o prefill ficou em ~20 tok/s no prompt 16 contra ~19 do
   llama.cpp e ~34,5–35,4 tok/s no prompt 128 contra ~35,8 (antes: ~12,9 e

@@ -2,7 +2,7 @@
 
 use lobster_core_backend::Backend;
 use lobster_core_cpu::CpuBackend;
-use lobster_core_quant::{q4_k, q5_k, q6_k};
+use lobster_core_quant::{q4_k, q5_k, q6_k, q8_0};
 use lobster_core_tensor::{DType, Shape, Tensor};
 
 fn values(seed: u64, count: usize) -> Vec<f32> {
@@ -24,6 +24,7 @@ fn quantize(dtype: DType, values: &[f32]) -> Vec<u8> {
         DType::Q4_K => q4_k::quantize_row(values, &mut data),
         DType::Q5_K => q5_k::quantize_row(values, &mut data),
         DType::Q6_K => q6_k::quantize_row(values, &mut data),
+        DType::Q8_0 => q8_0::quantize_row(values, &mut data),
         other => panic!("formato não suportado no teste: {}", other.as_str()),
     };
     result.expect("quantizar");
@@ -86,6 +87,47 @@ fn mat_mul_id_k_quant_bate_com_produtos_individuais() {
             reference.as_f32().expect("F32"),
             1e-5,
             &format!("atribuição {assignment}"),
+        );
+    }
+}
+
+#[test]
+fn mat_mul_id_q8_0_bate_com_produtos_individuais() {
+    let cpu = CpuBackend::with_repack_limit(4, 0).expect("pool");
+    let (rows, cols) = (256, 512);
+    let weights = [
+        weight(DType::Q8_0, rows, cols, 0x111),
+        weight(DType::Q8_0, rows, cols, 0x112),
+    ];
+    let input_rows = 4;
+    let input = Tensor::from_f32(
+        Shape::new(vec![input_rows, cols]),
+        values(0x211, input_rows * cols),
+    )
+    .expect("entrada");
+    let ids = [0usize, 1, 0, 0, 1, 0];
+    let row_map = [3usize, 0, 1, 2, 3, 0];
+    let n_out = ids.len();
+    let mut output = Tensor::zeros_f32(Shape::new(vec![n_out, rows])).expect("saída");
+    cpu.mat_mul_id(&weights, &input, &row_map, &ids, &mut output)
+        .expect("mat_mul_id Q8_0");
+    let input_data = input.as_f32().expect("F32");
+    let actual = output.as_f32().expect("F32");
+    for assignment in 0..n_out {
+        let row = row_map[assignment];
+        let row_input = Tensor::from_f32(
+            Shape::new(vec![cols]),
+            input_data[row * cols..(row + 1) * cols].to_vec(),
+        )
+        .expect("linha");
+        let mut reference = Tensor::zeros_f32(Shape::new(vec![rows])).expect("referência");
+        cpu.mat_vec(&weights[ids[assignment]], &row_input, &mut reference)
+            .expect("mat_vec individual");
+        assert_close(
+            &actual[assignment * rows..(assignment + 1) * rows],
+            reference.as_f32().expect("F32"),
+            1e-5,
+            &format!("Q8_0 atribuição {assignment}"),
         );
     }
 }

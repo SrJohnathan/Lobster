@@ -156,10 +156,19 @@ impl Backend for CpuBackend {
         ids: &[usize],
         output: &mut Tensor,
     ) -> Result<(), BackendError> {
-        if self.pool().is_some() && crate::ops_quant_mat_mul_id::eligible(weights, input, output) {
-            return crate::ops_quant_mat_mul_id::mat_mul_id(
-                self, weights, input, row_map, ids, output,
-            );
+        if self.pool().is_some() {
+            if crate::ops_quant_mat_mul_id::eligible(weights, input, output) {
+                return crate::ops_quant_mat_mul_id::mat_mul_id(
+                    self, weights, input, row_map, ids, output,
+                );
+            }
+            if crate::ops_quant_mat_mul_id_q8_0::eligible(weights, input, output)
+                && crate::ops_quant_mat_mul_id_q8_0::mat_mul_id(
+                    self, weights, input, row_map, ids, output,
+                )?
+            {
+                return Ok(());
+            }
         }
         lobster_core_backend::mat_mul_id_fallback(self, weights, input, row_map, ids, output)
     }
