@@ -114,11 +114,22 @@ pub(crate) fn handle(
     } else {
         false
     };
+    let parsed = crate::chat_output::parse(&text);
     let finish = if stopped {
         "stop"
+    } else if !parsed.tool_calls.is_empty() {
+        "tool_calls"
     } else {
         params::finish_reason(generated.len(), request.max_tokens)
     };
+    let mut message = json!({
+        "role": "assistant",
+        "content": parsed.content,
+        "reasoning_content": parsed.reasoning,
+    });
+    if !parsed.tool_calls.is_empty() {
+        message["tool_calls"] = json!(parsed.tool_calls);
+    }
     let response = json!({
         "id": id,
         "object": "chat.completion",
@@ -126,7 +137,7 @@ pub(crate) fn handle(
         "model": model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": text},
+            "message": message,
             "logprobs": logprobs,
             "finish_reason": finish,
         }],

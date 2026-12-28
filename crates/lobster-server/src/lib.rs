@@ -7,6 +7,7 @@
 
 mod api;
 mod chat;
+mod chat_output;
 mod chat_tools;
 mod completions;
 mod http;

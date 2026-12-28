@@ -76,7 +76,9 @@ no motor. Máquina de medição: Intel Core i5-13400F, 63,8 GB de RAM, Windows.
   (`xhigh`/`high`/`low`/`off`), `enable_thinking`, `preserve_thinking`,
   bloco `<think>` nas respostas/prompt de geração e renderização de `tools`,
   `tool_calls` e mensagens `tool`; o CLI `chat` aceita
-  `--reasoning-effort`, `--enable-thinking` e `--preserve-thinking`.
+  `--reasoning-effort`, `--enable-thinking` e `--preserve-thinking`; no
+  servidor, a resposta do assistente separa `<think>` em `reasoning_content`
+  e `<tool_call>` em `tool_calls` (respostas não-streaming).
 - **B6 — Paridade e desempenho (parcial):** kernels AVX2 de Q5_K/IQ4_XS,
   gate/up/down dos especialistas agrupados num despacho do pool
   (`mat_vec_group`/`mat_vec_many`), compartilhado fora do grupo misto, spin
