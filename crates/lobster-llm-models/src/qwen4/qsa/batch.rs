@@ -44,15 +44,16 @@ impl QsaLayer {
         cache: &mut Qwen4Cache,
         use_indexer: bool,
     ) -> Result<Vec<f32>, ModelError> {
-        let n_tokens = inputs.len() / self.n_embd;
+        if inputs.is_empty() || inputs.len() % self.n_embd != 0 {
+            return Err(ModelError::InvalidConfig("lote QSA com dimensão inválida"));
+        }
         let position0 = cache.position();
+        let capacity = cache.capacity();
         let end = position0
-            .checked_add(n_tokens)
+            .checked_add(inputs.len() / self.n_embd)
             .ok_or(ModelError::InvalidConfig("posição do cache excede usize"))?;
-        if end > cache.capacity() {
-            return Err(ModelError::ContextLengthExceeded {
-                capacity: cache.capacity(),
-            });
+        if end > capacity {
+            return Err(ModelError::ContextLengthExceeded { capacity });
         }
         let expected = (
             self.n_kv_heads,
@@ -61,6 +62,48 @@ impl QsaLayer {
             self.indexer.kpool(),
         );
         if cache.dimensions() != expected {
+            return Err(ModelError::CacheMismatch);
+        }
+        let layer_cache = cache.qsa_mut(self.layer)?;
+        self.forward_batch_cached(
+            backend,
+            inputs,
+            layer_cache,
+            position0,
+            capacity,
+            use_indexer,
+        )
+    }
+
+    /// Executa um lote em um cache QSA e posição iniciais explícitos.
+    ///
+    /// Usado pela camada MTP, com cache próprio fora do cache do tronco.
+    /// Erros: forma inválida, capacidade insuficiente, cache incompatível ou
+    /// erro do backend.
+    pub(crate) fn forward_batch_cached(
+        &self,
+        backend: &dyn Backend,
+        inputs: &[f32],
+        layer_cache: &mut super::super::qsa_cache::QsaCache,
+        position0: usize,
+        capacity: usize,
+        use_indexer: bool,
+    ) -> Result<Vec<f32>, ModelError> {
+        if inputs.is_empty() || inputs.len() % self.n_embd != 0 {
+            return Err(ModelError::InvalidConfig("lote QSA com dimensão inválida"));
+        }
+        let n_tokens = inputs.len() / self.n_embd;
+        let end = position0
+            .checked_add(n_tokens)
+            .ok_or(ModelError::InvalidConfig("posição do cache excede usize"))?;
+        if end > capacity || layer_cache.capacity() != capacity {
+            return Err(ModelError::ContextLengthExceeded { capacity });
+        }
+        if layer_cache.n_kv_heads() != self.n_kv_heads
+            || layer_cache.head_dim() != self.head_dim
+            || layer_cache.indexer_dim() != self.indexer.dim()
+            || layer_cache.kpool() != self.indexer.kpool()
+        {
             return Err(ModelError::CacheMismatch);
         }
         let head_dim = self.head_dim;
@@ -86,7 +129,6 @@ impl QsaLayer {
             (Vec::new(), Vec::new())
         };
         drop(projection_timer);
-        let layer_cache = cache.qsa_mut(self.layer)?;
         let scale = 1.0 / (head_dim as f32).sqrt();
         let mut gated_outputs = vec![0.0f32; n_tokens * head_values];
         let mut q = vec![0.0f32; head_values];

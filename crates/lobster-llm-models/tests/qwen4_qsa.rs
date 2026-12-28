@@ -12,10 +12,11 @@ fn carrega_camada_qsa_sintetica_e_executa_forward() {
     let syn = synthetic();
     let (_file, set) = build_set(&meta, &syn);
     let config = Qwen4Config::from_gguf(&set).expect("config Qwen4");
-    // Camadas 0 e 2 são lineares; a 1 é a atenção completa.
+    // Camadas 0 e 2 são lineares; a 1 é a atenção completa e a 4 é o bloco
+    // MTP (também QSA).
     assert!(QsaLayer::load(&set, &config, 0).is_err());
     assert!(QsaLayer::load(&set, &config, 2).is_err());
-    assert!(QsaLayer::load(&set, &config, config.n_layers).is_err());
+    assert!(QsaLayer::load(&set, &config, config.n_layers).is_ok());
     let layer = QsaLayer::load(&set, &config, 1).expect("camada QSA sintética");
     assert_eq!(layer.layer(), 1);
     assert_eq!(layer.n_embd(), N_EMBD);

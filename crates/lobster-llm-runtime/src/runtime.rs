@@ -13,6 +13,8 @@ use crate::error::RuntimeError;
 use crate::model_dispatch::{Cache, Model};
 use crate::sampling::{GenerationConfig, SampledToken, Sampler};
 
+mod speculative;
+
 /// Motor de inferência para um modelo carregado e o backend escolhido.
 ///
 /// O runtime instancia o backend escolhido (CPU por padrão, ou GPU Vulkan/WGPU
@@ -361,6 +363,9 @@ impl Runtime {
             return Err(ModelError::EmptyPrompt.into());
         }
         let sampler = Sampler::new(config.sampling.clone())?;
+        if self.can_use_qwen4_mtp(session, &config.sampling) {
+            return self.generate_qwen4_mtp(session, prompt, config, sampler, on_token);
+        }
         self.forward(session, prompt)?;
         self.sample_prefilled(session, prompt, config, sampler, on_token)
     }
@@ -414,6 +419,16 @@ impl Runtime {
             return Err(ModelError::EmptyPrompt.into());
         }
         let sampler = Sampler::new(config.sampling.clone())?;
+        if self.can_use_qwen4_mtp(session, &config.sampling) {
+            return self.generate_qwen4_mtp_with_logprobs(
+                session,
+                prompt,
+                config,
+                sampler,
+                top_logprobs,
+                on_token,
+            );
+        }
         self.forward(session, prompt)?;
         self.sample_prefilled_with_logprobs(
             session,

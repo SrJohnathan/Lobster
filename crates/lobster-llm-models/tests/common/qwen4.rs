@@ -196,6 +196,10 @@ pub struct Synthetic {
     pub output: Vec<f32>,
     pub head: MixData,
     pub layers: Vec<LayerData>,
+    /// Cabeça HC própria do bloco MTP (`blk.N.nextn.hc_head`).
+    pub mtp_head: MixData,
+    /// Residual HC inicial usado no teste de paridade do MTP.
+    pub mtp_h: Vec<f32>,
 }
 
 /// Gera os pesos sintéticos do esqueleto (mesmos valores para GGUF e referência).
@@ -222,6 +226,8 @@ pub fn synthetic() -> Synthetic {
         output: pseudo_values(11, N_VOCAB * N_EMBD, 0.3),
         head: mix(100, LOW_RANK),
         layers,
+        mtp_head: mix(1400, LOW_RANK),
+        mtp_h: pseudo_values(1401, HC_DIM, 0.4),
     }
 }
 
@@ -601,6 +607,40 @@ fn add_expert_stack(
     )
 }
 
+// Registra os tensores extras do bloco MTP (`eh_proj`, normas e cabeça HC).
+fn add_mtp_tensors(builder: ModelBuilder, layer: usize, head: &MixData) -> ModelBuilder {
+    let base = 9000 + layer as u64 * 100;
+    let eh_proj = pseudo_values(base, N_EMBD * 2 * N_EMBD, 0.2);
+    let enorm: Vec<f32> = pseudo_values(base + 10, N_EMBD, 0.1)
+        .into_iter()
+        .map(|value| 1.0 + value)
+        .collect();
+    let hnorm: Vec<f32> = pseudo_values(base + 11, HC_DIM, 0.1)
+        .into_iter()
+        .map(|value| 1.0 + value)
+        .collect();
+    let builder = add_matrix(
+        builder,
+        &format!("blk.{layer}.nextn.eh_proj.weight"),
+        &eh_proj,
+        N_EMBD,
+        2 * N_EMBD,
+    );
+    let builder = builder.tensor(
+        &format!("blk.{layer}.nextn.enorm.weight"),
+        &[N_EMBD as u64],
+        0,
+        &f32_bytes(&enorm),
+    );
+    let builder = builder.tensor(
+        &format!("blk.{layer}.nextn.hnorm.weight"),
+        &[HC_DIM as u64],
+        0,
+        &f32_bytes(&hnorm),
+    );
+    add_mixer(builder, &format!("blk.{layer}.nextn.hc_head"), head, 0)
+}
+
 // Registra os tensores HC de um prefixo (`blk.N.hc_attn`, `output_hc`).
 fn add_mixer(
     builder: ModelBuilder,
@@ -656,16 +696,36 @@ pub fn build_set(meta: &[Meta], syn: &Synthetic) -> (tempfile::NamedTempFile, Gg
         builder = add_mixer(builder, &format!("blk.{index}.hc_attn"), &layer.attn, HC);
         builder = add_mixer(builder, &format!("blk.{index}.hc_ffn"), &layer.ffn, HC);
     }
+    let mtp_attn = MixData {
+        norm: pseudo_values(1300, HC_DIM, 0.3)
+            .into_iter()
+            .map(|value| 1.0 + value)
+            .collect(),
+        down: pseudo_values(1301, (LOW_RANK + HC) * HC_DIM, 0.2),
+        up: pseudo_values(1302, HC_DIM * LOW_RANK, 0.2),
+    };
+    let mtp_ffn = MixData {
+        norm: pseudo_values(1350, HC_DIM, 0.3)
+            .into_iter()
+            .map(|value| 1.0 + value)
+            .collect(),
+        down: pseudo_values(1351, (LOW_RANK + HC) * HC_DIM, 0.2),
+        up: pseudo_values(1352, HC_DIM * LOW_RANK, 0.2),
+    };
+    builder = add_mixer(builder, &format!("blk.{N_LAYERS}.hc_attn"), &mtp_attn, HC);
+    builder = add_mixer(builder, &format!("blk.{N_LAYERS}.hc_ffn"), &mtp_ffn, HC);
     // A camada 1 é a atenção completa no GGUF sintético; 0, 2 e 3 são lineares.
     builder = add_qsa_tensors(builder, 1);
+    builder = add_qsa_tensors(builder, N_LAYERS);
     for layer in [0usize, 2, 3] {
         builder = add_delta_tensors(builder, layer);
     }
     // O PLE é declarado na camada 0 (linear) pelos metadados válidos.
     builder = add_ple_tensors(builder, 0);
-    for layer in 0..N_LAYERS {
+    for layer in 0..=N_LAYERS {
         builder = add_moe_tensors(builder, layer);
     }
+    builder = add_mtp_tensors(builder, N_LAYERS, &syn.mtp_head);
     let file = write_temp(&builder.build());
     let set = GgufSet::open(file.path()).expect("abrir GGUF sintético");
     (file, set)

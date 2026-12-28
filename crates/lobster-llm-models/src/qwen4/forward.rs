@@ -15,6 +15,16 @@ use super::model::Qwen4Model;
 use super::profile::{self, Section, Timer};
 use super::workspace::Qwen4Workspace;
 
+/// Saída do tronco em lote para todos os tokens: oculto pós-cabeça e o
+/// residual HC (`h_nextn`) antes da cabeça final.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qwen4ForwardOutput {
+    /// Estados ocultos `[n_tokens, n_embd]` em ordem de entrada.
+    pub hidden: Vec<f32>,
+    /// Residuais HC `[n_tokens, hc * n_embd]` em ordem de entrada.
+    pub h_nextn: Vec<f32>,
+}
+
 impl Qwen4Model {
     /// Executa um token pelo tronco completo e devolve o estado oculto `[n_embd]`.
     ///
@@ -100,6 +110,57 @@ impl Qwen4Model {
         cache: &mut super::cache::Qwen4Cache,
         workspace: &mut Qwen4Workspace,
     ) -> Result<Vec<f32>, ModelError> {
+        let (hidden, _) = self.forward_tokens_collect(backend, tokens, cache, workspace, false)?;
+        Ok(hidden)
+    }
+
+    /// Executa um lote de tokens e devolve o oculto e o `h_nextn` de cada um.
+    ///
+    /// Equivale a [`Self::forward_tokens`] quando só o oculto é usado; o
+    /// `h_nextn` é o residual HC antes da cabeça final, consumido pelo bloco
+    /// MTP. O cache avança pelo tamanho do lote.
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`Self::forward_tokens`].
+    pub fn forward_tokens_with_h_nextn(
+        &self,
+        backend: &dyn Backend,
+        tokens: &[u32],
+        cache: &mut super::cache::Qwen4Cache,
+    ) -> Result<Qwen4ForwardOutput, ModelError> {
+        let mut workspace = self.workspace()?;
+        self.forward_tokens_with_h_nextn_with(backend, tokens, cache, &mut workspace)
+    }
+
+    /// Executa um lote de tokens com workspace próprio e devolve oculto e
+    /// `h_nextn` de cada token.
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`Self::forward_tokens_with`].
+    pub fn forward_tokens_with_h_nextn_with(
+        &self,
+        backend: &dyn Backend,
+        tokens: &[u32],
+        cache: &mut super::cache::Qwen4Cache,
+        workspace: &mut Qwen4Workspace,
+    ) -> Result<Qwen4ForwardOutput, ModelError> {
+        let (hidden, h_nextn) =
+            self.forward_tokens_collect(backend, tokens, cache, workspace, true)?;
+        let h_nextn = h_nextn.ok_or(ModelError::InvalidConfig("h_nextn do lote ausente"))?;
+        Ok(Qwen4ForwardOutput { hidden, h_nextn })
+    }
+
+    // Executa o lote em chunks e coleta opcionalmente o residual HC por token.
+    fn forward_tokens_collect(
+        &self,
+        backend: &dyn Backend,
+        tokens: &[u32],
+        cache: &mut super::cache::Qwen4Cache,
+        workspace: &mut Qwen4Workspace,
+        collect_h_nextn: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
         if tokens.is_empty() {
             return Err(ModelError::InvalidConfig("lote de tokens vazio"));
         }
@@ -111,20 +172,35 @@ impl Qwen4Model {
             .filter(|&end| end <= capacity)
             .ok_or(ModelError::ContextLengthExceeded { capacity })?;
         let chunk = super::prefill::prefill_chunk();
-        let mut outputs = Vec::with_capacity(tokens.len() * self.config().n_embd);
+        let n_embd = self.config().n_embd;
+        let mut outputs = Vec::with_capacity(tokens.len() * n_embd);
+        let mut residuals = if collect_h_nextn {
+            Some(Vec::with_capacity(tokens.len() * workspace.h_nextn().len()))
+        } else {
+            None
+        };
         for part in tokens.chunks(chunk) {
             if part.len() == 1 {
                 self.step(backend, part[0], cache, workspace)?;
                 outputs.extend_from_slice(workspace.hidden());
+                if let Some(residuals) = residuals.as_mut() {
+                    residuals.extend_from_slice(workspace.h_nextn());
+                }
                 cache.advance()?;
             } else {
-                let hidden = self.step_batch(backend, part, cache)?;
-                outputs.extend_from_slice(&hidden);
+                let out = self.step_batch(backend, part, cache, collect_h_nextn)?;
+                outputs.extend_from_slice(&out.hidden);
+                if let Some(residuals) = residuals.as_mut() {
+                    let h_nextn = out
+                        .h_nextn
+                        .ok_or(ModelError::InvalidConfig("h_nextn do lote ausente"))?;
+                    residuals.extend_from_slice(&h_nextn);
+                }
                 cache.advance_by(part.len())?;
             }
         }
         debug_assert_eq!(cache.len(), end);
-        Ok(outputs)
+        Ok((outputs, residuals))
     }
 
     /// Calcula os logits `[n_vocab]` do estado oculto de um token.

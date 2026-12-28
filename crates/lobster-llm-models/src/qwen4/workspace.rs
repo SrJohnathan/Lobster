@@ -71,4 +71,13 @@ impl Qwen4Workspace {
     pub fn hidden(&self) -> &[f32] {
         &self.hidden
     }
+
+    /// Residual HC `[hc * n_embd]` do último token executado, antes da cabeça
+    /// final do tronco (`h_nextn` lido pelo bloco MTP).
+    ///
+    /// Contém lixo antes do primeiro forward.
+    #[must_use]
+    pub fn h_nextn(&self) -> &[f32] {
+        &self.residual
+    }
 }

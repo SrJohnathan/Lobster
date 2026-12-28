@@ -106,4 +106,42 @@ impl Qwen4Model {
             .ok_or(ModelError::InvalidConfig("logits devem ser F32"))?;
         Ok(data.to_vec())
     }
+
+    /// Calcula os logits `[n_tokens, n_vocab]` de um lote de estados ocultos.
+    ///
+    /// `hidden` contém `n_tokens * n_embd` valores em ordem de linha; o
+    /// resultado também é em ordem de linha. Lê `output.weight` uma única vez
+    /// por lote, em vez de uma leitura por token.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro para lote vazio, dimensão divergente ou erro do backend.
+    pub fn logits_batch(
+        &self,
+        backend: &dyn Backend,
+        hidden: &[f32],
+        n_tokens: usize,
+    ) -> Result<Vec<f32>, ModelError> {
+        let n_embd = self.config.n_embd;
+        let expected = n_tokens
+            .checked_mul(n_embd)
+            .ok_or(ModelError::InvalidConfig("lote de logits excede usize"))?;
+        if n_tokens == 0 || hidden.len() != expected {
+            return Err(ModelError::InvalidConfig(
+                "lote de estados ocultos Qwen4 com dimensão inválida",
+            ));
+        }
+        let output = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.token_embd);
+        let input = Tensor::from_f32(Shape::new(vec![n_tokens, n_embd]), hidden.to_vec())?;
+        let mut logits = Tensor::zeros_f32(Shape::new(vec![n_tokens, self.config.n_vocab]))?;
+        backend.mat_mul(output, &input, &mut logits)?;
+        let data = logits
+            .as_f32()
+            .ok_or(ModelError::InvalidConfig("logits devem ser F32"))?;
+        Ok(data.to_vec())
+    }
 }

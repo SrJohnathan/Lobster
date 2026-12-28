@@ -17,7 +17,6 @@ use super::hc::HcMixer;
 use super::weights::load_mixer;
 
 /// Pesos completos do bloco MTP.
-#[allow(dead_code)]
 pub(crate) struct MtpBlock {
     /// Bloco de atenção completa + MoE + mixers.
     pub(crate) block: TrunkBlock,
@@ -77,5 +76,23 @@ impl MtpBlock {
             hnorm,
             hc_head,
         })
+    }
+
+    /// Acrescenta as matrizes lineares do bloco MTP à lista de pesos
+    /// pré-carregados na carga.
+    pub(crate) fn push_linear_weights<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
+        out.push(&self.eh_proj);
+        self.block.attn_mix.push_linear_weights(out);
+        self.block.ffn_mix.push_linear_weights(out);
+        match &self.block.attn {
+            super::blocks::AttentionWeights::Qsa(layer) => {
+                layer.push_linear_weights(out);
+            }
+            super::blocks::AttentionWeights::Delta(layer) => {
+                layer.push_linear_weights(out);
+            }
+        }
+        self.block.ffn.push_linear_weights(out);
+        self.hc_head.push_linear_weights(out);
     }
 }

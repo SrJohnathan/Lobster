@@ -6,7 +6,8 @@ regra adotada e desempenho medido contra o llama.cpp. O que já foi
 implementado é registrado de forma resumida; detalhe de código fica nos
 módulos e testes citados.
 
-Fora do escopo inicial: camada MTP (`nextn`, bloco 40), multimodal, GPU,
+A camada MTP (`nextn`, bloco 40) tem forward/draft especulativo implementado
+(opt-in, ver seção própria abaixo). Fora do escopo inicial: multimodal, GPU,
 contexto nativo de 1M tokens e template completo com tools/thinking/mídia.
 
 ## Arquivos e referência
@@ -100,12 +101,18 @@ no motor. Máquina de medição: Intel Core i5-13400F, 63,8 GB de RAM, Windows.
   `LOBSTER_QWEN4_KV_F16=1` (opção; padrão F32); cache opcional de repack
   Q4_K dos especialistas roteados no decode com
   `LOBSTER_QWEN4_EXPERT_CACHE_MB=N` (padrão desligado; sem cópia total);
-  bloco MTP (`nextn`) carregado e validado (forward/draft especulativo ainda
-  pendente); chunk padrão
+  bloco MTP (`nextn`) carregado e validado; chunk padrão
   do prefill em 128 tokens. No Qwen4 real (4 threads em P-cores, medição
   intercalada), o prefill ficou em ~20 tok/s no prompt 16 contra ~19 do
   llama.cpp e ~34,5–35,4 tok/s no prompt 128 contra ~35,8 (antes: ~12,9 e
   ~20,0 tok/s).
+- **B7 — MTP (`nextn`):** forward do bloco MTP e draft especulativo greedy.
+  O tronco passou a expor o `h_nextn` (residual HC antes da cabeça final) e o
+  bloco MTP executa `eh_proj`/`enorm`/`hnorm` + QSA + MoE + HC com cache
+  próprio (`Qwen4MtpCache`), reutilizando os kernels QSA/MoE do tronco. O
+  runtime tem um laço especulativo opt-in (`LOBSTER_QWEN4_MTP=1`) que rascunha
+  com o MTP, verifica o lote no tronco, desfaz tokens rejeitados via snapshot
+  do estado recorrente e reprocessa o prefixo aceito. Ver seção "MTP" abaixo.
 
 ## Paridade
 
@@ -154,6 +161,48 @@ não o melhor número isolado.
   ~1 ms/token (~0,9%) e custaria RAM e tempo de carga. O llama.cpp repacka
   Q4_K in-place; o Lobster ainda não tem esse layout.
 
+## MTP (`nextn`)
+
+O bloco MTP é um bloco completo (QSA + MoE + hyper-connections) mais
+`eh_proj`/`enorm`/`hnorm` e a cabeça HC própria, usado para prever o token
+seguinte a partir do residual do tronco. Implementação:
+
+- **Tronco:** `forward_tokens_with_h_nextn` devolve, além do oculto, o
+  `h_nextn` de cada token — o residual HC `[hc * n_embd]` antes da cabeça
+  final, que é o que o llama.cpp expõe como `t_h_nextn`.
+- **Bloco MTP:** `Qwen4Model::mtp_forward_token`/`mtp_forward_tokens` aplicam
+  `enorm` no embedding do candidato, `hnorm` no `h_nextn`, concatenam,
+  projetam com `eh_proj` por fluxo HC e rodam QSA + MoE + HC. O cache é o
+  `Qwen4MtpCache` (só a camada QSA do MTP, sem delta net/PLE), com
+  comprimento próprio para o rascunho avançar/recuar sem tocar o cache do
+  tronco.
+- **Runtime (opt-in):** `LOBSTER_QWEN4_MTP=1` ativa um laço especulativo
+  greedy (só `temperature <= 0`/`top_k == 1` sem penalidades). O MTP rascunha
+  até `LOBSTER_QWEN4_MTP_DRAFT` tokens (padrão 3), o tronco verifica o lote
+  `[pendente, drafts...]`, e os aceitos são emitidos. Em rejeição parcial o
+  estado recorrente do tronco é restaurado de um snapshot
+  (`Qwen4RecurrentSnapshot`) e o prefixo aceito é reprocessado.
+  `LOBSTER_QWEN4_MTP_STATS=1` imprime rodadas/rascunhos/aceitos;
+  `LOBSTER_QWEN4_MTP_TRACE=1` detalha cada rodada.
+
+**Validação:** testes sintéticos (`tests/qwen4_mtp.rs`: carga, determinismo,
+lote == token a token, rollback recorrente, logits em lote) e paridade greedy
+no GGUF real (`crates/lobster-llm-runtime/tests/qwen4_mtp.rs`, opt-in): o
+caminho MTP bate o greedy normal e o greedy com logprobs.
+
+**Limitações conhecidas:**
+
+- **Paridade batch-vs-token:** a verificação usa o caminho em lote do tronco,
+  mas o decode normal usa o caminho de token único. Os dois divergem
+  numericamente (~1% no oculto, por quantização de ativações/ordem de
+  acumulação), então o MTP pode trocar o top-1 em quase-empates (margem <
+  ~0,5 logit) e a saída poder divergir do greedy normal a partir daí. Com
+  rascunho 0 (verificação de 1 token) a paridade é exata.
+- **Desempenho:** ainda não há benchmark intercalado contra o llama.cpp MTP.
+  O rascunho exige um `matmul` de logits por token rascunhado e o MoE em lote
+  nem sempre amortiza a leitura de pesos, então o ganho depende da taxa de
+  aceitação; medir antes de afirmar ganho.
+
 ## Próximo
 
 1. Revisar o perfil de prefill após o `mat_mul_id` e o chunk 128; o MoE
@@ -163,10 +212,12 @@ não o melhor número isolado.
    net; o `mix` já é vetorizado e limitado pela banda dos pesos Q8_0.
 3. Jinja arbitrário (tools/raciocínio do template Qwen4 em texto puro já
    validados no modelo real via servidor).
-4. GPU híbrida (ativos na GPU, resto na CPU), forward/draft do MTP
-   (`nextn` já carregado e validado) e contexto longo (KV QSA e chaves do
-   indexador em F16 e cache de repack de especialistas Q4_K opt-in já
-   disponíveis; falta validar 1M).
+4. GPU híbrida (ativos na GPU, resto na CPU) e contexto longo (KV QSA e
+   chaves do indexador em F16 e cache de repack de especialistas Q4_K opt-in
+   já disponíveis; falta validar 1M).
+5. MTP: benchmark intercalado do draft especulativo contra o llama.cpp e
+   tratamento da paridade batch-vs-token (quase-empates podem divergir do
+   greedy de token único; ver seção "MTP").
 
 ## Riscos e decisões
 

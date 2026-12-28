@@ -12,6 +12,7 @@ use crate::error::ModelError;
 
 use super::cache::Qwen4Cache;
 use super::math;
+use super::qsa_cache::QsaCache;
 
 mod attention;
 mod batch;
@@ -152,12 +153,18 @@ impl QsaLayer {
         self.forward_batch_impl(backend, inputs, cache, false)
     }
 
-    // Corpo comum dos forwards por token.
-    fn forward_impl(
+    /// Executa um token usando diretamente um cache QSA e uma posição explícita.
+    ///
+    /// Usado pela camada MTP, que tem cache e comprimento próprios fora do
+    /// cache híbrido do tronco. Valida dimensões e posição antes de escrever.
+    /// Erros: dimensão de entrada, cache incompatível/cheio ou backend.
+    pub(crate) fn forward_cached(
         &self,
         backend: &dyn Backend,
         input: &[f32],
-        cache: &mut Qwen4Cache,
+        layer_cache: &mut QsaCache,
+        position: usize,
+        capacity: usize,
         use_indexer: bool,
     ) -> Result<Vec<f32>, ModelError> {
         if input.len() != self.n_embd {
@@ -165,19 +172,14 @@ impl QsaLayer {
                 "entrada QSA com dimensão inválida",
             ));
         }
-        let position = cache.position();
-        if position >= cache.capacity() {
-            return Err(ModelError::ContextLengthExceeded {
-                capacity: cache.capacity(),
-            });
+        if position >= capacity || layer_cache.capacity() != capacity {
+            return Err(ModelError::ContextLengthExceeded { capacity });
         }
-        let expected = (
-            self.n_kv_heads,
-            self.head_dim,
-            self.indexer.dim(),
-            self.indexer.kpool(),
-        );
-        if cache.dimensions() != expected {
+        if layer_cache.n_kv_heads() != self.n_kv_heads
+            || layer_cache.head_dim() != self.head_dim
+            || layer_cache.indexer_dim() != self.indexer.dim()
+            || layer_cache.kpool() != self.indexer.kpool()
+        {
             return Err(ModelError::CacheMismatch);
         }
         let projection_timer = super::profile::Timer::start(super::profile::Section::AttnProj);
@@ -225,7 +227,6 @@ impl QsaLayer {
         );
 
         drop(projection_timer);
-        let layer_cache = cache.qsa_mut(self.layer)?;
         layer_cache.write_kv(position, &k, &v)?;
         let scale = 1.0 / (head_dim as f32).sqrt();
         let mut attended = if use_indexer {
@@ -255,5 +256,36 @@ impl QsaLayer {
         }
         let gated = Tensor::from_f32(Shape::new(vec![q_config_heads * head_dim]), attended)?;
         linear(backend, &self.output, &gated, self.n_embd)
+    }
+
+    // Corpo comum dos forwards por token sobre o cache híbrido do tronco.
+    fn forward_impl(
+        &self,
+        backend: &dyn Backend,
+        input: &[f32],
+        cache: &mut Qwen4Cache,
+        use_indexer: bool,
+    ) -> Result<Vec<f32>, ModelError> {
+        if input.len() != self.n_embd {
+            return Err(ModelError::InvalidConfig(
+                "entrada QSA com dimensão inválida",
+            ));
+        }
+        let position = cache.position();
+        let capacity = cache.capacity();
+        if position >= capacity {
+            return Err(ModelError::ContextLengthExceeded { capacity });
+        }
+        let expected = (
+            self.n_kv_heads,
+            self.head_dim,
+            self.indexer.dim(),
+            self.indexer.kpool(),
+        );
+        if cache.dimensions() != expected {
+            return Err(ModelError::CacheMismatch);
+        }
+        let layer_cache = cache.qsa_mut(self.layer)?;
+        self.forward_cached(backend, input, layer_cache, position, capacity, use_indexer)
     }
 }

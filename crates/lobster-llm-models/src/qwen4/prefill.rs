@@ -41,6 +41,13 @@ pub(super) fn prefill_chunk() -> usize {
     })
 }
 
+/// Saída de um chunk do prefill: oculto pós-cabeça e, opcionalmente, o
+/// residual HC (`h_nextn`) de cada token antes da cabeça final.
+pub(super) struct BatchTrunkOutput {
+    pub(super) hidden: Vec<f32>,
+    pub(super) h_nextn: Option<Vec<f32>>,
+}
+
 impl Qwen4Model {
     /// Executa um chunk de `tokens` (não vazio) pelo tronco completo.
     ///
@@ -59,7 +66,8 @@ impl Qwen4Model {
         backend: &dyn Backend,
         tokens: &[u32],
         cache: &mut Qwen4Cache,
-    ) -> Result<Vec<f32>, ModelError> {
+        collect_h_nextn: bool,
+    ) -> Result<BatchTrunkOutput, ModelError> {
         let config = &self.config;
         let n = tokens.len();
         if n == 0 {
@@ -176,9 +184,22 @@ impl Qwen4Model {
             .mix_batch(backend, &residual, &mut hidden, None, &mut hc_scratch)?;
         drop(timer);
         profile::finish_batch(n);
+        let h_nextn = if collect_h_nextn {
+            Some(
+                residual
+                    .as_f32()
+                    .ok_or(ModelError::InvalidConfig("residual deve ser F32"))?
+                    .to_vec(),
+            )
+        } else {
+            None
+        };
         let data = hidden
             .as_f32()
             .ok_or(ModelError::InvalidConfig("estado oculto deve ser F32"))?;
-        Ok(data.to_vec())
+        Ok(BatchTrunkOutput {
+            hidden: data.to_vec(),
+            h_nextn,
+        })
     }
 }

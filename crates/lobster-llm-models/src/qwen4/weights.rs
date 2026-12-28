@@ -53,6 +53,9 @@ impl Qwen4Weights {
             }
             block.ffn.push_linear_weights(&mut out);
         }
+        if let Some(mtp) = &self.mtp {
+            mtp.push_linear_weights(&mut out);
+        }
         out
     }
 

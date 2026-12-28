@@ -52,4 +52,29 @@ impl DeltaCache {
     pub(super) fn parts_mut(&mut self) -> (&mut [f32], &mut [f32]) {
         (&mut self.history, &mut self.state)
     }
+
+    /// Cópia do histórico da conv e do estado recorrente.
+    pub(super) fn snapshot(&self) -> (Vec<f32>, Vec<f32>) {
+        (self.history.clone(), self.state.clone())
+    }
+
+    /// Copia histórico e estado para buffers já alocados.
+    pub(super) fn write_snapshot(&self, history: &mut Vec<f32>, state: &mut Vec<f32>) {
+        history.clear();
+        history.extend_from_slice(&self.history);
+        state.clear();
+        state.extend_from_slice(&self.state);
+    }
+
+    /// Restaura histórico e estado de uma cópia anterior.
+    pub(super) fn restore(&mut self, history: &[f32], state: &[f32]) -> Result<(), ModelError> {
+        if history.len() != self.history.len() || state.len() != self.state.len() {
+            return Err(ModelError::InvalidConfig(
+                "cópia do cache delta net com dimensão inválida",
+            ));
+        }
+        self.history.copy_from_slice(history);
+        self.state.copy_from_slice(state);
+        Ok(())
+    }
 }

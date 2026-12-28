@@ -52,4 +52,33 @@ impl PleCache {
     pub(super) fn parts_mut(&mut self) -> (&mut [f32], &mut Vec<Option<u32>>) {
         (&mut self.history, &mut self.prev)
     }
+
+    /// Cópia do histórico da conv e da janela de tokens.
+    pub(super) fn snapshot(&self) -> (Vec<f32>, Vec<Option<u32>>) {
+        (self.history.clone(), self.prev.clone())
+    }
+
+    /// Copia histórico e janela para buffers já alocados.
+    pub(super) fn write_snapshot(&self, history: &mut Vec<f32>, prev: &mut Vec<Option<u32>>) {
+        history.clear();
+        history.extend_from_slice(&self.history);
+        prev.clear();
+        prev.extend_from_slice(&self.prev);
+    }
+
+    /// Restaura histórico e janela de uma cópia anterior.
+    pub(super) fn restore(
+        &mut self,
+        history: &[f32],
+        prev: &[Option<u32>],
+    ) -> Result<(), ModelError> {
+        if history.len() != self.history.len() || prev.len() != self.prev.len() {
+            return Err(ModelError::InvalidConfig(
+                "cópia do cache PLE com dimensão inválida",
+            ));
+        }
+        self.history.copy_from_slice(history);
+        self.prev.copy_from_slice(prev);
+        Ok(())
+    }
 }

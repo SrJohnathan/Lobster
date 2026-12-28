@@ -14,6 +14,10 @@ mod hc;
 mod math;
 mod model;
 pub(crate) mod mtp;
+mod mtp_batch;
+mod mtp_cache;
+mod mtp_forward;
+mod mtp_workspace;
 mod ple;
 mod ple_cache;
 mod prefill;
@@ -27,10 +31,14 @@ mod workspace;
 #[cfg(test)]
 mod tests;
 
-pub use cache::Qwen4Cache;
+pub use cache::{Qwen4Cache, Qwen4RecurrentSnapshot};
 pub use config::{PleConfig, Qwen4Config, Qwen4SsmConfig};
 pub use delta_net::DeltaNetLayer;
+pub use forward::Qwen4ForwardOutput;
 pub use model::Qwen4Model;
+pub use mtp_cache::Qwen4MtpCache;
+pub use mtp_forward::Qwen4MtpOutput;
+pub use mtp_workspace::Qwen4MtpWorkspace;
 pub use ple::PleLayer;
 pub use qsa::QsaLayer;
 pub use workspace::Qwen4Workspace;

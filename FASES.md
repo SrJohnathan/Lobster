@@ -67,8 +67,11 @@ documentos de cada tema em `docs/`.
   empate). Benchmark em CPU (i5-13400F, 4 threads fixados em P-cores,
   medição intercalada): prefill em lote ~20,0 tok/s contra ~19,2 do
   llama.cpp no prompt 16 e ~34,5–35,4 contra ~35,8 no prompt 128; decode ~6,7
-  contra ~7,3 tok/s na última janela (já empatou em janela anterior).
-  Detalhes, decisões e números em [docs/qwen4-moe.md](docs/qwen4-moe.md).
+  contra ~7,3 tok/s na última janela (já empatou em janela anterior). O
+  forward/draft especulativo do MTP (`nextn`, bloco 40) foi implementado e é
+  opt-in (`LOBSTER_QWEN4_MTP=1`), com cache próprio, verificação em lote do
+  tronco e rollback recorrente; greedy bate o caminho normal no teste real
+  opt-in. Detalhes, decisões e números em [docs/qwen4-moe.md](docs/qwen4-moe.md).
 
 ## Pendente
 
@@ -84,9 +87,11 @@ documentos de cada tema em `docs/`.
   incremental entre turnos no `chat`/servidor.
 - Validar GPU em outro driver/hardware, incluindo adaptadores integrados.
 - Qwen4: revisar o perfil de prefill após o `mat_mul_id` agrupado e o
-  chunk 128, GPU híbrida, forward/draft do MTP (`nextn` já carregado e
-  validado) e contexto longo (KV QSA e chaves do indexador em F16 e cache
-  de repack de especialistas Q4_K opt-in já disponíveis; falta validar 1M).
+  chunk 128, GPU híbrida e contexto longo (KV QSA e chaves do indexador em
+  F16 e cache de repack de especialistas Q4_K opt-in já disponíveis; falta
+  validar 1M). O forward/draft do MTP (`nextn`) foi implementado; faltam
+  benchmark intercalado contra o llama.cpp e tratar a paridade batch-vs-token
+  (quase-empates numéricos podem divergir do greedy de token único).
 
 ## Decisões registradas
 
@@ -113,6 +118,11 @@ documentos de cada tema em `docs/`.
 
 ## Histórico
 
+- **2026-12-28 — Qwen4 MTP:** forward/draft especulativo do bloco `nextn`
+  implementado (cache MTP próprio, `h_nextn` do tronco, verificação em lote e
+  rollback recorrente), opt-in via `LOBSTER_QWEN4_MTP=1`; testes sintéticos e
+  paridade greedy no GGUF real (opt-in) passando. Benchmark intercalado contra
+  o llama.cpp e o tratamento de quase-empates batch-vs-token ficam pendentes.
 - **2026-12-27 — Qwen4 35B-A3B:** MoE multi-shard rodando no GGUF real em
   CPU, paridade de logits dentro da regra adotada, kernels Q5_K/IQ4_XS,
   agrupamento de especialistas, spin adaptativo, SIMD do token, pré-carga de

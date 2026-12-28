@@ -12,6 +12,17 @@ use super::delta_cache::DeltaCache;
 use super::ple_cache::PleCache;
 use super::qsa_cache::QsaCache;
 
+/// Cópia do estado recorrente do cache Qwen4 (delta net e PLE).
+///
+/// Usada para recuar o cache após tokens especulativos rejeitados: o KV das
+/// camadas QSA é sobrescrito nas próximas posições, mas o estado recorrente e o
+/// histórico das convs precisam voltar exatamente ao ponto aceito.
+#[derive(Clone, Debug)]
+pub struct Qwen4RecurrentSnapshot {
+    deltas: Vec<Option<(Vec<f32>, Vec<f32>)>>,
+    ple: Option<(Vec<f32>, Vec<Option<u32>>)>,
+}
+
 /// Cache de uma sequência Qwen4.
 ///
 /// `len` é a quantidade de tokens já processados; cada camada QSA escreve na
@@ -163,6 +174,110 @@ impl Qwen4Cache {
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Salva uma cópia do estado recorrente (delta net e PLE).
+    #[must_use]
+    pub fn snapshot_recurrent(&self) -> Qwen4RecurrentSnapshot {
+        Qwen4RecurrentSnapshot {
+            deltas: self
+                .deltas
+                .iter()
+                .map(|delta| delta.as_ref().map(DeltaCache::snapshot))
+                .collect(),
+            ple: self.ple_cache.as_ref().map(PleCache::snapshot),
+        }
+    }
+
+    /// Atualiza `snapshot` com o estado recorrente atual, reutilizando buffers.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro se `snapshot` não tiver a mesma disposição de camadas do
+    /// cache (use [`Self::snapshot_recurrent`] para criar a primeira cópia).
+    pub fn save_recurrent_into(
+        &self,
+        snapshot: &mut Qwen4RecurrentSnapshot,
+    ) -> Result<(), ModelError> {
+        if snapshot.deltas.len() != self.deltas.len()
+            || snapshot.ple.is_some() != self.ple_cache.is_some()
+        {
+            return Err(ModelError::InvalidConfig(
+                "cópia do estado recorrente incompatível com o cache",
+            ));
+        }
+        for (target, saved) in self.deltas.iter().zip(snapshot.deltas.iter_mut()) {
+            match (target, saved) {
+                (Some(delta), Some((history, state))) => delta.write_snapshot(history, state),
+                (None, None) => {}
+                _ => {
+                    return Err(ModelError::InvalidConfig(
+                        "cópia do estado recorrente incompatível com as camadas",
+                    ));
+                }
+            }
+        }
+        match (&self.ple_cache, snapshot.ple.as_mut()) {
+            (Some(ple), Some((history, prev))) => ple.write_snapshot(history, prev),
+            (None, None) => {}
+            _ => {
+                return Err(ModelError::InvalidConfig(
+                    "cópia do estado PLE incompatível com o cache",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Restaura o estado recorrente de uma cópia e ajusta `len` para `len`.
+    ///
+    /// As posições QSA acima de `len` ficam com dados antigos, mas não são
+    /// atendidas nem formam blocos completos do indexador; próximas escritas
+    /// nas mesmas posições as sobrescrevem.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro se a cópia não corresponder às camadas do cache ou se
+    /// `len` exceder a capacidade.
+    pub fn restore_recurrent(
+        &mut self,
+        snapshot: &Qwen4RecurrentSnapshot,
+        len: usize,
+    ) -> Result<(), ModelError> {
+        if len > self.capacity {
+            return Err(ModelError::ContextLengthExceeded {
+                capacity: self.capacity,
+            });
+        }
+        if snapshot.deltas.len() != self.deltas.len()
+            || snapshot.ple.is_some() != self.ple_cache.is_some()
+        {
+            return Err(ModelError::InvalidConfig(
+                "cópia do estado recorrente incompatível com o cache",
+            ));
+        }
+        for (target, saved) in self.deltas.iter_mut().zip(&snapshot.deltas) {
+            match (target, saved) {
+                (Some(delta), Some((history, state))) => delta.restore(history, state)?,
+                (None, None) => {}
+                _ => {
+                    return Err(ModelError::InvalidConfig(
+                        "cópia do estado recorrente incompatível com as camadas",
+                    ));
+                }
+            }
+        }
+        match (&mut self.ple_cache, &snapshot.ple) {
+            (Some(ple), Some((history, prev))) => ple.restore(history, prev)?,
+            (None, None) => {}
+            _ => {
+                return Err(ModelError::InvalidConfig(
+                    "cópia do estado PLE incompatível com o cache",
+                ));
+            }
+        }
+        self.len = len;
+        Ok(())
     }
 
     /// Descarta a sequência atual: zera `len`, o estado recorrente e o

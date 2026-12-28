@@ -51,7 +51,7 @@ impl IndexStorage {
 }
 
 /// Tensores e chaves do indexador de uma camada QSA.
-pub(super) struct QsaCache {
+pub(crate) struct QsaCache {
     keys: Tensor,
     values: Tensor,
     index_raw: IndexStorage,
@@ -60,6 +60,7 @@ pub(super) struct QsaCache {
     capacity: usize,
     head_dim: usize,
     indexer_dim: usize,
+    kpool: usize,
 }
 
 impl QsaCache {
@@ -115,7 +116,18 @@ impl QsaCache {
             capacity,
             head_dim,
             indexer_dim,
+            kpool,
         })
+    }
+
+    /// Dimensão da chave do indexador.
+    pub(super) fn indexer_dim(&self) -> usize {
+        self.indexer_dim
+    }
+
+    /// Tamanho do bloco do indexador (`compress_ratio`).
+    pub(super) fn kpool(&self) -> usize {
+        self.kpool
     }
 
     /// Quantidade de cabeças KV.
