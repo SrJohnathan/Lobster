@@ -5,7 +5,7 @@ use std::io::{self, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 
 use lobster_llm_gguf::{GgufError, GgufSet};
@@ -34,6 +34,10 @@ pub struct ServerConfig {
     pub context: usize,
     /// Nome do modelo exposto na API (padrão: nome do arquivo).
     pub model_name: Option<String>,
+    /// Chave exigida em `Authorization: Bearer <chave>` nas rotas `/v1/*`.
+    pub api_key: Option<String>,
+    /// Limite de requisições de geração simultâneas (`0` = sem limite).
+    pub max_concurrency: usize,
 }
 
 impl ServerConfig {
@@ -51,6 +55,8 @@ impl ServerConfig {
             backend: BackendKind::Cpu,
             context: 1024,
             model_name: None,
+            api_key: None,
+            max_concurrency: 0,
         }
     }
 }
@@ -116,6 +122,20 @@ pub(crate) struct ServerState {
     pub(crate) context: usize,
     pub(crate) created: u64,
     pub(crate) next_id: AtomicU64,
+    pub(crate) api_key: Option<String>,
+    pub(crate) max_concurrency: usize,
+    pub(crate) active_requests: AtomicUsize,
+}
+
+// Decrementa o contador de requisições ativas ao sair do escopo.
+struct ConcurrencyGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for ConcurrencyGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Inicia o servidor HTTP e bloqueia até um erro fatal no listener.
@@ -160,6 +180,9 @@ pub fn serve(config: ServerConfig) -> Result<(), ServerError> {
         context: config.context,
         created: params::now_secs(),
         next_id: AtomicU64::new(1),
+        api_key: config.api_key.clone(),
+        max_concurrency: config.max_concurrency,
+        active_requests: AtomicUsize::new(0),
     });
     let address = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&address).map_err(|source| ServerError::Io {
@@ -201,10 +224,38 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<ServerState>) -> io::Res
     };
     if request.method == "OPTIONS" {
         stream.write_all(
-            b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nConnection: close\r\n\r\n",
         )?;
         return stream.flush();
     }
+    if request.path.starts_with("/v1/")
+        && let Some(key) = &state.api_key
+    {
+        let expected = format!("Bearer {key}");
+        if request.authorization.as_deref() != Some(expected.as_str()) {
+            return http::write_error(&mut stream, 401, "chave de API ausente ou inválida");
+        }
+    }
+    let generation = matches!(
+        (request.method.as_str(), request.path.as_str()),
+        ("POST", "/v1/chat/completions" | "/v1/completions")
+    );
+    let _guard = if generation && state.max_concurrency > 0 {
+        let previous = state.active_requests.fetch_add(1, Ordering::AcqRel);
+        if previous >= state.max_concurrency {
+            state.active_requests.fetch_sub(1, Ordering::AcqRel);
+            return http::write_error(
+                &mut stream,
+                429,
+                "limite de requisições simultâneas atingido",
+            );
+        }
+        Some(ConcurrencyGuard {
+            counter: &state.active_requests,
+        })
+    } else {
+        None
+    };
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/health") => http::write_json(&mut stream, 200, &json!({"status": "ok"})),
         ("GET", "/v1/models") => http::write_json(&mut stream, 200, &api::models_response(state)),

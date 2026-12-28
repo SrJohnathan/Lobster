@@ -12,16 +12,19 @@ lobster-server — servidor HTTP local com API compatível com OpenAI
 Uso:
   lobster-server <arquivo.gguf> [--host H] [--port P] [--threads N]
                  [--backend cpu|vulkan|wgpu] [--context N] [--model NOME]
+                 [--api-key CHAVE] [--max-concurrency N]
 
 Opções:
-  -h, --help       Exibe esta ajuda
-  -V, --version    Exibe a versão
-  --host H         Endereço de escuta (padrão: 127.0.0.1)
-  --port P         Porta TCP (padrão: 8080; 0 escolhe uma porta livre)
-  --threads N      Threads do backend CPU (padrão: núcleos disponíveis)
-  --backend B      Backend de execução: cpu (padrão), vulkan ou wgpu
-  --context N      Capacidade do KV cache por requisição (padrão: 1024)
-  --model NOME     Nome exposto em /v1/models (padrão: nome do arquivo)";
+  -h, --help           Exibe esta ajuda
+  -V, --version        Exibe a versão
+  --host H             Endereço de escuta (padrão: 127.0.0.1)
+  --port P             Porta TCP (padrão: 8080; 0 escolhe uma porta livre)
+  --threads N          Threads do backend CPU (padrão: núcleos disponíveis)
+  --backend B          Backend de execução: cpu (padrão), vulkan ou wgpu
+  --context N          Capacidade do KV cache por requisição (padrão: 1024)
+  --model NOME         Nome exposto em /v1/models (padrão: nome do arquivo)
+  --api-key CHAVE      Exige Authorization: Bearer CHAVE em /v1/*
+  --max-concurrency N  Limite de gerações simultâneas (0 = sem limite)";
 
 fn parse_usize(flag: &str, value: Option<&String>) -> Result<usize, String> {
     let value = value.ok_or_else(|| format!("{flag} exige um valor inteiro"))?;
@@ -73,6 +76,16 @@ fn parse_args(args: &[String]) -> Result<ServerConfig, String> {
                         .ok_or_else(|| "--model exige um nome".to_owned())?,
                 );
             }
+            "--api-key" => {
+                let key = value
+                    .cloned()
+                    .ok_or_else(|| "--api-key exige uma chave".to_owned())?;
+                if key.is_empty() {
+                    return Err("--api-key não pode ser vazio".to_owned());
+                }
+                config.api_key = Some(key);
+            }
+            "--max-concurrency" => config.max_concurrency = parse_usize(flag, value)?,
             other => return Err(format!("opção desconhecida: {other}")),
         }
         index += 2;
@@ -135,5 +148,22 @@ mod tests {
 
         assert!(parse_args(&args(&["modelo.gguf", "--backend", "metal"])).is_err());
         assert!(parse_args(&args(&["modelo.gguf", "--backend"])).is_err());
+    }
+
+    #[test]
+    fn chave_e_limite_de_concorrencia() {
+        let config = parse_args(&args(&[
+            "modelo.gguf",
+            "--api-key",
+            "segredo",
+            "--max-concurrency",
+            "2",
+        ]))
+        .expect("opções válidas");
+        assert_eq!(config.api_key.as_deref(), Some("segredo"));
+        assert_eq!(config.max_concurrency, 2);
+        assert!(parse_args(&args(&["modelo.gguf", "--api-key"])).is_err());
+        assert!(parse_args(&args(&["modelo.gguf", "--api-key", ""])).is_err());
+        assert!(parse_args(&args(&["modelo.gguf", "--max-concurrency", "x"])).is_err());
     }
 }

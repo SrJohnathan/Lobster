@@ -12,6 +12,16 @@ fn le_requisicao_com_corpo_e_query() {
     assert_eq!(request.method, "POST");
     assert_eq!(request.path, "/v1/chat/completions");
     assert_eq!(request.body, b"hello");
+    assert!(request.authorization.is_none());
+}
+
+#[test]
+fn le_cabecalho_de_autorizacao() {
+    let raw = "GET /v1/models HTTP/1.1\r\nAuthorization: Bearer segredo\r\n\r\n";
+    let request = read_request(&mut Cursor::new(raw.as_bytes()))
+        .expect("ler requisição")
+        .expect("requisição presente");
+    assert_eq!(request.authorization.as_deref(), Some("Bearer segredo"));
 }
 
 #[test]

@@ -44,8 +44,10 @@ documentos de cada tema em `docs/`.
   em janela, PLE) com decode na faixa de 19–20 tok/s em CPU.
 - **Fase 6 — Runtime e servidor:** sampling (temperatura, top-k/top-p/min-p,
   penalidades, stop sequences), streaming com cancelamento, templates
-  conhecidos (`RoleTags`, `ChatMl`), Qwen2 inicial, CLIs `generate`/`chat` e
-  servidor HTTP OpenAI-compatible com SSE implementados.
+  conhecidos (`RoleTags`, `ChatMl`, `Gemma4` e `Qwen4` em texto puro), Qwen2
+  inicial, CLIs `generate`/`chat` e servidor HTTP OpenAI-compatible com SSE,
+  autenticação Bearer opcional (`--api-key`), limite de concorrência
+  (`--max-concurrency`) e teste e2e opt-in implementados.
 - **Fase 7 — GPU Vulkan e WGPU:** os dois backends implementados, com
   integração opcional no runtime/CLI/servidor (`--backend`), cache LRU de
   pesos, memória `DEVICE_LOCAL` no Vulkan, pool de buffers, upload em
@@ -78,8 +80,8 @@ documentos de cada tema em `docs/`.
 - Kernel AVX2 dedicado para Q4_0.
 - Benchmarks em hardware mais limitado e em ambiente ocioso.
 - Validação com GGUF Qwen2/Qwen2.5 real; `logprobs`/`top_logprobs`;
-  autenticação, limite de concorrência e teste e2e do servidor; templates
-  Jinja arbitrários; cache incremental entre turnos no `chat`/servidor.
+  templates Jinja arbitrários; cache incremental entre turnos no
+  `chat`/servidor.
 - Validar GPU em outro driver/hardware, incluindo adaptadores integrados.
 - Qwen4: revisar o perfil de prefill após o `mat_mul_id` agrupado e o
   chunk 128, tools e parâmetros de raciocínio no template Qwen4 (texto puro

@@ -12,6 +12,7 @@ const MAX_BODY: usize = 4 * 1024 * 1024;
 pub(crate) struct Request {
     pub(crate) method: String,
     pub(crate) path: String,
+    pub(crate) authorization: Option<String>,
     pub(crate) body: Vec<u8>,
 }
 
@@ -34,6 +35,7 @@ pub(crate) fn read_request<R: BufRead>(reader: &mut R) -> io::Result<Option<Requ
     let path = target.split('?').next().unwrap_or(target).to_owned();
 
     let mut content_length = 0usize;
+    let mut authorization = None;
     loop {
         line.clear();
         let read = reader.read_line(&mut line)?;
@@ -45,6 +47,8 @@ pub(crate) fn read_request<R: BufRead>(reader: &mut R) -> io::Result<Option<Requ
                 content_length = value.trim().parse::<usize>().map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "content-length inválido")
                 })?;
+            } else if name.trim().eq_ignore_ascii_case("authorization") {
+                authorization = Some(value.trim().to_owned());
             }
         }
     }
@@ -58,7 +62,12 @@ pub(crate) fn read_request<R: BufRead>(reader: &mut R) -> io::Result<Option<Requ
     if content_length > 0 {
         reader.read_exact(&mut body)?;
     }
-    Ok(Some(Request { method, path, body }))
+    Ok(Some(Request {
+        method,
+        path,
+        authorization,
+        body,
+    }))
 }
 
 /// Frase de status HTTP para os códigos usados pelo servidor.
@@ -67,8 +76,10 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        429 => "Too Many Requests",
         _ => "Internal Server Error",
     }
 }
@@ -79,7 +90,7 @@ pub(crate) fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> i
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     write!(
         stream,
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\n\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\n\r\n",
         reason(status),
         payload.len()
     )?;
@@ -89,10 +100,16 @@ pub(crate) fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> i
 
 /// Escreve uma resposta de erro no formato OpenAI.
 pub(crate) fn write_error(stream: &mut TcpStream, status: u16, message: &str) -> io::Result<()> {
+    let error_type = match status {
+        400 => "invalid_request_error",
+        401 => "authentication_error",
+        429 => "rate_limit_error",
+        _ => "server_error",
+    };
     let body = serde_json::json!({
         "error": {
             "message": message,
-            "type": if status == 400 { "invalid_request_error" } else { "server_error" },
+            "type": error_type,
             "code": status,
         }
     });
@@ -103,7 +120,7 @@ pub(crate) fn write_error(stream: &mut TcpStream, status: u16, message: &str) ->
 pub(crate) fn start_sse(stream: &mut TcpStream) -> io::Result<()> {
     write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\n\r\n"
     )?;
     stream.flush()
 }

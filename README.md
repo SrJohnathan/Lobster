@@ -98,6 +98,7 @@ cargo run --release -p lobster-cli -- generate caminho/para/modelo.gguf --prompt
 cargo run --release -p lobster-cli -- chat caminho/para/modelo.gguf --system "You are a helpful assistant" --message "What is the capital of France?" --max 24 --threads 4 --temp 0
 cargo run --release -p lobster-cli -- chat caminho/para/modelo.gguf --max 32 --threads 4 --temp 0.8 --seed 42
 cargo run --release -p lobster-server -- caminho/para/modelo.gguf --port 8080 --threads 4 --context 1024 --model meu-modelo --backend cpu
+# Opcional: --api-key CHAVE (Authorization: Bearer) e --max-concurrency N
 # POST http://127.0.0.1:8080/v1/chat/completions (JSON ou stream SSE) e /v1/completions
 ```
 
