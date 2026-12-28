@@ -78,8 +78,8 @@ no motor. Máquina de medição: Intel Core i5-13400F, 63,8 GB de RAM, Windows.
   `tool_calls` e mensagens `tool`; o CLI `chat` aceita
   `--reasoning-effort`, `--enable-thinking` e `--preserve-thinking`; no
   servidor, a resposta do assistente separa `<think>` em `reasoning_content`
-  também no streaming (com estado entre deltas) e `<tool_call>` em
-  `tool_calls` nas respostas não-streaming.
+  e `<tool_call>` em `tool_calls`, tanto nas respostas JSON quanto no
+  streaming SSE (com estado entre deltas).
 - **B6 — Paridade e desempenho (parcial):** kernels AVX2 de Q5_K/IQ4_XS,
   gate/up/down dos especialistas agrupados num despacho do pool
   (`mat_vec_group`/`mat_vec_many`), compartilhado fora do grupo misto, spin

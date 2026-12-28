@@ -15,12 +15,14 @@ pub(crate) struct ParsedOutput {
 }
 
 /// Pedaço de saída incremental do assistente.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum DeltaPiece {
     /// Texto de raciocínio (`reasoning_content`).
     Reasoning(String),
     /// Texto de resposta (`content`).
     Content(String),
+    /// Chamada de ferramenta completa.
+    ToolCall(Value),
 }
 
 // Lê o valor de um parâmetro: tenta JSON e cai em string.
@@ -119,7 +121,11 @@ pub(crate) struct ThinkStream {
     buffer: String,
     content: bool,
     started: bool,
+    tool_count: usize,
 }
+
+const TOOL_OPEN: &str = "<tool_call>";
+const TOOL_CLOSE: &str = "</tool_call>";
 
 impl ThinkStream {
     /// Cria o separador; `thinking_open` é o estado do prompt de geração.
@@ -129,16 +135,52 @@ impl ThinkStream {
             buffer: String::new(),
             content: false,
             started: false,
+            tool_count: 0,
         }
     }
 
-    // Prefixo mais longo do buffer que pode ser começo de `</think>`.
-    fn hold_suffix(&self) -> usize {
-        let max = CLOSE.len().min(self.buffer.len());
+    // Segura o sufixo que pode ser o começo de `tag`.
+    fn hold_tag_suffix(buffer: &str, tag: &str) -> usize {
+        let max = tag.len().min(buffer.len());
         (1..=max)
             .rev()
-            .find(|&len| self.buffer.ends_with(&CLOSE[..len]))
+            .find(|&len| buffer.ends_with(&tag[..len]))
             .unwrap_or(0)
+    }
+
+    // Processa o buffer no estado de conteúdo, separando `<tool_call>`.
+    fn push_content(&mut self, pieces: &mut Vec<DeltaPiece>) {
+        loop {
+            if self.buffer.is_empty() {
+                break;
+            }
+            if let Some(start) = self.buffer.find(TOOL_OPEN) {
+                if start > 0 {
+                    pieces.push(DeltaPiece::Content(self.buffer[..start].to_owned()));
+                    self.buffer.drain(..start);
+                    continue;
+                }
+                let Some(end) = self.buffer.find(TOOL_CLOSE) else {
+                    break;
+                };
+                let block = self.buffer[..end + TOOL_CLOSE.len()].to_owned();
+                self.buffer.drain(..end + TOOL_CLOSE.len());
+                if let Some(call) = parse_tool_call(&block, self.tool_count) {
+                    self.tool_count += 1;
+                    pieces.push(DeltaPiece::ToolCall(call));
+                } else {
+                    pieces.push(DeltaPiece::Content(block));
+                }
+                continue;
+            }
+            let hold = Self::hold_tag_suffix(&self.buffer, TOOL_OPEN);
+            let emit = self.buffer.len() - hold;
+            if emit > 0 {
+                pieces.push(DeltaPiece::Content(self.buffer[..emit].to_owned()));
+                self.buffer.drain(..emit);
+            }
+            break;
+        }
     }
 
     /// Processa um pedaço de texto e devolve os pedaços já classificados.
@@ -147,9 +189,7 @@ impl ThinkStream {
         let mut pieces = Vec::new();
         loop {
             if self.content {
-                if !self.buffer.is_empty() {
-                    pieces.push(DeltaPiece::Content(std::mem::take(&mut self.buffer)));
-                }
+                self.push_content(&mut pieces);
                 break;
             }
             if !self.thinking_open && !self.started {
@@ -181,7 +221,7 @@ impl ThinkStream {
                 self.content = true;
                 continue;
             }
-            let hold = self.hold_suffix();
+            let hold = Self::hold_tag_suffix(&self.buffer, CLOSE);
             let emit = self.buffer.len() - hold;
             if emit > 0 {
                 pieces.push(DeltaPiece::Reasoning(self.buffer[..emit].to_owned()));
@@ -197,8 +237,16 @@ impl ThinkStream {
         if self.buffer.is_empty() {
             return Vec::new();
         }
+        if self.content {
+            let mut pieces = Vec::new();
+            self.push_content(&mut pieces);
+            if !self.buffer.is_empty() {
+                pieces.push(DeltaPiece::Content(std::mem::take(&mut self.buffer)));
+            }
+            return pieces;
+        }
         let text = std::mem::take(&mut self.buffer);
-        if self.content || !self.thinking_open {
+        if !self.thinking_open {
             vec![DeltaPiece::Content(text)]
         } else {
             vec![DeltaPiece::Reasoning(text)]
@@ -247,11 +295,13 @@ mod tests {
         let mut stream = ThinkStream::new(true);
         let mut reasoning = String::new();
         let mut content = String::new();
+        let mut calls = Vec::new();
         for delta in ["pens", "ando</thi", "nk>Olá", " mundo"] {
             for piece in stream.push(delta) {
                 match piece {
                     DeltaPiece::Reasoning(text) => reasoning.push_str(&text),
                     DeltaPiece::Content(text) => content.push_str(&text),
+                    DeltaPiece::ToolCall(call) => calls.push(call),
                 }
             }
         }
@@ -259,9 +309,28 @@ mod tests {
             match piece {
                 DeltaPiece::Reasoning(text) => reasoning.push_str(&text),
                 DeltaPiece::Content(text) => content.push_str(&text),
+                DeltaPiece::ToolCall(call) => calls.push(call),
             }
         }
         assert_eq!(reasoning, "pensando");
         assert_eq!(content, "Olá mundo");
+        assert!(calls.is_empty());
+
+        let mut stream = ThinkStream::new(false);
+        let mut pieces = Vec::new();
+        for delta in [
+            "Vou chamar <tool_",
+            "call>\n<function=soma>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>",
+        ] {
+            pieces.extend(stream.push(delta));
+        }
+        assert!(
+            pieces
+                .iter()
+                .any(|piece| matches!(piece, DeltaPiece::Content(text) if text == "Vou chamar "))
+        );
+        assert!(pieces
+            .iter()
+            .any(|piece| matches!(piece, DeltaPiece::ToolCall(call) if call["function"]["name"] == "soma")));
     }
 }

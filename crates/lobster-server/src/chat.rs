@@ -191,11 +191,19 @@ fn write_pieces(
     id: &str,
     model: &str,
     created: u64,
+    tool_index: &mut usize,
+    saw_tool: &mut bool,
 ) -> bool {
     for piece in pieces {
         let delta = match piece {
             crate::chat_output::DeltaPiece::Reasoning(text) => json!({"reasoning_content": text}),
             crate::chat_output::DeltaPiece::Content(text) => json!({"content": text}),
+            crate::chat_output::DeltaPiece::ToolCall(mut call) => {
+                call["index"] = json!(*tool_index);
+                *tool_index += 1;
+                *saw_tool = true;
+                json!({"tool_calls": [call]})
+            }
         };
         let chunk = json!({
             "id": id, "object": "chat.completion.chunk", "created": created,
@@ -235,6 +243,8 @@ fn stream_chat(
         return Ok(());
     }
     let mut parser = ThinkStream::new(thinking_open);
+    let mut tool_index = 0usize;
+    let mut saw_tool = false;
     let mut generated = Vec::new();
     let mut last_text = String::new();
     let mut stopped = false;
@@ -245,7 +255,17 @@ fn stream_chat(
             generated.push(token);
             last_text = state.tokenizer.decode(&generated).unwrap_or_default();
             let (delta, hit) = stops.process(&last_text);
-            if !delta.is_empty() && !write_pieces(stream, parser.push(&delta), id, model, created) {
+            if !delta.is_empty()
+                && !write_pieces(
+                    stream,
+                    parser.push(&delta),
+                    id,
+                    model,
+                    created,
+                    &mut tool_index,
+                    &mut saw_tool,
+                )
+            {
                 write_failed = true;
                 return false;
             }
@@ -266,14 +286,32 @@ fn stream_chat(
     if !tail.is_empty() {
         let mut pieces = parser.push(&tail);
         pieces.extend(parser.finish());
-        if !write_pieces(stream, pieces, id, model, created) {
+        if !write_pieces(
+            stream,
+            pieces,
+            id,
+            model,
+            created,
+            &mut tool_index,
+            &mut saw_tool,
+        ) {
             return Ok(());
         }
-    } else if !write_pieces(stream, parser.finish(), id, model, created) {
+    } else if !write_pieces(
+        stream,
+        parser.finish(),
+        id,
+        model,
+        created,
+        &mut tool_index,
+        &mut saw_tool,
+    ) {
         return Ok(());
     }
     let finish = if stopped {
         "stop"
+    } else if saw_tool {
+        "tool_calls"
     } else {
         params::finish_reason(generated.len(), max_tokens)
     };
