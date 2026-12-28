@@ -66,6 +66,39 @@ pub(in crate::qwen4) unsafe fn grouped_rms_norm(
     }
 }
 
+/// Espalha a saída do bloco nas correntes residuais com pesos sigmoides em
+/// AVX2/FMA.
+///
+/// Para cada fluxo, `residual[s][i] += block[i] * 2 * sigmoid(inject[s])`.
+///
+/// # Safety
+/// Requer AVX2/FMA, `n_embd % 8 == 0`, `residual` com
+/// `inject.len() * n_embd` valores e `block` com `n_embd` valores.
+#[target_feature(enable = "avx2,fma")]
+pub(in crate::qwen4) unsafe fn combine(
+    residual: &mut [f32],
+    block: &[f32],
+    inject: &[f32],
+    n_embd: usize,
+) {
+    for (stream, &value) in inject.iter().enumerate() {
+        let weight = 2.0 * super::super::math::sigmoid(value);
+        let weight_v = _mm256_set1_ps(weight);
+        let base = stream * n_embd;
+        let mut index = 0usize;
+        while index + 8 <= n_embd {
+            // SAFETY: `index + 8 <= n_embd`; fluxo e bloco têm `n_embd` valores.
+            unsafe {
+                let current = _mm256_loadu_ps(residual.as_ptr().add(base + index));
+                let out = _mm256_loadu_ps(block.as_ptr().add(index));
+                let updated = _mm256_fmadd_ps(out, weight_v, current);
+                _mm256_storeu_ps(residual.as_mut_ptr().add(base + index), updated);
+            }
+            index += 8;
+        }
+    }
+}
+
 /// Mistura das correntes residuais com gate sigmoide em AVX2/FMA.
 ///
 /// Para cada `feature`, calcula `inv_hc * sum_s xn[s][feature] *
@@ -145,6 +178,37 @@ mod tests {
             unsafe { grouped_rms_norm(&residual, &weight, n_embd, epsilon, &mut actual) };
             for (value, reference) in actual.iter().zip(&expected) {
                 assert!((value - reference).abs() <= 1e-5 * (1.0 + reference.abs()));
+            }
+        }
+    }
+
+    #[test]
+    fn combine_vetorizado_concorda_com_escalar() {
+        if !available() {
+            return;
+        }
+        for n_embd in [8usize, 64, 2048] {
+            let hc = 4usize;
+            let block: Vec<f32> = (0..n_embd)
+                .map(|i| ((i * 17 % 31) as f32 - 15.0) / 23.0)
+                .collect();
+            let inject: Vec<f32> = (0..hc).map(|i| -0.7 + 0.4 * i as f32).collect();
+            let base: Vec<f32> = (0..hc * n_embd)
+                .map(|i| ((i * 13 % 37) as f32 - 18.0) / 29.0)
+                .collect();
+            let mut expected = base.clone();
+            for (stream, &value) in inject.iter().enumerate() {
+                let weight = 2.0 * scalar_sigmoid(value);
+                let start = stream * n_embd;
+                for i in 0..n_embd {
+                    expected[start + i] += block[i] * weight;
+                }
+            }
+            let mut actual = base;
+            // SAFETY: AVX2/FMA detectados, `n_embd % 8 == 0` e buffers completos.
+            unsafe { combine(&mut actual, &block, &inject, n_embd) };
+            for (a, e) in actual.iter().zip(&expected) {
+                assert!((a - e).abs() <= 1e-5 * (1.0 + e.abs()), "{a} vs {e}");
             }
         }
     }

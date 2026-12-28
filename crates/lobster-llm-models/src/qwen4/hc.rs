@@ -280,6 +280,15 @@ pub(crate) fn combine(
             "combine HC com dimensão inválida",
         ));
     }
+    #[cfg(target_arch = "x86_64")]
+    if n_embd % 8 == 0 && super::simd::available() {
+        // SAFETY: AVX2/FMA detectados, `n_embd` múltiplo de 8 e buffers com
+        // `inject.len() * n_embd` e `n_embd` valores (validados acima).
+        unsafe {
+            super::simd::combine(residual, block, inject, n_embd);
+        }
+        return Ok(());
+    }
     for (stream, &value) in inject.iter().enumerate() {
         let weight = 2.0 * math::sigmoid(value);
         let base = stream * n_embd;
