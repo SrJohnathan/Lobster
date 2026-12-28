@@ -22,7 +22,7 @@ pub(crate) fn handle(
     let model = api::model_name(&value, state);
     let rendered = state
         .template
-        .render(&request.messages, true)
+        .render_with_options(&request.messages, true, &request.render)
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     let prompt_ids = state
         .tokenizer

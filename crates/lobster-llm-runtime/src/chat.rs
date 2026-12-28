@@ -7,6 +7,7 @@
 
 use lobster_llm_gguf::GgufFile;
 
+pub use crate::chat_qwen4::{ChatRenderOptions, ReasoningEffort, ToolCall, ToolDefinition};
 use crate::error::RuntimeError;
 
 /// Papel de uma mensagem de conversa.
@@ -18,27 +19,36 @@ pub enum Role {
     User,
     /// Resposta do assistente.
     Assistant,
+    /// Resultado de uma chamada de ferramenta.
+    Tool,
 }
 
 impl Role {
-    /// Nome usado no template (`system`, `user`, `assistant`).
+    /// Nome usado no template (`system`, `user`, `assistant`, `tool`).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::System => "system",
             Self::User => "user",
             Self::Assistant => "assistant",
+            Self::Tool => "tool",
         }
     }
 }
 
-/// Mensagem de conversa com papel e conteúdo textual.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Mensagem de conversa com papel, conteúdo e metadados opcionais.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChatMessage {
     /// Papel da mensagem.
     pub role: Role,
     /// Conteúdo textual.
     pub content: String,
+    /// Raciocínio do assistente (usado pelo template Qwen4).
+    pub reasoning: Option<String>,
+    /// Chamadas de ferramenta produzidas pelo assistente.
+    pub tool_calls: Vec<ToolCall>,
+    /// Identificador da chamada respondida por uma mensagem `tool`.
+    pub tool_call_id: Option<String>,
 }
 
 impl ChatMessage {
@@ -48,7 +58,37 @@ impl ChatMessage {
         Self {
             role,
             content: content.into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         }
+    }
+
+    /// Define o raciocínio do assistente.
+    #[must_use]
+    pub fn with_reasoning(mut self, reasoning: impl Into<String>) -> Self {
+        self.reasoning = Some(reasoning.into());
+        self
+    }
+
+    /// Define as chamadas de ferramenta do assistente.
+    #[must_use]
+    pub fn with_tool_calls(mut self, tool_calls: Vec<ToolCall>) -> Self {
+        self.tool_calls = tool_calls;
+        self
+    }
+
+    /// Define o identificador da chamada respondida.
+    #[must_use]
+    pub fn with_tool_call_id(mut self, id: impl Into<String>) -> Self {
+        self.tool_call_id = Some(id.into());
+        self
+    }
+
+    /// Mensagem de resultado de ferramenta.
+    #[must_use]
+    pub fn tool(id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self::new(Role::Tool, content).with_tool_call_id(id)
     }
 
     /// Mensagem de sistema.
@@ -152,8 +192,35 @@ impl ChatTemplate {
         messages: &[ChatMessage],
         add_generation_prompt: bool,
     ) -> Result<String, RuntimeError> {
+        self.render_with_options(
+            messages,
+            add_generation_prompt,
+            &ChatRenderOptions::default(),
+        )
+    }
+
+    /// Renderiza usando opções de raciocínio e ferramentas (template Qwen4).
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`RuntimeError::InvalidChat`] para mensagens vazias,
+    /// opções de raciocínio conflitantes ou tools em template não-Qwen4.
+    pub fn render_with_options(
+        &self,
+        messages: &[ChatMessage],
+        add_generation_prompt: bool,
+        options: &ChatRenderOptions,
+    ) -> Result<String, RuntimeError> {
         if messages.is_empty() {
             return Err(RuntimeError::InvalidChat("lista de mensagens vazia"));
+        }
+        if *self == Self::Qwen4 {
+            return crate::chat_qwen4::render(messages, add_generation_prompt, options);
+        }
+        if !options.tools.is_empty() {
+            return Err(RuntimeError::InvalidChat(
+                "tools suportadas apenas no template Qwen4",
+            ));
         }
         let mut prompt = String::new();
         match self {
@@ -197,30 +264,7 @@ impl ChatTemplate {
                     prompt.push_str("<|im_start|>assistant\n");
                 }
             }
-            Self::Qwen4 => {
-                prompt.push_str("<|im_start|>system\n");
-                prompt.push_str("Reasoning effort is set to high.");
-                prompt.push_str("<|im_end|>\n");
-                for message in messages {
-                    match message.role {
-                        Role::Assistant => {
-                            prompt.push_str("<|im_start|>assistant\n<think></think>");
-                            prompt.push_str(message.content.trim());
-                            prompt.push_str("<|im_end|>\n");
-                        }
-                        role => {
-                            prompt.push_str("<|im_start|>");
-                            prompt.push_str(role.as_str());
-                            prompt.push('\n');
-                            prompt.push_str(&message.content);
-                            prompt.push_str("<|im_end|>\n");
-                        }
-                    }
-                }
-                if add_generation_prompt {
-                    prompt.push_str("<|im_start|>assistant\n<think>");
-                }
-            }
+            Self::Qwen4 => unreachable!("Qwen4 é renderizado por chat_qwen4"),
         }
         Ok(prompt)
     }

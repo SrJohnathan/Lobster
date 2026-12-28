@@ -492,6 +492,7 @@ dependencies = [
  "lobster-llm-models",
  "lobster-llm-tokenizer",
  "lobster-llm-vision",
+ "serde_json",
  "tempfile",
 ]
 

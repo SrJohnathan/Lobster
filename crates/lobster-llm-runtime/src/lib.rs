@@ -9,6 +9,7 @@
 
 mod backend;
 mod chat;
+mod chat_qwen4;
 mod error;
 mod model_dispatch;
 mod rng;
@@ -17,7 +18,9 @@ mod sampling;
 mod stop;
 
 pub use backend::BackendKind;
-pub use chat::{ChatMessage, ChatTemplate, Role};
+pub use chat::{
+    ChatMessage, ChatRenderOptions, ChatTemplate, ReasoningEffort, Role, ToolCall, ToolDefinition,
+};
 pub use error::RuntimeError;
 pub use lobster_llm_vision::{Gemma4Vision, LlavaVision};
 pub use runtime::{Runtime, Session};

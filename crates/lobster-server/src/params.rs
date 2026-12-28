@@ -3,7 +3,7 @@
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lobster_llm_runtime::{ChatMessage, SamplingParams};
+use lobster_llm_runtime::{ChatMessage, ChatRenderOptions, SamplingParams};
 use serde_json::Value;
 
 /// Erro tratado pelo servidor HTTP.
@@ -32,6 +32,7 @@ pub(crate) struct ChatRequest {
     pub(crate) stop: Vec<String>,
     pub(crate) logprobs: bool,
     pub(crate) top_logprobs: usize,
+    pub(crate) render: ChatRenderOptions,
 }
 
 /// Requisição validada de `/v1/completions`.
@@ -58,24 +59,7 @@ pub(crate) fn parse_chat_request(value: &Value) -> Result<ChatRequest, ApiError>
     }
     let mut messages = Vec::with_capacity(array.len());
     for (index, item) in array.iter().enumerate() {
-        let role = item
-            .get("role")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ApiError::BadRequest(format!("messages[{index}].role ausente")))?;
-        let content = item.get("content").and_then(Value::as_str).ok_or_else(|| {
-            ApiError::BadRequest(format!("messages[{index}].content precisa ser string"))
-        })?;
-        let role = match role {
-            "system" | "developer" => lobster_llm_runtime::Role::System,
-            "user" => lobster_llm_runtime::Role::User,
-            "assistant" => lobster_llm_runtime::Role::Assistant,
-            other => {
-                return Err(ApiError::BadRequest(format!(
-                    "messages[{index}].role desconhecido: {other}"
-                )));
-            }
-        };
-        messages.push(ChatMessage::new(role, content));
+        messages.push(crate::chat_tools::parse_message(item, index)?);
     }
     let (logprobs, top_logprobs) = parse_logprobs(value, false)?;
     Ok(ChatRequest {
@@ -86,6 +70,7 @@ pub(crate) fn parse_chat_request(value: &Value) -> Result<ChatRequest, ApiError>
         stop: parse_stop(value)?,
         logprobs,
         top_logprobs,
+        render: crate::chat_tools::parse_render_options(value)?,
     })
 }
 

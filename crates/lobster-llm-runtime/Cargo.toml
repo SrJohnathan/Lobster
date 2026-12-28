@@ -17,6 +17,7 @@ lobster-core-wgpu.workspace = true
 lobster-llm-gguf.workspace = true
 lobster-llm-models.workspace = true
 lobster-llm-vision.workspace = true
+serde_json = "1"
 
 [dev-dependencies]
 lobster-llm-tokenizer.workspace = true

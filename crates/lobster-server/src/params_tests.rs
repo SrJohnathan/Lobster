@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::*;
-use lobster_llm_runtime::Role;
+use lobster_llm_runtime::{ReasoningEffort, Role};
 
 #[test]
 fn valida_requisicao_de_chat_com_extensoes() {
@@ -42,6 +42,41 @@ fn valida_requisicao_de_chat_com_extensoes() {
     assert_eq!(request.sampling.presence_penalty, 0.4);
     assert_eq!(request.sampling.seed, 7);
     assert_eq!(request.stop, vec!["FIM", "STOP"]);
+}
+
+#[test]
+fn valida_tools_e_raciocinio_do_chat() {
+    let request = parse_chat_request(&json!({
+        "messages": [
+            {"role": "user", "content": "Oi"},
+            {"role": "assistant", "content": "", "reasoning_content": "penso",
+             "tool_calls": [{"id": "c1", "type": "function",
+                "function": {"name": "soma", "arguments": "{\"a\": 1}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "1"}
+        ],
+        "tools": [{"type": "function", "function": {
+            "name": "soma", "description": "Soma", "parameters": {"type": "object"}
+        }}],
+        "reasoning_effort": "low",
+        "enable_thinking": true,
+        "preserve_thinking": false
+    }))
+    .expect("chat com tools");
+    assert_eq!(request.messages.len(), 3);
+    assert_eq!(request.messages[2].role, Role::Tool);
+    assert_eq!(request.messages[1].reasoning.as_deref(), Some("penso"));
+    assert_eq!(request.messages[1].tool_calls[0].name, "soma");
+    assert_eq!(request.render.tools.len(), 1);
+    assert_eq!(request.render.reasoning_effort, Some(ReasoningEffort::Low));
+    assert_eq!(request.render.enable_thinking, Some(true));
+    assert!(!request.render.preserve_thinking);
+    assert!(
+        parse_chat_request(&json!({
+            "messages": [{"role": "user", "content": "Oi"}],
+            "reasoning_effort": "extremo"
+        }))
+        .is_err()
+    );
 }
 
 #[test]

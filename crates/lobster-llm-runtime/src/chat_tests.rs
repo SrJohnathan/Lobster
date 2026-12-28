@@ -97,6 +97,73 @@ fn renderiza_qwen4_texto_com_bloco_de_raciocinio() {
 }
 
 #[test]
+fn renderiza_qwen4_com_tools_e_esforco_configuravel() {
+    let template = ChatTemplate::Qwen4;
+    let options = ChatRenderOptions {
+        reasoning_effort: Some(ReasoningEffort::Low),
+        enable_thinking: None,
+        preserve_thinking: true,
+        tools: vec![ToolDefinition {
+            name: "soma".to_owned(),
+            description: "Soma dois números".to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"a": {"type": "number"}, "b": {"type": "number"}}
+            }),
+        }],
+    };
+    let call = ToolCall {
+        id: Some("c1".to_owned()),
+        name: "soma".to_owned(),
+        arguments: vec![
+            ("a".to_owned(), serde_json::json!(1)),
+            ("b".to_owned(), serde_json::json!(2)),
+        ],
+    };
+    let messages = [
+        ChatMessage::user("Quanto é 1+2?").with_reasoning("ignorado"),
+        ChatMessage::assistant("Vou somar.").with_reasoning("pensando"),
+        ChatMessage::assistant("").with_tool_calls(vec![call]),
+        ChatMessage::tool("c1", "3"),
+    ];
+    let rendered = template
+        .render_with_options(&messages, true, &options)
+        .expect("render com tools");
+    assert!(
+        rendered.starts_with("<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\n")
+    );
+    assert!(rendered.contains("<tools>\n{\"function\":{\"description\":\"Soma dois números\""));
+    assert!(
+        rendered.contains("<|im_start|>assistant\n<think>pensando</think>Vou somar.<|im_end|>\n")
+    );
+    assert!(rendered.contains(
+        "<|im_start|>assistant\n<think></think><tool_call>\n<function=soma>\n<parameter=a>\n1\n</parameter>\n<parameter=b>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
+    ));
+    assert!(rendered.contains("<|im_start|>tool\n3\n<|im_end|>\n"));
+    assert!(rendered.ends_with("<|im_start|>assistant\n<think>"));
+
+    let no_think = ChatRenderOptions {
+        enable_thinking: Some(false),
+        ..ChatRenderOptions::default()
+    };
+    assert!(
+        template
+            .render_with_options(&messages[..1], true, &no_think)
+            .expect("thinking off")
+            .ends_with("<|im_start|>assistant\n<think></think>")
+    );
+    let conflict = ChatRenderOptions {
+        reasoning_effort: Some(ReasoningEffort::High),
+        enable_thinking: Some(false),
+        ..ChatRenderOptions::default()
+    };
+    assert!(matches!(
+        template.render_with_options(&messages[..1], true, &conflict),
+        Err(RuntimeError::InvalidChat(_))
+    ));
+}
+
+#[test]
 fn rejeita_template_desconhecido_e_mensagens_vazias() {
     assert!(matches!(
         ChatTemplate::from_jinja("{{ messages }}", ""),
