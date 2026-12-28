@@ -153,8 +153,8 @@ não o melhor número isolado.
    llama.cpp no prompt 128.
 2. Revisar o perfil de decode após a vetorização do núcleo QSA e da delta
    net; o `mix` já é vetorizado e limitado pela banda dos pesos Q8_0.
-3. Validar tools/raciocínio do template Qwen4 no modelo real (Jinja
-   arbitrário segue como subprojeto separado).
+3. Jinja arbitrário (tools/raciocínio do template Qwen4 em texto puro já
+   validados no modelo real via servidor).
 4. Cache de especialistas, GPU híbrida (ativos na GPU, resto na CPU), MTP
    (`nextn`) e contexto longo (KV QSA e chaves do indexador em F16 opt-in
    já disponíveis; falta validar o contexto nativo de 1M).

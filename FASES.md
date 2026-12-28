@@ -85,8 +85,7 @@ documentos de cada tema em `docs/`.
   `chat`/servidor.
 - Validar GPU em outro driver/hardware, incluindo adaptadores integrados.
 - Qwen4: revisar o perfil de prefill após o `mat_mul_id` agrupado e o
-  chunk 128, validar tools/raciocínio do template Qwen4 no modelo real,
-  cache de especialistas, GPU híbrida, MTP (`nextn`) e contexto longo
+  chunk 128, cache de especialistas, GPU híbrida, MTP (`nextn`) e contexto longo
   (KV QSA e chaves do indexador em F16 opt-in já disponíveis; falta 1M).
 
 ## Decisões registradas
