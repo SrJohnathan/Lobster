@@ -52,6 +52,11 @@ pub(crate) fn handle(
     let created = params::now_secs();
 
     if request.stream {
+        if request.logprobs {
+            return Err(ApiError::BadRequest(
+                "logprobs com streaming ainda não suportado".to_owned(),
+            ));
+        }
         return stream_chat(
             state,
             &mut session,
@@ -67,14 +72,38 @@ pub(crate) fn handle(
     }
 
     let mut generated = Vec::new();
-    state
-        .runtime
-        .generate(&mut session, &prompt_ids, &config, |token| {
-            generated.push(token);
-            let text = state.tokenizer.decode(&generated).unwrap_or_default();
-            stops.find(&text).is_none()
-        })
-        .map_err(|err| ApiError::Internal(err.to_string()))?;
+    let mut sampled_tokens = Vec::new();
+    if request.logprobs {
+        state
+            .runtime
+            .generate_with_logprobs(
+                &mut session,
+                &prompt_ids,
+                &config,
+                request.top_logprobs,
+                |sampled| {
+                    generated.push(sampled.token);
+                    sampled_tokens.push(sampled.clone());
+                    let text = state.tokenizer.decode(&generated).unwrap_or_default();
+                    stops.find(&text).is_none()
+                },
+            )
+            .map_err(|err| ApiError::Internal(err.to_string()))?;
+    } else {
+        state
+            .runtime
+            .generate(&mut session, &prompt_ids, &config, |token| {
+                generated.push(token);
+                let text = state.tokenizer.decode(&generated).unwrap_or_default();
+                stops.find(&text).is_none()
+            })
+            .map_err(|err| ApiError::Internal(err.to_string()))?;
+    }
+    let logprobs = if request.logprobs {
+        json!({"content": chat_logprobs(state, &sampled_tokens)})
+    } else {
+        serde_json::Value::Null
+    };
     let mut text = state
         .tokenizer
         .decode(&generated)
@@ -98,6 +127,7 @@ pub(crate) fn handle(
         "choices": [{
             "index": 0,
             "message": {"role": "assistant", "content": text},
+            "logprobs": logprobs,
             "finish_reason": finish,
         }],
         "usage": {
@@ -108,6 +138,32 @@ pub(crate) fn handle(
     });
     http::write_json(stream, 200, &response)?;
     Ok(())
+}
+
+// Monta a lista `content` de logprobs do chat.
+fn chat_logprobs(
+    state: &ServerState,
+    sampled: &[lobster_llm_runtime::SampledToken],
+) -> Vec<serde_json::Value> {
+    sampled
+        .iter()
+        .map(|item| {
+            let token = state.tokenizer.decode(&[item.token]).unwrap_or_default();
+            let top: Vec<serde_json::Value> = item
+                .top_logprobs
+                .iter()
+                .map(|&(id, logprob)| {
+                    let text = state.tokenizer.decode(&[id]).unwrap_or_default();
+                    json!({"token": text, "logprob": logprob})
+                })
+                .collect();
+            json!({
+                "token": token,
+                "logprob": item.logprob,
+                "top_logprobs": top,
+            })
+        })
+        .collect()
 }
 
 /// Envia a resposta em SSE, respeitando sequências de parada.

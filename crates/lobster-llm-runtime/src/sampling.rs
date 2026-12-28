@@ -121,6 +121,19 @@ impl GenerationConfig {
     }
 }
 
+/// Token amostrado com sua logprob e os principais candidatos.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampledToken {
+    /// Token escolhido.
+    pub token: u32,
+    /// Logprob natural do token escolhido sob a distribuição dos logits
+    /// ajustados (penalidades e temperatura; greedy usa temperatura 1).
+    pub logprob: f32,
+    /// Até `top_logprobs` candidatos mais prováveis `(token, logprob)`, em
+    /// ordem decrescente de logprob (empate pelo menor índice).
+    pub top_logprobs: Vec<(u32, f32)>,
+}
+
 /// Amostrador com estado de RNG próprio; reutilizado a cada passo de geração.
 pub struct Sampler {
     params: SamplingParams,
@@ -154,6 +167,85 @@ impl Sampler {
     ///
     /// Retorna [`RuntimeError::InvalidSampling`] se não houver logits finitos.
     pub fn sample(&mut self, logits: &[f32], context: &[u32]) -> Result<u32, RuntimeError> {
+        let mut scores = self.prepare_scores(logits, context)?;
+        self.sample_scores(&mut scores)
+    }
+
+    /// Amostra o próximo token e devolve também sua logprob e os principais
+    /// candidatos (até `top_logprobs`, em ordem decrescente).
+    ///
+    /// A logprob é calculada sobre todos os logits finitos após as penalidades
+    /// de repetição e com a temperatura configurada (greedy usa temperatura 1),
+    /// independentemente dos filtros de amostragem (top-k/top-p/min-p).
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`RuntimeError::InvalidSampling`] se não houver logits finitos.
+    pub fn sample_with_logprobs(
+        &mut self,
+        logits: &[f32],
+        context: &[u32],
+        top_logprobs: usize,
+    ) -> Result<SampledToken, RuntimeError> {
+        let mut scores = self.prepare_scores(logits, context)?;
+        let token = self.sample_scores(&mut scores)?;
+        let temperature = if self.params.temperature > 0.0 {
+            self.params.temperature
+        } else {
+            1.0
+        };
+        let max = scores
+            .iter()
+            .copied()
+            .filter(|value| value.is_finite())
+            .fold(f32::NEG_INFINITY, f32::max);
+        if !max.is_finite() {
+            return Err(RuntimeError::InvalidSampling(
+                "logits sem valores numéricos",
+            ));
+        }
+        let mut sum = 0.0f64;
+        for &score in &scores {
+            if score.is_finite() {
+                sum += f64::from((score - max) / temperature).exp();
+            }
+        }
+        let log_sum = sum.ln();
+        let mut all: Vec<(u32, f32)> = Vec::with_capacity(scores.len());
+        let mut chosen_logprob = f32::NEG_INFINITY;
+        for (index, &score) in scores.iter().enumerate() {
+            if !score.is_finite() {
+                continue;
+            }
+            let id = u32::try_from(index)
+                .map_err(|_| RuntimeError::InvalidSampling("índice de token excede u32"))?;
+            let logprob =
+                ((f64::from(score) - f64::from(max)) / f64::from(temperature) - log_sum) as f32;
+            if id == token {
+                chosen_logprob = logprob;
+            }
+            all.push((id, logprob));
+        }
+        if top_logprobs > 0 {
+            all.sort_by(|left, right| {
+                right
+                    .1
+                    .total_cmp(&left.1)
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+            all.truncate(top_logprobs);
+        } else {
+            all.clear();
+        }
+        Ok(SampledToken {
+            token,
+            logprob: chosen_logprob,
+            top_logprobs: all,
+        })
+    }
+
+    // Aplica penalidades e converte logits não finitos em -infinito.
+    fn prepare_scores(&self, logits: &[f32], context: &[u32]) -> Result<Vec<f32>, RuntimeError> {
         if logits.is_empty() {
             return Err(RuntimeError::InvalidSampling("logits vazios"));
         }
@@ -167,7 +259,6 @@ impl Sampler {
                 }
             })
             .collect();
-
         if self.params.repeat_last_n > 0
             && (self.params.repetition_penalty != 1.0
                 || self.params.frequency_penalty != 0.0
@@ -199,9 +290,13 @@ impl Sampler {
                 }
             }
         }
+        Ok(scores)
+    }
 
+    // Escolhe o token a partir dos scores já preparados.
+    fn sample_scores(&mut self, scores: &mut [f32]) -> Result<u32, RuntimeError> {
         if self.params.temperature <= 0.0 || self.params.top_k == 1 {
-            return argmax(&scores);
+            return argmax(scores);
         }
 
         let max = scores
@@ -254,7 +349,7 @@ impl Sampler {
             .map(|&(_, probability)| f64::from(probability))
             .sum();
         if !weight_sum.is_finite() || weight_sum <= 0.0 {
-            return argmax(&scores);
+            return argmax(scores);
         }
         let draw = self.rng.next_f64() * weight_sum;
         let mut accumulated = 0.0f64;

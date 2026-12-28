@@ -14,6 +14,29 @@ fn greedy_escolhe_argmax_e_ignora_nao_finitos() {
 }
 
 #[test]
+fn logprobs_do_token_e_dos_candidatos() {
+    let logits = [0.0f32, 1.0, 2.0];
+    let mut sampler = Sampler::new(SamplingParams::greedy()).expect("greedy");
+    let sampled = sampler
+        .sample_with_logprobs(&logits, &[], 2)
+        .expect("amostra com logprobs");
+    assert_eq!(sampled.token, 2);
+    assert_eq!(sampled.top_logprobs.len(), 2);
+    assert_eq!(sampled.top_logprobs[0].0, 2);
+    assert_eq!(sampled.top_logprobs[1].0, 1);
+    // log_softmax de [0,1,2] em temperatura 1.
+    let sum = (0.0f32).exp() + 1.0f32.exp() + 2.0f32.exp();
+    let expected = 2.0 - sum.ln();
+    assert!((sampled.logprob - expected).abs() < 1e-5);
+    assert!((sampled.top_logprobs[0].1 - expected).abs() < 1e-5);
+    let without_top = sampler
+        .sample_with_logprobs(&logits, &[], 0)
+        .expect("sem top");
+    assert!(without_top.top_logprobs.is_empty());
+    assert_eq!(without_top.logprob, sampled.logprob);
+}
+
+#[test]
 fn parametros_invalidos_sao_rejeitados() {
     let invalid = [
         SamplingParams {

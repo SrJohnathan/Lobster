@@ -73,7 +73,7 @@ fn servidor_autentica_e_responde_chat() {
     assert!(models.starts_with("HTTP/1.1 200"), "{models}");
     assert!(models.contains("\"object\":\"list\""), "{models}");
 
-    let body = r#"{"messages":[{"role":"user","content":"Hi"}],"max_tokens":1,"temperature":0}"#;
+    let body = r#"{"messages":[{"role":"user","content":"Hi"}],"max_tokens":1,"temperature":0,"logprobs":true,"top_logprobs":2}"#;
     let chat = request(
         port,
         "POST",
@@ -83,4 +83,5 @@ fn servidor_autentica_e_responde_chat() {
     );
     assert!(chat.starts_with("HTTP/1.1 200"), "{chat}");
     assert!(chat.contains("\"choices\""), "{chat}");
+    assert!(chat.contains("\"logprobs\":{\"content\":["), "{chat}");
 }

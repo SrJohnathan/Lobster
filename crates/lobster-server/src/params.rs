@@ -30,6 +30,8 @@ pub(crate) struct ChatRequest {
     pub(crate) stream: bool,
     pub(crate) sampling: SamplingParams,
     pub(crate) stop: Vec<String>,
+    pub(crate) logprobs: bool,
+    pub(crate) top_logprobs: usize,
 }
 
 /// Requisição validada de `/v1/completions`.
@@ -39,6 +41,8 @@ pub(crate) struct CompletionRequest {
     pub(crate) stream: bool,
     pub(crate) sampling: SamplingParams,
     pub(crate) stop: Vec<String>,
+    pub(crate) logprobs: bool,
+    pub(crate) top_logprobs: usize,
 }
 
 /// Converte um objeto JSON em requisição de chat.
@@ -73,12 +77,15 @@ pub(crate) fn parse_chat_request(value: &Value) -> Result<ChatRequest, ApiError>
         };
         messages.push(ChatMessage::new(role, content));
     }
+    let (logprobs, top_logprobs) = parse_logprobs(value, false)?;
     Ok(ChatRequest {
         messages,
         max_tokens: parse_max_tokens(value)?,
         stream: parse_stream(value),
         sampling: parse_sampling(value)?,
         stop: parse_stop(value)?,
+        logprobs,
+        top_logprobs,
     })
 }
 
@@ -94,12 +101,15 @@ pub(crate) fn parse_completion_request(value: &Value) -> Result<CompletionReques
             "'prompt' não pode ser vazio".to_owned(),
         ));
     }
+    let (logprobs, top_logprobs) = parse_logprobs(value, true)?;
     Ok(CompletionRequest {
         prompt,
         max_tokens: parse_max_tokens(value)?,
         stream: parse_stream(value),
         sampling: parse_sampling(value)?,
         stop: parse_stop(value)?,
+        logprobs,
+        top_logprobs,
     })
 }
 
@@ -168,6 +178,67 @@ fn parse_sampling(value: &Value) -> Result<SamplingParams, ApiError> {
         .validate()
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
     Ok(params)
+}
+
+/// Lê `logprobs`/`top_logprobs` (até 20 candidatos).
+///
+/// Em chat, `logprobs` é booleano; em completions também aceita inteiro
+/// (quantidade de candidatos, como na API OpenAI).
+fn parse_logprobs(value: &Value, allow_count: bool) -> Result<(bool, usize), ApiError> {
+    let top = match value.get("top_logprobs") {
+        None | Some(Value::Null) => 0,
+        Some(item) => {
+            let number = item.as_u64().ok_or_else(|| {
+                ApiError::BadRequest("top_logprobs precisa ser inteiro >= 0".to_owned())
+            })?;
+            let count = usize::try_from(number)
+                .map_err(|_| ApiError::BadRequest("top_logprobs excede usize".to_owned()))?;
+            if count > 20 {
+                return Err(ApiError::BadRequest(
+                    "top_logprobs aceita no máximo 20".to_owned(),
+                ));
+            }
+            count
+        }
+    };
+    let raw = value.get("logprobs");
+    match raw {
+        None | Some(Value::Null) => {
+            if top > 0 {
+                return Err(ApiError::BadRequest(
+                    "top_logprobs exige logprobs=true".to_owned(),
+                ));
+            }
+            Ok((false, 0))
+        }
+        Some(Value::Bool(flag)) => {
+            if *flag {
+                Ok((true, top))
+            } else if top > 0 {
+                Err(ApiError::BadRequest(
+                    "top_logprobs exige logprobs=true".to_owned(),
+                ))
+            } else {
+                Ok((false, 0))
+            }
+        }
+        Some(item) if allow_count => {
+            let number = item.as_u64().ok_or_else(|| {
+                ApiError::BadRequest("logprobs precisa ser booleano ou inteiro >= 0".to_owned())
+            })?;
+            let count = usize::try_from(number)
+                .map_err(|_| ApiError::BadRequest("logprobs excede usize".to_owned()))?;
+            if count > 20 {
+                return Err(ApiError::BadRequest(
+                    "logprobs aceita no máximo 20".to_owned(),
+                ));
+            }
+            Ok((count > 0, if count > 0 { count } else { 0 }))
+        }
+        Some(_) => Err(ApiError::BadRequest(
+            "logprobs precisa ser booleano".to_owned(),
+        )),
+    }
 }
 
 /// Lê `stop`: string ou array de até 4 strings.

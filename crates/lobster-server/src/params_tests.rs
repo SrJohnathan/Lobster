@@ -45,6 +45,35 @@ fn valida_requisicao_de_chat_com_extensoes() {
 }
 
 #[test]
+fn valida_logprobs_e_top_logprobs() {
+    let chat = parse_chat_request(&json!({
+        "messages": [{"role": "user", "content": "Oi"}],
+        "logprobs": true,
+        "top_logprobs": 5
+    }))
+    .expect("chat com logprobs");
+    assert!(chat.logprobs);
+    assert_eq!(chat.top_logprobs, 5);
+    let completion = parse_completion_request(&json!({"prompt": "Oi", "logprobs": 3}))
+        .expect("completion com contagem");
+    assert!(completion.logprobs);
+    assert_eq!(completion.top_logprobs, 3);
+    for invalid in [
+        json!({"messages": [{"role": "user", "content": "Oi"}], "top_logprobs": 2}),
+        json!({"messages": [{"role": "user", "content": "Oi"}], "logprobs": true, "top_logprobs": 21}),
+        json!({"prompt": "Oi", "logprobs": 21}),
+        json!({"prompt": "Oi", "logprobs": "sim"}),
+    ] {
+        let result = if invalid.get("messages").is_some() {
+            parse_chat_request(&invalid).map(|_| ())
+        } else {
+            parse_completion_request(&invalid).map(|_| ())
+        };
+        assert!(matches!(result, Err(ApiError::BadRequest(_))));
+    }
+}
+
+#[test]
 fn padroes_e_erros_de_chat() {
     let value = json!({"messages": [{"role": "user", "content": "Oi"}]});
     let request = parse_chat_request(&value).expect("padrões");

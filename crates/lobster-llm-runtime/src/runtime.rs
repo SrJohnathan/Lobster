@@ -11,7 +11,7 @@ use lobster_llm_vision::{Gemma4Vision, LlavaVision};
 use crate::backend::{BackendKind, create_backend};
 use crate::error::RuntimeError;
 use crate::model_dispatch::{Cache, Model};
-use crate::sampling::{GenerationConfig, Sampler};
+use crate::sampling::{GenerationConfig, SampledToken, Sampler};
 
 /// Motor de inferência para um modelo carregado e o backend escolhido.
 ///
@@ -389,6 +389,42 @@ impl Runtime {
         self.sample_prefilled(session, context, config, sampler, on_token)
     }
 
+    /// Gera tokens devolvendo, para cada um, logprob e os principais candidatos.
+    ///
+    /// `top_logprobs` limita a lista `top_logprobs` de cada [`SampledToken`]
+    /// (`0` devolve só a logprob do token escolhido). O callback recebe o token
+    /// já amostrado e retorna `false` para cancelar. O cache é avançado como em
+    /// [`Self::generate`].
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`Self::generate`].
+    pub fn generate_with_logprobs<F>(
+        &self,
+        session: &mut Session,
+        prompt: &[u32],
+        config: &GenerationConfig,
+        top_logprobs: usize,
+        on_token: F,
+    ) -> Result<Vec<u32>, RuntimeError>
+    where
+        F: FnMut(&SampledToken) -> bool,
+    {
+        if prompt.is_empty() {
+            return Err(ModelError::EmptyPrompt.into());
+        }
+        let sampler = Sampler::new(config.sampling.clone())?;
+        self.forward(session, prompt)?;
+        self.sample_prefilled_with_logprobs(
+            session,
+            prompt,
+            config,
+            sampler,
+            top_logprobs,
+            on_token,
+        )
+    }
+
     // A amostragem usa os logits já presentes, inclusive após uma imagem.
     fn sample_prefilled<F>(
         &self,
@@ -411,6 +447,39 @@ impl Runtime {
             generated.push(next);
             context.push(next);
             let keep_going = on_token(next);
+            if !keep_going || generated.len() >= config.max_new_tokens {
+                break;
+            }
+            self.forward(session, &[next])?;
+        }
+        Ok(generated)
+    }
+
+    // Variante de `sample_prefilled` que devolve logprobs por token.
+    fn sample_prefilled_with_logprobs<F>(
+        &self,
+        session: &mut Session,
+        context: &[u32],
+        config: &GenerationConfig,
+        mut sampler: Sampler,
+        top_logprobs: usize,
+        mut on_token: F,
+    ) -> Result<Vec<u32>, RuntimeError>
+    where
+        F: FnMut(&SampledToken) -> bool,
+    {
+        let mut context = context.to_vec();
+        let mut generated = Vec::with_capacity(config.max_new_tokens);
+        for _ in 0..config.max_new_tokens {
+            let sampled =
+                sampler.sample_with_logprobs(session.logits_values(), &context, top_logprobs)?;
+            let next = sampled.token;
+            if Some(next) == config.eos_token {
+                break;
+            }
+            generated.push(next);
+            context.push(next);
+            let keep_going = on_token(&sampled);
             if !keep_going || generated.len() >= config.max_new_tokens {
                 break;
             }

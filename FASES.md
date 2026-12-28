@@ -47,7 +47,8 @@ documentos de cada tema em `docs/`.
   conhecidos (`RoleTags`, `ChatMl`, `Gemma4` e `Qwen4` em texto puro), Qwen2
   inicial, CLIs `generate`/`chat` e servidor HTTP OpenAI-compatible com SSE,
   autenticação Bearer opcional (`--api-key`), limite de concorrência
-  (`--max-concurrency`) e teste e2e opt-in implementados.
+  (`--max-concurrency`), `logprobs`/`top_logprobs` em respostas não-streaming
+  e teste e2e opt-in implementados.
 - **Fase 7 — GPU Vulkan e WGPU:** os dois backends implementados, com
   integração opcional no runtime/CLI/servidor (`--backend`), cache LRU de
   pesos, memória `DEVICE_LOCAL` no Vulkan, pool de buffers, upload em
@@ -79,8 +80,8 @@ documentos de cada tema em `docs/`.
 - NEON (aarch64) e validação em aparelho Android real (Fase 5).
 - Kernel AVX2 dedicado para Q4_0.
 - Benchmarks em hardware mais limitado e em ambiente ocioso.
-- Validação com GGUF Qwen2/Qwen2.5 real; `logprobs`/`top_logprobs`;
-  templates Jinja arbitrários; cache incremental entre turnos no
+- Validação com GGUF Qwen2/Qwen2.5 real; `logprobs`/`top_logprobs` em
+  streaming; templates Jinja arbitrários; cache incremental entre turnos no
   `chat`/servidor.
 - Validar GPU em outro driver/hardware, incluindo adaptadores integrados.
 - Qwen4: revisar o perfil de prefill após o `mat_mul_id` agrupado e o
