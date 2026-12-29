@@ -250,6 +250,18 @@ motivos estão nos gargalos 3 e 4 abaixo.
    `LOBSTER_VULKAN_CACHE_MB` e flag no CLI para sobrepor; pré-carga de todos
    os pesos lineares; aviso explícito quando o modelo não couber.
    *Aceite:* 100% de acerto no decode, carga ≤ 1 s no TinyLlama.
+   *Status (29/12/2026):* concluído. `WeightCache` tem modo automático
+   (`with_auto_budget`) que a pré-carga ajusta para o total de pesos enviados
+   (lineares, embedding, normas e vieses, deduplicados por `content_id`),
+   limitado a 2/3 do heap `DEVICE_LOCAL`; um orçamento explícito (API,
+   `LOBSTER_VULKAN_CACHE_MB` ou `--vulkan-cache-mb N` em `chat`, `generate` e
+   `bench`) nunca é sobrescrito. Quando o total excede o orçamento efetivo, a
+   pré-carga emite um aviso com os dois valores em MiB. TinyLlama Q4_K_M:
+   201 pesos únicos, 667.078.656 bytes (636,2 MiB) no cache após a pré-carga;
+   `tinyllama_vulkan::cache_vulkan_tem_cem_por_cento_de_acerto_apos_precarga`
+   verde (hits=1206, misses=201 inalterado no decode, evictions=0); carga
+   0,68–0,69 s em três rodadas; com `--vulkan-cache-mb 300` o aviso aparece e
+   o decode continua funcionando (com reenvio de pesos, como esperado).
 
 **Meta da Fase 1:** p16 ≥ 250 tok/s, p128 ≥ 370 tok/s, decode ctx 64 ≥ 200
 tok/s, ctx 128 ≥ 150 tok/s (hoje 117–120, 194–197, 129–131 e 102–103).
