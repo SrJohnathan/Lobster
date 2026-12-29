@@ -200,3 +200,55 @@ pub(super) fn rope_batch(
     }
     rope_impl(plan, "rope_batch", input, params, dims[0], true)
 }
+
+/// Registra RoPE no lugar com tabela de cos/sin residente.
+///
+/// `input` é `[n_heads, head_dim]` ou `[lote, n_heads, head_dim]`; `table`
+/// tem forma `[lote, head_dim]` com `cos[0..half]` e `sin[0..half]` por linha.
+pub(super) fn rope_table(
+    plan: &mut VulkanPlan<'_>,
+    input: DeviceTensorId,
+    table: DeviceTensorId,
+) -> Result<(), BackendError> {
+    const OP: &str = "rope_table";
+    let dims = plan.tensor(input, OP)?.shape.dims().to_vec();
+    let (batch, n_heads, head_dim) = match dims.len() {
+        2 => (1usize, dims[0], dims[1]),
+        3 => (dims[0], dims[1], dims[2]),
+        rank => {
+            return Err(BackendError::InvalidRank {
+                op: OP,
+                expected: "2 ([n_heads, head_dim]) ou 3 ([lote, n_heads, head_dim])",
+                actual: rank,
+            });
+        }
+    };
+    if batch == 0 || n_heads == 0 || head_dim == 0 || head_dim % 2 != 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "forma da entrada",
+        });
+    }
+    plan.expect_f32_shape(input, OP, &dims)?;
+    plan.expect_f32_shape(table, OP, &[batch, head_dim])?;
+    let total = checked_count(OP, batch, n_heads, "pares do RoPE")?;
+    let total = checked_count(OP, total, head_dim / 2, "pares do RoPE")?;
+    let total_u32 = to_u32(OP, total, "pares do RoPE")?;
+    let mut params = [0u32; 16];
+    params[0] = to_u32(OP, batch, "lote")?;
+    params[1] = to_u32(OP, n_heads, "n_heads")?;
+    params[2] = to_u32(OP, head_dim, "head_dim")?;
+    let data_buffer = plan.tensor(input, OP)?.buffer;
+    let data_size = plan.tensor(input, OP)?.size;
+    let table_buffer = plan.tensor(table, OP)?.buffer;
+    let table_size = plan.tensor(table, OP)?.size;
+    let dummy = plan.context.dummy_buffer;
+    plan.push_dispatch(
+        OP,
+        ShaderKind::RopeTable,
+        [total_u32, 1, 1],
+        params,
+        [data_buffer, table_buffer, dummy, dummy],
+        [data_size, table_size, 4, 4],
+    )
+}

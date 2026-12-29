@@ -31,11 +31,13 @@ pub(crate) enum ShaderKind {
     RopePair,
     MatGroupMulti32,
     KvScatter,
+    GeluMul,
+    RopeTable,
 }
 
 impl ShaderKind {
     /// Quantidade total de pipelines compilados na criação do backend.
-    pub(crate) const COUNT: usize = 23;
+    pub(crate) const COUNT: usize = 25;
 
     /// Quantidade de operandos por despacho (bindings 1..=8); o binding 0 é
     /// sempre o bloco de parâmetros.
@@ -69,6 +71,8 @@ impl ShaderKind {
         Self::RopePair,
         Self::MatGroupMulti32,
         Self::KvScatter,
+        Self::GeluMul,
+        Self::RopeTable,
     ];
 
     /// Índice estável no array de pipelines e de módulos SPIR-V.
@@ -97,6 +101,8 @@ impl ShaderKind {
             Self::RopePair => 20,
             Self::MatGroupMulti32 => 21,
             Self::KvScatter => 22,
+            Self::GeluMul => 23,
+            Self::RopeTable => 24,
         }
     }
 
@@ -126,6 +132,8 @@ impl ShaderKind {
             Self::RopePair => "rope_pair",
             Self::MatGroupMulti32 => "mat_group_multi32",
             Self::KvScatter => "kv_scatter",
+            Self::GeluMul => "gelu_mul",
+            Self::RopeTable => "rope_table",
         }
     }
 
@@ -169,6 +177,10 @@ impl ShaderKind {
             // Fontes K/V lidas (slots 0 e 2); destinos do cache escritos
             // (slots 1 e 3).
             Self::KvScatter => (0b0101, 0b1010),
+            // Gate e up lidos; saída no terceiro slot.
+            Self::GeluMul => (0b0011, 0b0100),
+            // Dados rotacionados no lugar (slot 0) com tabela no slot 1.
+            Self::RopeTable => (0b0011, 0b0001),
         }
     }
 }

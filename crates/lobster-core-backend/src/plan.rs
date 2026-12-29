@@ -267,6 +267,78 @@ pub trait DevicePlan {
         output: DeviceTensorId,
     ) -> Result<(), BackendError>;
 
+    /// Registra `output[i] = gelu(gate[i]) * up[i]` (aproximação tanh do ggml).
+    ///
+    /// `gate`, `up` e `output` têm a mesma forma F32. A implementação padrão
+    /// retorna erro; backends com plano residente podem oferecer o kernel.
+    fn gelu_mul(
+        &mut self,
+        _gate: DeviceTensorId,
+        _up: DeviceTensorId,
+        _output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "gelu_mul",
+            detail: "backend não implementa gelu_mul no plano".to_owned(),
+        })
+    }
+
+    /// Registra `output[i] = input[i] * scalar` (escala uniforme).
+    ///
+    /// A implementação padrão retorna erro; backends com plano residente
+    /// podem oferecer o kernel.
+    fn scale(
+        &mut self,
+        _input: DeviceTensorId,
+        _scalar: f32,
+        _output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "scale",
+            detail: "backend não implementa scale no plano".to_owned(),
+        })
+    }
+
+    /// Registra `output[i] = (a[i] + b[i]) * scalar`.
+    ///
+    /// A implementação padrão delega para [`add`](Self::add) quando
+    /// `scalar == 1.0` e retorna erro para outras escalas.
+    fn add_scaled(
+        &mut self,
+        a: DeviceTensorId,
+        b: DeviceTensorId,
+        scalar: f32,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        if scalar == 1.0 {
+            return self.add(a, b, output);
+        }
+        Err(BackendError::ExecutionFailed {
+            op: "add_scaled",
+            detail: "backend não implementa escala no plano".to_owned(),
+        })
+    }
+
+    /// Registra RoPE no lugar com tabela de cossenos/senos residente.
+    ///
+    /// `input` tem forma `[n_heads, head_dim]` (token único) ou
+    /// `[lote, n_heads, head_dim]`; `table` é um tensor F32 do plano com
+    /// forma `[lote, head_dim]`, onde cada linha guarda `cos[0..half]` seguido
+    /// de `sin[0..half]`, com `half = head_dim / 2`. Os pares girados são
+    /// `(i, i + half)` dentro de cada cabeça. Útil para arquiteturas com
+    /// fatores de frequência próprios (por exemplo Gemma 4), sem recálculo de
+    /// seno/cosseno no shader.
+    fn rope_table(
+        &mut self,
+        _input: DeviceTensorId,
+        _table: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "rope_table",
+            detail: "backend não implementa RoPE tabular no plano".to_owned(),
+        })
+    }
+
     /// Registra soma elemento a elemento.
     fn add(
         &mut self,
@@ -318,6 +390,56 @@ pub trait DevicePlan {
         scale: f32,
         output: DeviceTensorId,
     ) -> Result<(), BackendError>;
+
+    /// Registra atenção de uma query única com janela deslizante opcional.
+    ///
+    /// Mesmo contrato de [`attention`](Self::attention); quando `window` é
+    /// `Some(w)`, apenas as `w` posições mais recentes (incluindo a atual)
+    /// participam do softmax. A implementação padrão só aceita `None`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_windowed(
+        &mut self,
+        query: DeviceTensorId,
+        keys: DeviceTensorId,
+        values: DeviceTensorId,
+        seq_len: usize,
+        window: Option<usize>,
+        scale: f32,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        if window.is_some() {
+            return Err(BackendError::ExecutionFailed {
+                op: "attention_windowed",
+                detail: "backend não implementa janela no plano".to_owned(),
+            });
+        }
+        self.attention(query, keys, values, seq_len, scale, output)
+    }
+
+    /// Registra atenção causal em lote com janela deslizante opcional.
+    ///
+    /// Mesmo contrato de [`attention_batch`](Self::attention_batch); quando
+    /// `window` é `Some(w)`, cada token atende às `w` posições mais recentes.
+    /// A implementação padrão só aceita `None`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_batch_windowed(
+        &mut self,
+        query: DeviceTensorId,
+        keys: DeviceTensorId,
+        values: DeviceTensorId,
+        start_position: usize,
+        window: Option<usize>,
+        scale: f32,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        if window.is_some() {
+            return Err(BackendError::ExecutionFailed {
+                op: "attention_batch_windowed",
+                detail: "backend não implementa janela no plano".to_owned(),
+            });
+        }
+        self.attention_batch(query, keys, values, start_position, scale, output)
+    }
 
     /// Registra uma cópia de bytes entre dois tensores do dispositivo.
     ///

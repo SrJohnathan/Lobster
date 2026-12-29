@@ -178,6 +178,42 @@ impl DevicePlan for VulkanPlan<'_> {
         elementwise::swiglu(self, gate, up, output)
     }
 
+    fn gelu_mul(
+        &mut self,
+        gate: DeviceTensorId,
+        up: DeviceTensorId,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        elementwise::gelu_mul(self, gate, up, output)
+    }
+
+    fn scale(
+        &mut self,
+        input: DeviceTensorId,
+        scalar: f32,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        elementwise::scale(self, input, scalar, output)
+    }
+
+    fn add_scaled(
+        &mut self,
+        a: DeviceTensorId,
+        b: DeviceTensorId,
+        scalar: f32,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        elementwise::add_scaled(self, a, b, scalar, output)
+    }
+
+    fn rope_table(
+        &mut self,
+        input: DeviceTensorId,
+        table: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        rope::rope_table(self, input, table)
+    }
+
     fn add(
         &mut self,
         a: DeviceTensorId,
@@ -229,6 +265,41 @@ impl DevicePlan for VulkanPlan<'_> {
         output: DeviceTensorId,
     ) -> Result<(), BackendError> {
         attention::attention_batch(self, query, keys, values, start_position, scale, output)
+    }
+
+    fn attention_windowed(
+        &mut self,
+        query: DeviceTensorId,
+        keys: DeviceTensorId,
+        values: DeviceTensorId,
+        seq_len: usize,
+        window: Option<usize>,
+        scale: f32,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        attention::attention_windowed(self, query, keys, values, seq_len, window, scale, output)
+    }
+
+    fn attention_batch_windowed(
+        &mut self,
+        query: DeviceTensorId,
+        keys: DeviceTensorId,
+        values: DeviceTensorId,
+        start_position: usize,
+        window: Option<usize>,
+        scale: f32,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        attention::attention_batch_windowed(
+            self,
+            query,
+            keys,
+            values,
+            start_position,
+            window,
+            scale,
+            output,
+        )
     }
 
     fn copy_region(

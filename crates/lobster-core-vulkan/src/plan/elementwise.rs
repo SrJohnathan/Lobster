@@ -5,7 +5,9 @@ use lobster_core_tensor::Tensor;
 
 use crate::plan::VulkanPlan;
 use crate::shader::ShaderKind;
-use crate::validate::{expect_dense, expect_positive, expect_rank, expect_shape, to_u32};
+use crate::validate::{
+    expect_dense, expect_finite, expect_positive, expect_rank, expect_shape, to_u32,
+};
 
 /// Valida um peso denso unidimensional (norma ou viés).
 fn expect_dense_vector(
@@ -163,6 +165,8 @@ pub(super) fn add(
     let n_u32 = to_u32(OP, n, "elementos")?;
     let mut params = [0u32; 16];
     params[0] = n_u32;
+    params[1] = 1.0f32.to_bits();
+    params[2] = MODE_ADD;
     let a_buffer = plan.tensor(a, OP)?.buffer;
     let a_size = plan.tensor(a, OP)?.size;
     let b_buffer = plan.tensor(b, OP)?.buffer;
@@ -176,6 +180,111 @@ pub(super) fn add(
         params,
         [a_buffer, b_buffer, out_buffer, plan.context.dummy_buffer],
         [a_size, b_size, out_size, 4],
+    )
+}
+
+/// Modos do shader `add`: soma, escala e soma com escala.
+const MODE_ADD: u32 = 0;
+const MODE_SCALE: u32 = 1;
+const MODE_ADD_SCALED: u32 = 2;
+
+/// Valida e registra `output = input * scalar`.
+pub(super) fn scale(
+    plan: &mut VulkanPlan<'_>,
+    input: DeviceTensorId,
+    scalar: f32,
+    output: DeviceTensorId,
+) -> Result<(), BackendError> {
+    const OP: &str = "scale";
+    plan.expect_same_f32(input, output, OP)?;
+    expect_finite(OP, "scalar", scalar)?;
+    let n = plan.tensor(input, OP)?.len;
+    let n_u32 = to_u32(OP, n, "elementos")?;
+    let mut params = [0u32; 16];
+    params[0] = n_u32;
+    params[1] = scalar.to_bits();
+    params[2] = MODE_SCALE;
+    let in_buffer = plan.tensor(input, OP)?.buffer;
+    let in_size = plan.tensor(input, OP)?.size;
+    let out_buffer = plan.tensor(output, OP)?.buffer;
+    let out_size = plan.tensor(output, OP)?.size;
+    let dummy = plan.context.dummy_buffer;
+    plan.push_dispatch(
+        OP,
+        ShaderKind::Add,
+        [n_u32.div_ceil(64), 1, 1],
+        params,
+        [in_buffer, dummy, out_buffer, dummy],
+        [in_size, 4, out_size, 4],
+    )
+}
+
+/// Valida e registra `output = (a + b) * scalar`.
+pub(super) fn add_scaled(
+    plan: &mut VulkanPlan<'_>,
+    a: DeviceTensorId,
+    b: DeviceTensorId,
+    scalar: f32,
+    output: DeviceTensorId,
+) -> Result<(), BackendError> {
+    const OP: &str = "add_scaled";
+    plan.expect_same_f32(a, b, OP)?;
+    plan.expect_same_f32(a, output, OP)?;
+    expect_finite(OP, "scalar", scalar)?;
+    let n = plan.tensor(a, OP)?.len;
+    let n_u32 = to_u32(OP, n, "elementos")?;
+    let mut params = [0u32; 16];
+    params[0] = n_u32;
+    params[1] = scalar.to_bits();
+    params[2] = MODE_ADD_SCALED;
+    let a_buffer = plan.tensor(a, OP)?.buffer;
+    let a_size = plan.tensor(a, OP)?.size;
+    let b_buffer = plan.tensor(b, OP)?.buffer;
+    let b_size = plan.tensor(b, OP)?.size;
+    let out_buffer = plan.tensor(output, OP)?.buffer;
+    let out_size = plan.tensor(output, OP)?.size;
+    plan.push_dispatch(
+        OP,
+        ShaderKind::Add,
+        [n_u32.div_ceil(64), 1, 1],
+        params,
+        [a_buffer, b_buffer, out_buffer, plan.context.dummy_buffer],
+        [a_size, b_size, out_size, 4],
+    )
+}
+
+/// Valida e registra `output = gelu(gate) * up` (aproximação tanh).
+pub(super) fn gelu_mul(
+    plan: &mut VulkanPlan<'_>,
+    gate: DeviceTensorId,
+    up: DeviceTensorId,
+    output: DeviceTensorId,
+) -> Result<(), BackendError> {
+    const OP: &str = "gelu_mul";
+    plan.expect_same_f32(gate, up, OP)?;
+    plan.expect_same_f32(gate, output, OP)?;
+    let n = plan.tensor(gate, OP)?.len;
+    let n_u32 = to_u32(OP, n, "elementos")?;
+    let mut params = [0u32; 16];
+    params[0] = n_u32;
+    let gate_buffer = plan.tensor(gate, OP)?.buffer;
+    let gate_size = plan.tensor(gate, OP)?.size;
+    let up_buffer = plan.tensor(up, OP)?.buffer;
+    let up_size = plan.tensor(up, OP)?.size;
+    let out_buffer = plan.tensor(output, OP)?.buffer;
+    let out_size = plan.tensor(output, OP)?.size;
+    plan.push_dispatch(
+        OP,
+        ShaderKind::GeluMul,
+        [n_u32.div_ceil(64), 1, 1],
+        params,
+        [
+            gate_buffer,
+            up_buffer,
+            out_buffer,
+            plan.context.dummy_buffer,
+        ],
+        [gate_size, up_size, out_size, 4],
     )
 }
 

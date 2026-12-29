@@ -28,7 +28,7 @@ $results = @()
 # Extrai números de tempo do stderr/stdout do llama-completion.
 function Get-LlamaTokensPerSecond([string[]]$lines, [string]$label) {
     foreach ($line in $lines) {
-        if ($line -match "^$label\s*time\s*=.*?([0-9.]+)\s+tokens per second") {
+        if ($line -match "common_perf_print:\s+$label time\s*=.*?([0-9.]+)\s+tokens per second") {
             return [double]$Matches[1]
         }
     }
@@ -56,13 +56,22 @@ function Invoke-Llama([hashtable]$case) {
     $prompt = if ($case.prompt -le 16) {
         'The capital of France is'
     } else {
-        'The quick brown fox jumps over the lazy dog. ' * 16
+        ('The quick brown fox jumps over the lazy dog. ' * 16) -join ''
     }
-    $lines = & $LlamaCompletion -m $Model -p $prompt -n $case.gen `
-        -c $case.context -ngl 99 -fa off -ctk f32 -ctv f32 `
-        --temp 0 --seed 0 --no-display-prompt --simple-io 2>&1 |
-        ForEach-Object { "$_" }
-    if ($LASTEXITCODE -ne 0) { throw "llama-completion falhou ($($case.name))" }
+    # No Windows PowerShell 5.1, stderr de processos nativos com `2>&1` vira
+    # ErrorRecord; com `Stop` isso aborta o script, então relaxamos só aqui.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $lines = & $LlamaCompletion -m $Model -p $prompt -n $case.gen `
+            -c $case.context -ngl 99 -fa off -ctk f32 -ctv f32 `
+            --temp 0 --seed 0 --no-display-prompt --simple-io -no-cnv 2>&1 |
+            ForEach-Object { "$_" }
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($code -ne 0) { throw "llama-completion falhou ($($case.name))" }
     $prefill = Get-LlamaTokensPerSecond $lines 'prompt eval'
     $decode = Get-LlamaTokensPerSecond $lines 'eval'
     [pscustomobject]@{ prefill = $prefill; decode = $decode }

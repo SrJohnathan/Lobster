@@ -8,6 +8,7 @@
 //! em lote).
 
 mod attention;
+mod elementwise;
 mod error;
 mod mat_mul_id;
 mod plan;
@@ -247,6 +248,25 @@ pub trait Backend: Send + Sync {
     ///
     /// Retorna erro de rank ou forma conforme a validação.
     fn swiglu(&self, gate: &Tensor, up: &Tensor, output: &mut Tensor) -> Result<(), BackendError>;
+
+    /// GELU-mul elemento a elemento: `output[i] = gelu(gate[i]) * up[i]`.
+    ///
+    /// Usa a aproximação tanh de GELU do ggml
+    /// (`0.5 * x * (1 + tanh(0.7978846 * x * (1 + 0.044715 * x^2)))`). Os três
+    /// tensores têm a mesma forma. A implementação padrão é escalar no host;
+    /// backends podem sobrescrever com kernel próprio.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de forma ou tipo conforme a validação.
+    fn gelu_mul(
+        &self,
+        gate: &Tensor,
+        up: &Tensor,
+        output: &mut Tensor,
+    ) -> Result<(), BackendError> {
+        elementwise::gelu_mul(gate, up, output)
+    }
 
     /// Soma elemento a elemento `output[i] = a[i] + b[i]`.
     ///
