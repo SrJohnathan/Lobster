@@ -63,6 +63,8 @@ pub(crate) struct Context {
     pub(crate) device_kv_clock: u64,
     pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub(crate) memory_flags: vk::MemoryPropertyFlags,
+    /// Lajes de memória de dispositivo compartilhadas entre buffers.
+    pub(crate) slabs: crate::slab::SlabPool,
     pub(crate) max_storage_buffer_range: u64,
     /// Limites de grupos de trabalho por eixo (`maxComputeWorkGroupCount`).
     pub(crate) max_work_group_counts: [u32; 3],
@@ -78,21 +80,22 @@ impl Drop for Context {
         // antes do dispositivo e da instância. Buffers em pool não estão em uso
         // porque cada operação aguarda o fence antes de retornar.
         unsafe {
-            self.weight_cache.destroy_all(&self.device);
+            self.weight_cache.destroy_all(&self.device, &mut self.slabs);
             for staging in self.staging_pool.drain(..) {
                 self.device.unmap_memory(staging.memory);
                 self.device.destroy_buffer(staging.buffer, None);
                 self.device.free_memory(staging.memory, None);
             }
             for alloc in self.temp_pool.drain(..) {
-                crate::memory::release_alloc(&self.device, alloc);
+                crate::memory::release_alloc(&self.device, &mut self.slabs, alloc);
             }
             for (_, cache) in self.device_kv_caches.drain() {
                 for (_, layer) in cache.layers {
-                    crate::memory::release_alloc(&self.device, layer.keys);
-                    crate::memory::release_alloc(&self.device, layer.values);
+                    crate::memory::release_alloc(&self.device, &mut self.slabs, layer.keys);
+                    crate::memory::release_alloc(&self.device, &mut self.slabs, layer.values);
                 }
             }
+            self.slabs.destroy(&self.device);
             if self.dummy_buffer.as_raw() != 0 {
                 self.device.destroy_buffer(self.dummy_buffer, None);
             }

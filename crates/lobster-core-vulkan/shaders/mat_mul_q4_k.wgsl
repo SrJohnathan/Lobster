@@ -1,7 +1,8 @@
 // Produto matriz-vetor com peso Q4_K consumido em grupos de 64 valores.
 // Contrato: p[1]=rows, p[2]=cols, p[3]=batch, p[4]=row_bytes; colunas
-// múltiplas de 256 (bloco Q4_K). Cada thread processa um grupo inteiro
-// (64 valores = 2 sub-blocos) lendo cada palavra dos qs uma única vez.
+// múltiplas de 256 (bloco Q4_K). Cada grupo de trabalho processa 2 linhas:
+// 32 threads, cada uma com um grupo (64 valores = 2 sub-blocos) das duas
+// linhas, carregando a entrada uma única vez e reaproveitando-a para ambas.
 // Blocos Q4_K têm 144 bytes = 9 vec4<u32>: o primeiro vec4 traz d/dmin
 // (componente x) e os 12 bytes de escalas (y, z, w); os 8 vec4 seguintes são
 // os qs (32 bytes por grupo de 64 valores, alinhados em 16 bytes).
@@ -15,7 +16,7 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> input: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> output: array<f32>;
 
-var<workgroup> reduction: array<f32, 32>;
+var<workgroup> partials: array<f32, 64>;
 
 fn f16_to_f32(h: u32) -> f32 {
     let sign = (h & 0x8000u) << 16u;
@@ -98,13 +99,11 @@ fn pair_contrib(word: u32, xl: vec4<f32>, xh: vec4<f32>) -> vec4<f32> {
     );
 }
 
-// Soma um grupo de 64 valores (sub-blocos par e ímpar do mesmo grupo de qs).
-fn group_q4_k(block16: u32, g: u32, x4: u32) -> f32 {
-    let head = weight[block16];
+// Soma um grupo de 64 valores de uma linha: `head`/`qa`/`qb` são os vec4 do
+// bloco dessa linha e `g` o grupo (0..3) dentro do bloco.
+fn group_q4_k(head: vec4<u32>, qa: vec4<u32>, qb: vec4<u32>, g: u32, x4: u32) -> f32 {
     let d = f16_to_f32(head.x & 0xffffu);
     let dmin = f16_to_f32(head.x >> 16u);
-    let qa = weight[block16 + 1u + g * 2u];
-    let qb = weight[block16 + 2u + g * 2u];
     let sc_even = scale_min(head, g * 2u);
     let sc_odd = scale_min(head, g * 2u + 1u);
     var t = pair_contrib(qa.x, input[x4 + 0u], input[x4 + 8u]);
@@ -119,29 +118,35 @@ fn group_q4_k(block16: u32, g: u32, x4: u32) -> f32 {
         + t.z * (d * sc_odd.x) - t.w * (dmin * sc_odd.y);
 }
 
-fn block_reduce(value: f32, tid: u32) -> f32 {
-    reduction[tid] = value;
+// Combina os parciais de duas linhas do mesmo grupo de trabalho: a metade
+// inferior de `partials` pertence à linha A e a superior à linha B.
+fn reduce_dual(tid: u32) -> vec2<f32> {
     workgroupBarrier();
     if (tid < 16u) {
-        reduction[tid] = reduction[tid] + reduction[tid + 16u];
+        partials[tid] = partials[tid] + partials[tid + 16u];
+        partials[32u + tid] = partials[32u + tid] + partials[48u + tid];
     }
     workgroupBarrier();
     if (tid < 8u) {
-        reduction[tid] = reduction[tid] + reduction[tid + 8u];
+        partials[tid] = partials[tid] + partials[tid + 8u];
+        partials[32u + tid] = partials[32u + tid] + partials[40u + tid];
     }
     workgroupBarrier();
     if (tid < 4u) {
-        reduction[tid] = reduction[tid] + reduction[tid + 4u];
+        partials[tid] = partials[tid] + partials[tid + 4u];
+        partials[32u + tid] = partials[32u + tid] + partials[36u + tid];
     }
     workgroupBarrier();
     if (tid < 2u) {
-        reduction[tid] = reduction[tid] + reduction[tid + 2u];
+        partials[tid] = partials[tid] + partials[tid + 2u];
+        partials[32u + tid] = partials[32u + tid] + partials[34u + tid];
     }
     workgroupBarrier();
     if (tid < 1u) {
-        reduction[tid] = reduction[tid] + reduction[tid + 1u];
+        partials[0u] = partials[0u] + partials[1u];
+        partials[32u] = partials[32u] + partials[33u];
     }
-    return reduction[0];
+    return vec2<f32>(partials[0u], partials[32u]);
 }
 
 @compute @workgroup_size(32)
@@ -149,20 +154,24 @@ fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let row = wid.x;
+    let row_a = wid.x * 2u;
+    let row_b = row_a + 1u;
     let token = wid.y;
     let rows = params.p[1];
     let cols = params.p[2];
     let batch = params.p[3];
     let row_bytes = params.p[4];
-    if (row >= rows || token >= batch) {
+    if (row_a >= rows || token >= batch) {
         return;
     }
     let chunks = cols / 64u;
-    let row16 = (row * row_bytes) >> 4u;
+    let has_b = row_b < rows;
+    let base_a = (row_a * row_bytes) >> 4u;
+    let base_b = (row_b * row_bytes) >> 4u;
     let x_base4 = (token * cols) >> 2u;
     let tid = lid.x;
-    var sum = 0.0;
+    var sum_a = 0.0;
+    var sum_b = 0.0;
     var chunk = tid;
     loop {
         if (chunk >= chunks) {
@@ -170,11 +179,28 @@ fn main(
         }
         let block = chunk >> 2u;
         let g = chunk & 3u;
-        sum = sum + group_q4_k(row16 + block * 9u, g, x_base4 + chunk * 16u);
+        let block_a = base_a + block * 9u;
+        let x4 = x_base4 + chunk * 16u;
+        let head_a = weight[block_a];
+        let qa_a = weight[block_a + 1u + g * 2u];
+        let qb_a = weight[block_a + 2u + g * 2u];
+        sum_a = sum_a + group_q4_k(head_a, qa_a, qb_a, g, x4);
+        if (has_b) {
+            let block_b = base_b + block * 9u;
+            let head_b = weight[block_b];
+            let qa_b = weight[block_b + 1u + g * 2u];
+            let qb_b = weight[block_b + 2u + g * 2u];
+            sum_b = sum_b + group_q4_k(head_b, qa_b, qb_b, g, x4);
+        }
         chunk = chunk + 32u;
     }
-    let total = block_reduce(sum, tid);
+    partials[tid] = sum_a;
+    partials[32u + tid] = sum_b;
+    let totals = reduce_dual(tid);
     if (tid == 0u) {
-        output[token * rows + row] = total;
+        output[token * rows + row_a] = totals.x;
+        if (has_b) {
+            output[token * rows + row_b] = totals.y;
+        }
     }
 }

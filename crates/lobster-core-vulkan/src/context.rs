@@ -138,6 +138,7 @@ impl Context {
             device_kv_clock: 0,
             memory_properties,
             memory_flags,
+            slabs: crate::slab::SlabPool::new(slab_alignment(&limits)),
             max_storage_buffer_range: selection.info.max_storage_buffer_range,
             max_work_group_counts: limits.max_compute_work_group_count,
             live_bytes: 0,
@@ -210,6 +211,15 @@ fn select_device(instance: &ash::Instance) -> Result<Selection, VulkanError> {
             max_storage_buffer_range: u64::from(properties.limits.max_storage_buffer_range),
         },
     })
+}
+
+/// Alinhamento exigido para offsets de bind de buffers nas lajes.
+fn slab_alignment(limits: &vk::PhysicalDeviceLimits) -> u64 {
+    limits
+        .min_storage_buffer_offset_alignment
+        .max(limits.buffer_image_granularity)
+        .max(limits.min_memory_map_alignment as u64)
+        .max(256)
 }
 
 pub(crate) fn device_error(context: &str, result: vk::Result) -> VulkanError {

@@ -79,6 +79,7 @@ fn main(
         }
         let chunk_len = min(CHUNK, length - chunk_start);
         // Pontuações do bloco: cada thread calcula posições tid, tid+64, ...
+        // O produto q·k é desenrolado por 4 para sobrepor as cargas.
         var local_max = -1.0e38;
         var pos_local = tid;
         loop {
@@ -86,10 +87,38 @@ fn main(
                 break;
             }
             let kv_base = kv_head_base + (chunk_start + pos_local) * head_dim;
-            var dot = 0.0;
-            for (var d = 0u; d < head_dim; d = d + 1u) {
-                dot = dot + query[q_base + d] * keys[kv_base + d];
+            var a0 = 0.0;
+            var a1 = 0.0;
+            var a2 = 0.0;
+            var a3 = 0.0;
+            var d = 0u;
+            loop {
+                if (d + 4u > head_dim) {
+                    break;
+                }
+                let q0 = query[q_base + d];
+                let q1 = query[q_base + d + 1u];
+                let q2 = query[q_base + d + 2u];
+                let q3 = query[q_base + d + 3u];
+                let k0 = keys[kv_base + d];
+                let k1 = keys[kv_base + d + 1u];
+                let k2 = keys[kv_base + d + 2u];
+                let k3 = keys[kv_base + d + 3u];
+                a0 = a0 + q0 * k0;
+                a1 = a1 + q1 * k1;
+                a2 = a2 + q2 * k2;
+                a3 = a3 + q3 * k3;
+                d = d + 4u;
             }
+            var tail = 0.0;
+            loop {
+                if (d >= head_dim) {
+                    break;
+                }
+                tail = tail + query[q_base + d] * keys[kv_base + d];
+                d = d + 1u;
+            }
+            let dot = (a0 + a1) + (a2 + a3) + tail;
             let score = dot * scale;
             scores[pos_local] = score;
             local_max = max(local_max, score);
@@ -131,12 +160,29 @@ fn main(
             shared_l = shared_l * alpha + chunk_sum;
         }
         workgroupBarrier();
-        // Saída: cada thread acumula as dimensões que lhe pertencem.
+        // Saída: cada thread acumula as dimensões que lhe pertencem. As
+        // posições são desenroladas por 4 para sobrepor as cargas de values.
         for (var i = 0u; i < 8u; i = i + 1u) {
             let d = tid + i * 64u;
             if (d < head_dim) {
                 var sum = acc[i] * alpha;
                 var pos = 0u;
+                loop {
+                    if (pos + 4u > chunk_len) {
+                        break;
+                    }
+                    let base = kv_head_base + (chunk_start + pos) * head_dim + d;
+                    let v0 = values[base];
+                    let v1 = values[base + head_dim];
+                    let v2 = values[base + 2u * head_dim];
+                    let v3 = values[base + 3u * head_dim];
+                    sum = sum
+                        + scores[pos] * v0
+                        + scores[pos + 1u] * v1
+                        + scores[pos + 2u] * v2
+                        + scores[pos + 3u] * v3;
+                    pos = pos + 4u;
+                }
                 loop {
                     if (pos >= chunk_len) {
                         break;

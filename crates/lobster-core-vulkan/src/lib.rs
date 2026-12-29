@@ -38,6 +38,7 @@ mod plan;
 mod preload;
 mod profile;
 mod shader;
+mod slab;
 mod transfer;
 mod upload;
 mod upload_batch;

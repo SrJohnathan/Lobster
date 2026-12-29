@@ -8,7 +8,7 @@ use lobster_core_tensor::{DType, Shape, Tensor};
 
 use crate::device::Context;
 use crate::host::dense_to_f32_bytes;
-use crate::memory::{exec_error, release_alloc};
+use crate::memory::exec_error;
 use crate::plan::{DeviceKvCache, DeviceKvLayer, PendingUpload, PlanTensor, VulkanPlan, shape_len};
 
 /// Limite de bytes mantidos nos caches K/V persistentes (512 MiB).
@@ -96,7 +96,7 @@ pub(super) fn attach_kv_cache(
             let values_alloc = match plan.context.allocate_persistent(OP, bytes as u64) {
                 Ok(alloc) => alloc,
                 Err(err) => {
-                    release_alloc(&plan.context.device, keys_alloc);
+                    plan.context.release_alloc(keys_alloc);
                     return Err(err);
                 }
             };
@@ -104,8 +104,8 @@ pub(super) fn attach_kv_cache(
                 let keys_bytes = dense_to_f32_bytes(keys);
                 let values_bytes = dense_to_f32_bytes(values);
                 if keys_bytes.len() != bytes || values_bytes.len() != bytes {
-                    release_alloc(&plan.context.device, keys_alloc);
-                    release_alloc(&plan.context.device, values_alloc);
+                    plan.context.release_alloc(keys_alloc);
+                    plan.context.release_alloc(values_alloc);
                     return Err(BackendError::ShapeMismatch {
                         op: OP,
                         detail: "dados do cache K/V inconsistentes com a forma".to_owned(),
@@ -182,8 +182,8 @@ impl Context {
             };
             self.device_kv_cache_bytes = self.device_kv_cache_bytes.saturating_sub(cache.bytes);
             for (_, layer) in cache.layers {
-                release_alloc(&self.device, layer.keys);
-                release_alloc(&self.device, layer.values);
+                self.release_alloc(layer.keys);
+                self.release_alloc(layer.values);
             }
         }
     }

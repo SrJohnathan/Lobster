@@ -101,6 +101,37 @@ impl ShaderKind {
             Self::AttentionFlash => "attention_flash",
         }
     }
+
+    /// Máscaras de leitura e escrita dos slots de operandos (bits 0..3
+    /// correspondem aos bindings 1..4).
+    ///
+    /// Usadas pelo rastreador de barreiras do plano para só emitir barreiras
+    /// quando dois comandos consecutivos acessam o mesmo buffer com conflito.
+    pub(crate) const fn slot_access(self) -> (u8, u8) {
+        match self {
+            Self::MatMulDense
+            | Self::MatMulQuant
+            | Self::MatMulQ4K
+            | Self::MatMulQ6K
+            | Self::MatMulDenseMulti
+            | Self::MatMulQuantMulti
+            | Self::MatMulQ4KMulti
+            | Self::MatMulQ6KMulti
+            | Self::RmsNorm
+            | Self::Swiglu
+            | Self::Add
+            | Self::EmbeddingDense
+            | Self::EmbeddingQuant
+            | Self::AttentionScores
+            | Self::AttentionOutput => (0b0011, 0b0100),
+            // Entrada e viés lidos; a saída é a própria entrada.
+            Self::AddBias => (0b0011, 0b0001),
+            // RoPE opera no lugar sobre o slot 0.
+            Self::Rope => (0b0001, 0b0001),
+            // Query, chaves e valores lidos; saída no quarto slot.
+            Self::AttentionFlash => (0b0111, 0b1000),
+        }
+    }
 }
 
 // Gerado por build.rs a partir de `shaders/*.wgsl` na mesma ordem de `ALL`.

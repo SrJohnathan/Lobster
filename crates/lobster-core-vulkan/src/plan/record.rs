@@ -7,7 +7,7 @@ use lobster_core_backend::BackendError;
 
 use crate::device::Context;
 use crate::memory::{elapsed_ns, exec_error};
-use crate::plan::descriptor::{barrier, update_descriptors};
+use crate::plan::descriptor::{BarrierTracker, full_barrier, update_descriptors};
 use crate::plan::prepare::{prepare_params, prepare_readbacks, prepare_uploads};
 use crate::plan::{PlanCommand, VulkanPlan};
 use crate::profile;
@@ -113,16 +113,28 @@ pub(super) fn commit(plan: &mut VulkanPlan<'_>) -> Result<(), BackendError> {
         }
 
         let mut dispatch_index = 0usize;
+        // O rastreador começa forçado: o primeiro despacho depende das cópias
+        // de upload de parâmetros e do cache K/V.
+        let mut tracker = BarrierTracker::new();
         for command in &plan.commands {
             match command {
                 PlanCommand::Dispatch(dispatch) => {
-                    barrier(
-                        context,
-                        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-                        vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-                    );
+                    let (read_mask, write_mask) = dispatch.shader.slot_access();
+                    let mut reads = [vk::Buffer::null(); 4];
+                    let mut writes = [vk::Buffer::null(); 4];
+                    let mut read_count = 0usize;
+                    let mut write_count = 0usize;
+                    for (slot, &buffer) in dispatch.buffers.iter().enumerate() {
+                        if read_mask & (1u8 << slot) != 0 {
+                            reads[read_count] = buffer;
+                            read_count += 1;
+                        }
+                        if write_mask & (1u8 << slot) != 0 {
+                            writes[write_count] = buffer;
+                            write_count += 1;
+                        }
+                    }
+                    tracker.dispatch(context, &reads[..read_count], &writes[..write_count]);
                     let set = descriptor_sets[dispatch_index];
                     update_descriptors(
                         context,
@@ -167,13 +179,7 @@ pub(super) fn commit(plan: &mut VulkanPlan<'_>) -> Result<(), BackendError> {
                     dispatch_index += 1;
                 }
                 PlanCommand::Copy(copy) => {
-                    barrier(
-                        context,
-                        vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-                        vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
-                    );
+                    tracker.copy(context, copy.source, copy.target);
                     let regions: Vec<vk::BufferCopy> = copy
                         .regions
                         .iter()
@@ -195,13 +201,9 @@ pub(super) fn commit(plan: &mut VulkanPlan<'_>) -> Result<(), BackendError> {
         }
 
         if let Some(staging) = readback_staging_buffer {
-            barrier(
-                context,
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-                vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::AccessFlags::TRANSFER_READ,
-            );
+            // A leitura para staging é sempre barrada: os tensores lidos podem
+            // ter sido escritos antes de qualquer barreira anterior.
+            full_barrier(context);
             for job in &readback_jobs {
                 let region = vk::BufferCopy::default()
                     .src_offset(0)
@@ -248,9 +250,10 @@ pub(super) fn commit(plan: &mut VulkanPlan<'_>) -> Result<(), BackendError> {
                 .filter(|command| matches!(command, PlanCommand::Copy(_)))
                 .count();
             profile::line(format_args!(
-                "plan dispatches={} copies={} readbacks={} prepare={:.1}us desc={:.1}us record={:.1}us submit={:.1}us wait={:.1}us total={:.1}us",
+                "plan dispatches={} copies={} barriers={} readbacks={} prepare={:.1}us desc={:.1}us record={:.1}us submit={:.1}us wait={:.1}us total={:.1}us",
                 dispatch_count,
                 copies,
+                tracker.emitted(),
                 readback_jobs.len(),
                 profile::micros(commit_start, prepare_end),
                 profile::micros(prepare_end, descriptor_end),

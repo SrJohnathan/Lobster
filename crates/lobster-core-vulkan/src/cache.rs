@@ -2,7 +2,7 @@
 //!
 //! Cada peso é enviado uma única vez por identidade de conteúdo do tensor
 //! ([`Tensor::content_id`]) e reutilizado nas operações seguintes. Os buffers
-//! são host-visíveis e dedicados, como os temporários, mas permanecem vivos no
+//! ficam no dispositivo (lajes ou alocações dedicadas) e permanecem vivos no
 //! cache. Entradas são removidas em ordem LRU quando o cache excede o
 //! orçamento, exceto as que estão em uso pela operação atual.
 
@@ -12,6 +12,7 @@ use ash::Device;
 use ash::vk;
 
 use crate::memory::{BufferAlloc, release_alloc};
+use crate::slab::SlabPool;
 
 /// Orçamento padrão do cache de pesos em bytes (1 GiB).
 pub(crate) const WEIGHT_CACHE_BUDGET_BYTES: u64 = 1 << 30;
@@ -66,7 +67,13 @@ impl WeightCache {
     ///
     /// Retorna quantas entradas foram removidas. Entradas acessadas na
     /// operação atual nunca são removidas.
-    pub(crate) fn insert(&mut self, device: &Device, key: u64, alloc: BufferAlloc) -> u64 {
+    pub(crate) fn insert(
+        &mut self,
+        device: &Device,
+        slabs: &mut SlabPool,
+        key: u64,
+        alloc: BufferAlloc,
+    ) -> u64 {
         if self.entries.contains_key(&key) {
             return 0;
         }
@@ -84,7 +91,7 @@ impl WeightCache {
             };
             if let Some(entry) = self.entries.remove(&oldest) {
                 let entry_size = entry.alloc.size;
-                release_alloc(device, entry.alloc);
+                release_alloc(device, slabs, entry.alloc);
                 self.bytes = self.bytes.saturating_sub(entry_size);
                 evicted += 1;
             }
@@ -102,9 +109,9 @@ impl WeightCache {
 
     /// Libera todos os buffers e memórias do cache, antes de destruir o
     /// dispositivo lógico.
-    pub(crate) fn destroy_all(&mut self, device: &Device) {
+    pub(crate) fn destroy_all(&mut self, device: &Device, slabs: &mut SlabPool) {
         for (_, entry) in self.entries.drain() {
-            release_alloc(device, entry.alloc);
+            release_alloc(device, slabs, entry.alloc);
         }
         self.bytes = 0;
     }

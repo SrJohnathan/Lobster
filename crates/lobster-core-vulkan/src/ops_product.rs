@@ -150,12 +150,13 @@ fn quantized_product(
         };
         (shader, [rows_u32, batch_u32.div_ceil(4), 1])
     } else {
-        let shader = match matrix.dtype {
-            DType::Q4_K => ShaderKind::MatMulQ4K,
-            DType::Q6_K => ShaderKind::MatMulQ6K,
-            _ => ShaderKind::MatMulQuant,
+        // O kernel Q4_K processa 2 linhas por grupo de trabalho.
+        let (shader, rows_grid) = match matrix.dtype {
+            DType::Q4_K => (ShaderKind::MatMulQ4K, rows_u32.div_ceil(2)),
+            DType::Q6_K => (ShaderKind::MatMulQ6K, rows_u32),
+            _ => (ShaderKind::MatMulQuant, rows_u32),
         };
-        (shader, [rows_u32, batch_u32, 1])
+        (shader, [rows_grid, batch_u32, 1])
     };
     let output_len = f32_bytes(
         op,

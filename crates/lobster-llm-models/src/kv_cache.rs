@@ -1,8 +1,21 @@
 //! KV cache em F32 para atenção autorregressiva com uma query por passo.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lobster_core_tensor::{Shape, Tensor};
+
+/// Empréstimo dos valores em F32 quando o tensor já é F32, sem clonar.
+///
+/// Tensores F32 são o caso comum na escrita do KV cache; evitar a cópia
+/// elimina uma alocação e uma cópia de `n_kv * head_dim` valores por
+/// camada e token.
+fn f32_values(tensor: &Tensor) -> Cow<'_, [f32]> {
+    match tensor.as_f32() {
+        Some(data) => Cow::Borrowed(data),
+        None => Cow::Owned(tensor.to_f32()),
+    }
+}
 
 use crate::config::LlamaConfig;
 use crate::error::ModelError;
@@ -150,8 +163,8 @@ impl KvCache {
                 capacity: self.capacity,
             });
         }
-        let k_values = k.to_f32();
-        let v_values = v.to_f32();
+        let k_values = f32_values(k);
+        let v_values = f32_values(v);
         let layer_cache = &mut self.layers[layer];
         let keys = layer_cache
             .keys
@@ -198,8 +211,8 @@ impl KvCache {
         let expected = count
             .checked_mul(kv_len)
             .ok_or(ModelError::InvalidConfig("tamanho do lote excede usize"))?;
-        let k_values = k.to_f32();
-        let v_values = v.to_f32();
+        let k_values = f32_values(k);
+        let v_values = f32_values(v);
         if k_values.len() != expected || v_values.len() != expected {
             return Err(ModelError::InvalidConfig(
                 "tensor de K/V com tamanho incompatível com o lote",

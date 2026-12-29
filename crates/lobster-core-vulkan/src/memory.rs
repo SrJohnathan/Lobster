@@ -13,6 +13,7 @@ use lobster_core_tensor::Tensor;
 
 use crate::device::Context;
 use crate::error::VulkanError;
+use crate::slab::{SlabBlock, SlabPool};
 
 /// Limite de bytes mantidos no pool de buffers temporários (64 MiB).
 ///
@@ -20,26 +21,28 @@ use crate::error::VulkanError;
 /// buffers além do limite são destruídos ao serem liberados.
 pub(crate) const TEMP_POOL_LIMIT_BYTES: u64 = 64 << 20;
 
-/// Buffer de dispositivo com memória dedicada.
+/// Buffer de dispositivo com memória dedicada ou subfaixa de uma laje.
 pub(crate) struct BufferAlloc {
     pub(crate) buffer: vk::Buffer,
     pub(crate) memory: vk::DeviceMemory,
     /// Tamanho lógico arredondado para múltiplo de 4 bytes.
     pub(crate) size: u64,
+    /// Posição na laje quando a memória é compartilhada; `None` quando é
+    /// dedicada (nesse caso `memory` é liberada junto com o buffer).
+    pub(crate) slab: Option<SlabBlock>,
 }
 
 impl Context {
-    /// Cria um buffer e o associa ao primeiro tipo de memória compatível com
-    /// `flags`, opcionalmente recorrendo a `fallback` como segunda opção.
+    /// Aloca um buffer de dispositivo (preferencialmente `DEVICE_LOCAL`) com
+    /// uso de armazenamento e transferência nos dois sentidos.
     ///
-    /// Retorna os handles e se a memória escolhida é `HOST_COHERENT`.
-    pub(crate) fn allocate_buffer(
-        &self,
-        size: u64,
-        usage: vk::BufferUsageFlags,
-        flags: vk::MemoryPropertyFlags,
-        fallback: Option<vk::MemoryPropertyFlags>,
-    ) -> Result<(vk::Buffer, vk::DeviceMemory, bool), VulkanError> {
+    /// Buffers que cabem em uma laje são ligados a uma subfaixa alinhada de
+    /// memória compartilhada; os demais recebem memória dedicada. O custo de
+    /// `vkAllocateMemory` fica restrito à criação das lajes.
+    pub(crate) fn allocate_device_raw(&mut self, size: u64) -> Result<BufferAlloc, VulkanError> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
         let create_info = vk::BufferCreateInfo::default()
             .size(size)
             .usage(usage)
@@ -52,20 +55,52 @@ impl Context {
         let chosen = find_memory_type(
             &self.memory_properties,
             requirements.memory_type_bits,
-            flags,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )
         .or_else(|| {
-            fallback.and_then(|bits| {
-                find_memory_type(&self.memory_properties, requirements.memory_type_bits, bits)
-            })
+            find_memory_type(
+                &self.memory_properties,
+                requirements.memory_type_bits,
+                self.memory_flags,
+            )
         });
-        let Some((type_index, coherent)) = chosen else {
+        let Some((type_index, _)) = chosen else {
             // SAFETY: buffer recém-criado e ainda sem memória.
             unsafe { self.device.destroy_buffer(buffer, None) };
             return Err(VulkanError::Device(
                 "nenhum tipo de memória compatível".to_owned(),
             ));
         };
+        let placement = match self
+            .slabs
+            .allocate(&self.device, type_index, requirements.size)
+        {
+            Ok(placement) => placement,
+            Err(err) => {
+                // SAFETY: buffer recém-criado e ainda sem memória.
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(err);
+            }
+        };
+        if let Some(block) = placement {
+            let memory = self.slabs.memory(block.slab);
+            // SAFETY: a laje tem `reserved` bytes a partir de `offset`
+            // alinhado e o buffer é recém-criado e ainda sem memória.
+            if let Err(err) =
+                unsafe { self.device.bind_buffer_memory(buffer, memory, block.offset) }
+            {
+                self.slabs.free(block);
+                // SAFETY: buffer recém-criado e ainda sem memória.
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(device_error("bind_buffer_memory", err));
+            }
+            return Ok(BufferAlloc {
+                buffer,
+                memory,
+                size,
+                slab: Some(block),
+            });
+        }
         let alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(requirements.size)
             .memory_type_index(type_index);
@@ -85,26 +120,18 @@ impl Context {
             unsafe { destroy_raw(&self.device, buffer, memory) };
             return Err(device_error("bind_buffer_memory", err));
         }
-        Ok((buffer, memory, coherent))
-    }
-
-    /// Aloca um buffer de dispositivo (preferencialmente `DEVICE_LOCAL`) com
-    /// uso de armazenamento e transferência nos dois sentidos.
-    pub(crate) fn allocate_device_raw(&self, size: u64) -> Result<BufferAlloc, VulkanError> {
-        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
-            | vk::BufferUsageFlags::TRANSFER_SRC
-            | vk::BufferUsageFlags::TRANSFER_DST;
-        let (buffer, memory, _) = self.allocate_buffer(
-            size,
-            usage,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            Some(self.memory_flags),
-        )?;
         Ok(BufferAlloc {
             buffer,
             memory,
             size,
+            slab: None,
         })
+    }
+
+    /// Libera um buffer de dispositivo e a memória associada (dedicada ou
+    /// subfaixa de laje).
+    pub(crate) fn release_alloc(&mut self, alloc: BufferAlloc) {
+        release_alloc(&self.device, &mut self.slabs, alloc);
     }
 
     /// Obtém um buffer temporário do dispositivo, reutilizando o menor buffer
@@ -190,7 +217,7 @@ impl Context {
             self.temp_pool.push(alloc);
             return;
         }
-        release_alloc(&self.device, alloc);
+        self.release_alloc(alloc);
         self.live_bytes = self.live_bytes.saturating_sub(size);
     }
 
@@ -231,12 +258,14 @@ impl Context {
             .allocate_device_raw(size)
             .map_err(|err| exec_error(op, err.to_string()))?;
         if let Err(err) = self.upload_weight(op, &bytes, alloc.buffer, size) {
-            release_alloc(&self.device, alloc);
+            self.release_alloc(alloc);
             return Err(err);
         }
         self.metrics.upload_bytes = self.metrics.upload_bytes.saturating_add(bytes.len() as u64);
         let handle = alloc.buffer;
-        let evicted = self.weight_cache.insert(&self.device, key, alloc);
+        let evicted = self
+            .weight_cache
+            .insert(&self.device, &mut self.slabs, key, alloc);
         self.metrics.weight_cache_evictions =
             self.metrics.weight_cache_evictions.saturating_add(evicted);
         self.metrics.weight_cache_bytes = self.weight_cache.bytes();
@@ -262,11 +291,17 @@ pub(crate) unsafe fn destroy_raw(
     }
 }
 
-/// Destrói um buffer de dispositivo e sua memória.
-pub(crate) fn release_alloc(device: &ash::Device, alloc: BufferAlloc) {
+/// Destrói um buffer de dispositivo e libera sua memória dedicada ou a
+/// subfaixa ocupada na laje.
+pub(crate) fn release_alloc(device: &ash::Device, slabs: &mut SlabPool, alloc: BufferAlloc) {
     // SAFETY: o buffer foi criado por `device` e o fence de cada operação é
     // aguardado antes da liberação.
-    unsafe { destroy_raw(device, alloc.buffer, alloc.memory) };
+    unsafe { device.destroy_buffer(alloc.buffer, None) };
+    match alloc.slab {
+        Some(block) => slabs.free(block),
+        // SAFETY: a memória foi criada por `device` junto com este buffer.
+        None => unsafe { device.free_memory(alloc.memory, None) },
+    }
 }
 
 /// Arredonda `size` para múltiplo de 4 bytes, com mínimo de 4 bytes, para que

@@ -2,8 +2,10 @@
 // Contrato: p[1]=rows, p[2]=cols, p[3]=batch, p[4]=row_bytes; colunas
 // múltiplas de 256 (bloco Q6_K). Cada thread processa 64 valores (2 quartetos
 // de 32) lendo as palavras de qh uma única vez para o par e as escalas em
-// palavras de 16 bits. Blocos Q6_K têm 210 bytes (não múltiplo de 4), então
-// leituras usam extração little-endian segura entre palavras.
+// duas palavras de 32 bits. Blocos Q6_K têm 210 bytes (não múltiplo de 4),
+// então cada bloco é lido por uma janela deslizante de palavras alinhadas:
+// uma carga por palavra em vez de duas, com deslocamento de 0 ou 16 bits
+// conforme o alinhamento do bloco.
 
 struct Params {
     p: array<u32, 16>,
@@ -15,15 +17,6 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> output: array<f32>;
 
 var<workgroup> reduction: array<f32, 32>;
-
-fn read_u32_le(byte_index: u32) -> u32 {
-    let word = byte_index >> 2u;
-    let shift = (byte_index & 3u) * 8u;
-    if (shift == 0u) {
-        return weight[word];
-    }
-    return (weight[word] >> shift) | (weight[word + 1u] << (32u - shift));
-}
 
 fn read_u16_le(byte_index: u32) -> u32 {
     let word = byte_index >> 2u;
@@ -80,31 +73,49 @@ fn q6_vec(ql: u32, qh: u32, nibble_shift: u32, qh_shift: u32) -> vec4<f32> {
     );
 }
 
+// Extrai a palavra desalinhada a partir de duas palavras alinhadas
+// consecutivas; `hi_mask` é zero quando o bloco já está alinhado.
+fn unaligned(prev: u32, next: u32, shift: u32, hi_mask: u32) -> u32 {
+    return (prev >> shift) | ((next << 16u) & hi_mask);
+}
+
 // Soma um par de quartetos (64 valores) do bloco Q6_K em `offset`.
 // `half` seleciona a metade de 128 valores e `pair` o par de quartetos
 // (0 = quartetos 0/1, 1 = quartetos 2/3); as palavras de qh são lidas uma
 // única vez para os dois quartetos.
 fn pair_q6_k(offset: u32, half: u32, pair: u32, x4: u32) -> f32 {
     let d = f16_to_f32(read_u16_le(offset + 208u));
-    let ql_a = offset + half * 64u;
-    let ql_b = ql_a + 32u;
-    let qh_base = offset + 128u + half * 32u;
+    let shift = (offset & 3u) * 8u;
+    let hi_mask = select(0u, 0xffffffffu, shift != 0u);
+    let qa0 = (offset + half * 64u) >> 2u;
+    let qb0 = qa0 + 8u;
+    let qh0 = (offset + 128u + half * 32u) >> 2u;
+    let sc0 = (offset + 192u + half * 8u + pair * 4u) >> 2u;
     let nibble_shift = pair * 4u;
     let qh_shift_a = pair * 4u;
     let qh_shift_b = pair * 4u + 2u;
-    let sc_base = offset + 192u + half * 8u + pair * 4u;
-    let sc_a = read_u16_le(sc_base);
-    let sc_b = read_u16_le(sc_base + 2u);
-    let sa_lo = i8_to_f32(sc_a);
-    let sa_hi = i8_to_f32(sc_a >> 8u);
-    let sb_lo = i8_to_f32(sc_b);
-    let sb_hi = i8_to_f32(sc_b >> 8u);
+    // As duas escalas int8 do par ficam nos 16 bits baixos e altos da mesma
+    // palavra desalinhada.
+    let sc_word = unaligned(weight[sc0], weight[sc0 + 1u], shift, hi_mask);
+    let sa_lo = i8_to_f32(sc_word);
+    let sa_hi = i8_to_f32(sc_word >> 8u);
+    let sb_lo = i8_to_f32(sc_word >> 16u);
+    let sb_hi = i8_to_f32(sc_word >> 24u);
     var acc_a = 0.0;
     var acc_b = 0.0;
+    var pa = weight[qa0];
+    var pb = weight[qb0];
+    var ph = weight[qh0];
     for (var k = 0u; k < 8u; k = k + 1u) {
-        let qh = read_u32_le(qh_base + k * 4u);
-        let qa = read_u32_le(ql_a + k * 4u);
-        let qb = read_u32_le(ql_b + k * 4u);
+        let na = weight[qa0 + k + 1u];
+        let nb = weight[qb0 + k + 1u];
+        let nh = weight[qh0 + k + 1u];
+        let qa = unaligned(pa, na, shift, hi_mask);
+        let qb = unaligned(pb, nb, shift, hi_mask);
+        let qh = unaligned(ph, nh, shift, hi_mask);
+        pa = na;
+        pb = nb;
+        ph = nh;
         let high = k >= 4u;
         let sa = select(sa_lo, sa_hi, high);
         let sb = select(sb_lo, sb_hi, high);

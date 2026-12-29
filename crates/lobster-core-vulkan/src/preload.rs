@@ -14,6 +14,7 @@ use lobster_core_tensor::Tensor;
 use crate::device::Context;
 use crate::host::dense_to_f32_bytes;
 use crate::memory::{BufferAlloc, exec_error, padded_size, release_alloc};
+use crate::slab::SlabPool;
 use crate::transfer::StagingAlloc;
 use crate::upload_batch::CopyJob;
 
@@ -140,7 +141,7 @@ impl Context {
             };
             let size = padded_size(bytes.len() as u64);
             if size > self.max_storage_buffer_range {
-                release_pending(&self.device, pending);
+                release_pending(&self.device, &mut self.slabs, pending);
                 return Err(exec_error(
                     OP,
                     format!(
@@ -152,7 +153,7 @@ impl Context {
             let alloc = match self.allocate_device_raw(size) {
                 Ok(alloc) => alloc,
                 Err(err) => {
-                    release_pending(&self.device, pending);
+                    release_pending(&self.device, &mut self.slabs, pending);
                     return Err(exec_error(OP, err.to_string()));
                 }
             };
@@ -168,7 +169,7 @@ impl Context {
         let mut uploader = match ChunkUploader::new(self, OP) {
             Ok(uploader) => uploader,
             Err(err) => {
-                release_pending(&self.device, pending);
+                release_pending(&self.device, &mut self.slabs, pending);
                 return Err(err);
             }
         };
@@ -220,14 +221,14 @@ impl Context {
             failure = Some(err);
         }
         if let Some(err) = failure {
-            release_pending(&self.device, pending);
+            release_pending(&self.device, &mut self.slabs, pending);
             return Err(err);
         }
 
         for weight in pending {
-            let evicted = self
-                .weight_cache
-                .insert(&self.device, weight.key, weight.alloc);
+            let evicted =
+                self.weight_cache
+                    .insert(&self.device, &mut self.slabs, weight.key, weight.alloc);
             self.metrics.weight_cache_evictions =
                 self.metrics.weight_cache_evictions.saturating_add(evicted);
         }
@@ -240,8 +241,8 @@ impl Context {
 }
 
 /// Libera todos os buffers de pesos pendentes após uma falha.
-fn release_pending(device: &ash::Device, pending: Vec<PendingWeight<'_>>) {
+fn release_pending(device: &ash::Device, slabs: &mut SlabPool, pending: Vec<PendingWeight<'_>>) {
     for weight in pending {
-        release_alloc(device, weight.alloc);
+        release_alloc(device, slabs, weight.alloc);
     }
 }
