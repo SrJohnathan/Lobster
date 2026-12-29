@@ -48,16 +48,9 @@ pub(super) fn attach_kv_cache(
             name: "valid_positions",
         });
     }
-    if keys.dtype().is_quantized() || values.dtype().is_quantized() {
-        return Err(BackendError::UnsupportedDType {
-            op: OP,
-            dtype: if keys.dtype().is_quantized() {
-                keys.dtype()
-            } else {
-                values.dtype()
-            },
-        });
-    }
+    // Tensores quantizados do host são aceitos: o upload de primeira
+    // criação os desquantiza para F32; em reuso o buffer existente é
+    // mantido sem ler o host. Os buffers de dispositivo seguem F32.
     let len = shape_len(keys.shape(), OP)?;
     let bytes = len
         .checked_mul(4)

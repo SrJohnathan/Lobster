@@ -50,6 +50,9 @@ pub struct Gemma4Model {
     rope_local: Vec<f32>,
     rope_global: Vec<f32>,
     layers: Vec<Layer>,
+    /// Tokens por lote de prefill (micro-lote físico, `-ub`); inicializado
+    /// de `LOBSTER_PREFILL_CHUNK` ou do padrão, reconfigurável via setter.
+    prefill_chunk: usize,
 }
 
 impl std::fmt::Debug for Gemma4Model {
@@ -186,6 +189,7 @@ impl Gemma4Model {
             rope_local,
             rope_global,
             layers,
+            prefill_chunk: batch::prefill_chunk(),
         })
     }
 
@@ -195,9 +199,45 @@ impl Gemma4Model {
         &self.config
     }
 
+    /// Tokens por lote de prefill atualmente configurados.
+    #[must_use]
+    pub fn prefill_chunk(&self) -> usize {
+        self.prefill_chunk
+    }
+
+    /// Define o tamanho do lote de prefill (micro-lote físico, `-ub`).
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro se `chunk` for zero.
+    pub fn set_prefill_chunk(&mut self, chunk: usize) -> Result<(), ModelError> {
+        if chunk == 0 {
+            return Err(ModelError::InvalidConfig(
+                "tamanho do lote de prefill deve ser maior que zero",
+            ));
+        }
+        self.prefill_chunk = chunk;
+        Ok(())
+    }
+
     /// Cria um cache vazio para até `capacity` tokens.
     pub fn new_cache(&self, capacity: usize) -> Result<Gemma4Cache, ModelError> {
         Gemma4Cache::new(&self.config, capacity)
+    }
+
+    /// Cria um cache com tipos de armazenamento independentes para K e V.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro se a capacidade for zero ou se um formato quantizado
+    /// não couber no `head_dim` de alguma camada.
+    pub fn new_cache_with_dtypes(
+        &self,
+        capacity: usize,
+        keys_dtype: crate::KvCacheDtype,
+        values_dtype: crate::KvCacheDtype,
+    ) -> Result<Gemma4Cache, ModelError> {
+        Gemma4Cache::new_with_dtypes(&self.config, capacity, keys_dtype, values_dtype)
     }
 
     /// Pré-carrega todos os pesos no backend, quando suportado.
@@ -297,7 +337,7 @@ impl Gemma4Model {
         }
         let mut offset = 0usize;
         while offset < tokens.len() {
-            let end = (offset + batch::prefill_chunk()).min(tokens.len());
+            let end = (offset + self.prefill_chunk).min(tokens.len());
             let chunk = &tokens[offset..end];
             let output = (end == tokens.len()).then_some(&mut *logits);
             if let Err(err) = self.forward_batch(backend, chunk, cache, output) {

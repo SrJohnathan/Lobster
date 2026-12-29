@@ -3,9 +3,7 @@
 use lobster_core_backend::Backend;
 use lobster_core_tensor::{Shape, Tensor};
 
-use crate::{
-    KvCache, LlamaModel, ModelError, batch_workspace::BatchWorkspace, prefill::PREFILL_CHUNK,
-};
+use crate::{KvCache, LlamaModel, ModelError, batch_workspace::BatchWorkspace};
 
 impl LlamaModel {
     /// Processa embeddings F32 `[tokens, n_embd]` na posição atual do cache.
@@ -53,7 +51,7 @@ impl LlamaModel {
             .as_ref()
             .unwrap_or(&self.weights.token_embd);
         let row_width = self.config.n_embd;
-        for chunk in values.chunks(PREFILL_CHUNK * row_width) {
+        for chunk in values.chunks(self.prefill_chunk * row_width) {
             let count = chunk.len() / row_width;
             let mut ws = BatchWorkspace::new(&self.config, count)?;
             ws.x = Tensor::from_f32(Shape::new(vec![count, row_width]), chunk.to_vec())?;

@@ -211,6 +211,23 @@ impl Tensor {
         }
     }
 
+    /// Acesso mutável aos bytes de blocos, quando o tensor é quantizado.
+    ///
+    /// Qualquer chamada bem-sucedida invalida caches derivados do conteúdo
+    /// anterior ao atualizar o identificador de conteúdo.
+    #[must_use]
+    pub fn as_bytes_mut(&mut self) -> Option<&mut [u8]> {
+        match &mut self.storage {
+            Storage::Quantized { data, .. } => {
+                let bytes = data.as_mut_slice()?;
+                let id = next_id();
+                self.id = id;
+                Some(bytes)
+            }
+            Storage::F32(_) | Storage::F16(_) => None,
+        }
+    }
+
     /// Acesso aos bytes de blocos, quando o tensor é quantizado.
     #[must_use]
     pub fn as_bytes(&self) -> Option<&[u8]> {

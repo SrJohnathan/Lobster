@@ -67,7 +67,9 @@ pub trait DevicePlan {
     /// reenviar o cache inteiro a cada forward. Na primeira utilização de uma
     /// camada, o conteúdo de `keys`/`values` é enviado quando `valid_positions`
     /// é maior que zero; nas utilizações seguintes o buffer existente é
-    /// reutilizado. Retorna os identificadores de chaves e valores para uso nas
+    /// reutilizado. Tensores quantizados do host são aceitos e desquantizados
+    /// para F32 nesse primeiro envio; os buffers de dispositivo permanecem
+    /// densos. Retorna os identificadores de chaves e valores para uso nas
     /// demais operações do plano.
     fn attach_kv_cache(
         &mut self,

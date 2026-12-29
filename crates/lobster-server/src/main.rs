@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use lobster_llm_runtime::BackendKind;
+use lobster_llm_runtime::{BackendKind, KvCacheDtype};
 use lobster_server::{ServerConfig, serve};
 
 const HELP: &str = "\
@@ -13,6 +13,7 @@ Uso:
   lobster-server <arquivo.gguf> [--host H] [--port P] [--threads N]
                  [--backend cpu|vulkan|wgpu] [--context N] [--model NOME]
                  [--api-key CHAVE] [--max-concurrency N]
+                 [--batch N] [--ubatch N] [--cache-type-k T] [--cache-type-v T]
 
 Opções:
   -h, --help           Exibe esta ajuda
@@ -24,7 +25,11 @@ Opções:
   --context N          Capacidade do KV cache por requisição (padrão: 1024)
   --model NOME         Nome exposto em /v1/models (padrão: nome do arquivo)
   --api-key CHAVE      Exige Authorization: Bearer CHAVE em /v1/*
-  --max-concurrency N  Limite de gerações simultâneas (0 = sem limite)";
+  --max-concurrency N  Limite de gerações simultâneas (0 = sem limite)
+  --batch N            Lote lógico de prefill (-b); padrão do modelo
+  --ubatch N           Micro-lote físico de prefill (-ub); padrão do modelo
+  --cache-type-k T     Tipo do KV de chaves: f32 (padrão), q8_0 ou q4_0
+  --cache-type-v T     Tipo do KV de valores: f32 (padrão), q8_0 ou q4_0";
 
 fn parse_usize(flag: &str, value: Option<&String>) -> Result<usize, String> {
     let value = value.ok_or_else(|| format!("{flag} exige um valor inteiro"))?;
@@ -38,6 +43,12 @@ fn parse_backend(flag: &str, value: Option<&String>) -> Result<BackendKind, Stri
     value
         .parse::<BackendKind>()
         .map_err(|err| format!("valor inválido para {flag}: {err}"))
+}
+
+/// Lê o tipo de armazenamento do KV cache (`f32`, `q8_0` ou `q4_0`).
+fn parse_kv_dtype(flag: &str, value: Option<&String>) -> Result<KvCacheDtype, String> {
+    let value = value.ok_or_else(|| format!("{flag} exige f32, q8_0 ou q4_0"))?;
+    KvCacheDtype::parse(value).map_err(|err| format!("valor inválido para {flag}: {err}"))
 }
 
 fn parse_args(args: &[String]) -> Result<ServerConfig, String> {
@@ -86,6 +97,10 @@ fn parse_args(args: &[String]) -> Result<ServerConfig, String> {
                 config.api_key = Some(key);
             }
             "--max-concurrency" => config.max_concurrency = parse_usize(flag, value)?,
+            "--batch" => config.batch = Some(parse_usize(flag, value)?),
+            "--ubatch" => config.ubatch = Some(parse_usize(flag, value)?),
+            "--cache-type-k" => config.cache_type_k = Some(parse_kv_dtype(flag, value)?),
+            "--cache-type-v" => config.cache_type_v = Some(parse_kv_dtype(flag, value)?),
             other => return Err(format!("opção desconhecida: {other}")),
         }
         index += 2;
@@ -95,6 +110,17 @@ fn parse_args(args: &[String]) -> Result<ServerConfig, String> {
     }
     if config.context == 0 {
         return Err("--context precisa ser maior que zero".to_owned());
+    }
+    if config.batch == Some(0) {
+        return Err("--batch precisa ser maior que zero".to_owned());
+    }
+    if config.ubatch == Some(0) {
+        return Err("--ubatch precisa ser maior que zero".to_owned());
+    }
+    if let (Some(batch), Some(ubatch)) = (config.batch, config.ubatch)
+        && batch < ubatch
+    {
+        return Err("--batch precisa ser maior ou igual a --ubatch".to_owned());
     }
     Ok(config)
 }
@@ -148,6 +174,30 @@ mod tests {
 
         assert!(parse_args(&args(&["modelo.gguf", "--backend", "metal"])).is_err());
         assert!(parse_args(&args(&["modelo.gguf", "--backend"])).is_err());
+    }
+
+    #[test]
+    fn lote_e_tipos_de_kv() {
+        let config = parse_args(&args(&[
+            "modelo.gguf",
+            "--batch",
+            "2048",
+            "--ubatch",
+            "512",
+            "--cache-type-k",
+            "q4_0",
+            "--cache-type-v",
+            "q4_0",
+        ]))
+        .expect("lote e KV válidos");
+        assert_eq!(config.batch, Some(2048));
+        assert_eq!(config.ubatch, Some(512));
+        assert_eq!(config.cache_type_k, Some(KvCacheDtype::Q4_0));
+        assert_eq!(config.cache_type_v, Some(KvCacheDtype::Q4_0));
+
+        assert!(parse_args(&args(&["m.gguf", "--batch", "128", "--ubatch", "512"])).is_err());
+        assert!(parse_args(&args(&["m.gguf", "--ubatch", "0"])).is_err());
+        assert!(parse_args(&args(&["m.gguf", "--cache-type-v", "q5_0"])).is_err());
     }
 
     #[test]

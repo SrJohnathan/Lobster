@@ -29,10 +29,12 @@ pub(super) fn dense(
     }
     let query_tensor = Tensor::from_f32(Shape::new(vec![n_heads, head_dim]), query.to_vec())?;
     let mut output = Tensor::zeros_f32(Shape::new(vec![n_heads, head_dim]))?;
+    let layer_keys = cache.keys();
+    let layer_values = cache.values();
     backend.attention(
         &query_tensor,
-        cache.keys(),
-        cache.values(),
+        &layer_keys,
+        &layer_values,
         seq_len,
         scale,
         &mut output,
@@ -67,6 +69,22 @@ pub(super) fn selected(
         return Err(ModelError::InvalidConfig(
             "atenção QSA selecionada com dimensão ou célula inválida",
         ));
+    }
+    if cache.is_quantized() {
+        // Desquantiza o cache inteiro para o caminho escalar; as posições
+        // selecionadas são um subconjunto, mas a leitura segue o layout
+        // `[n_kv, capacity, head_dim]` desquantizado.
+        let keys_cow = cache.keys();
+        let values_cow = cache.values();
+        let keys = keys_cow.as_f32().ok_or(ModelError::InvalidConfig(
+            "cache KV desquantizado deve ser F32",
+        ))?;
+        let values = values_cow.as_f32().ok_or(ModelError::InvalidConfig(
+            "cache KV desquantizado deve ser F32",
+        ))?;
+        return selected_f32(
+            query, keys, values, selected, n_heads, n_kv, head_dim, capacity, scale,
+        );
     }
     if cache.is_compact() {
         // Converte apenas as células selecionadas para F32; o cache continua

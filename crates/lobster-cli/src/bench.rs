@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use lobster_llm_runtime::{BackendKind, Runtime};
+use lobster_llm_runtime::{BackendKind, KvCacheDtype, Runtime};
 
 use crate::args;
 
@@ -24,6 +24,14 @@ pub struct BenchOptions {
     pub backend: BackendKind,
     /// Orçamento fixo do cache de pesos Vulkan em bytes (`None` = automático).
     pub vulkan_cache_bytes: Option<u64>,
+    /// Lote lógico de prefill (`-b`); `None` = padrão do modelo.
+    pub batch: Option<usize>,
+    /// Micro-lote físico de prefill (`-ub`); `None` = padrão do modelo.
+    pub ubatch: Option<usize>,
+    /// Tipo de armazenamento das chaves do KV cache.
+    pub cache_type_k: Option<KvCacheDtype>,
+    /// Tipo de armazenamento dos valores do KV cache.
+    pub cache_type_v: Option<KvCacheDtype>,
 }
 
 impl BenchOptions {
@@ -40,6 +48,10 @@ impl BenchOptions {
             threads,
             backend: BackendKind::Cpu,
             vulkan_cache_bytes: None,
+            batch: None,
+            ubatch: None,
+            cache_type_k: None,
+            cache_type_v: None,
         }
     }
 
@@ -62,6 +74,7 @@ impl BenchOptions {
                 self.context
             ));
         }
+        args::validate_batch_sizes(self.batch, self.ubatch)?;
         Ok(())
     }
 }
@@ -103,6 +116,10 @@ pub fn parse(args: &[String]) -> Result<BenchOptions, String> {
             "--vulkan-cache-mb" => {
                 options.vulkan_cache_bytes = args::parse_vulkan_cache_mb(flag, value)?
             }
+            "--batch" => options.batch = Some(parse_usize(flag, value)?),
+            "--ubatch" => options.ubatch = Some(parse_usize(flag, value)?),
+            "--cache-type-k" => options.cache_type_k = Some(args::parse_kv_dtype(flag, value)?),
+            "--cache-type-v" => options.cache_type_v = Some(args::parse_kv_dtype(flag, value)?),
             other => return Err(format!("opção desconhecida em bench: {other}")),
         }
         index += 2;
@@ -139,13 +156,20 @@ fn rate(count: usize, seconds: f64) -> f64 {
 pub fn run(options: &BenchOptions) -> Result<(), String> {
     options.validate()?;
     let load_start = Instant::now();
-    let runtime = Runtime::open_with_backend_and_cache_budget(
+    let mut runtime = Runtime::open_with_backend_and_cache_budget(
         &options.path,
         options.backend,
         options.threads,
         options.vulkan_cache_bytes,
     )
     .map_err(|err| err.to_string())?;
+    args::apply_batch_and_kv(
+        &mut runtime,
+        options.batch,
+        options.ubatch,
+        options.cache_type_k,
+        options.cache_type_v,
+    )?;
     let load_s = load_start.elapsed().as_secs_f64();
 
     let n_vocab = runtime.config().n_vocab;

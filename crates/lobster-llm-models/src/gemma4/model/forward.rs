@@ -159,10 +159,12 @@ impl Gemma4Model {
                 std::mem::take(&mut scratch.q),
             )?;
             let mut attn_tensor = Tensor::zeros_f32(Shape::new(vec![s.n_heads, dim]))?;
+            let layer_keys = cache.keys(spec.kv_source)?;
+            let layer_values = cache.values(spec.kv_source)?;
             backend.attention_windowed(
                 &query,
-                cache.keys(spec.kv_source)?,
-                cache.values(spec.kv_source)?,
+                &layer_keys,
+                &layer_values,
                 position + 1,
                 window,
                 1.0,

@@ -62,6 +62,30 @@ fn padroes_e_opcoes() {
 }
 
 #[test]
+fn lote_e_tipos_de_kv() {
+    let options = parse(&args(&[
+        "m.gguf",
+        "--batch",
+        "2048",
+        "--ubatch",
+        "512",
+        "--cache-type-k",
+        "q4_0",
+        "--cache-type-v",
+        "q8_0",
+    ]))
+    .expect("lote e KV válidos");
+    assert_eq!(options.batch, Some(2048));
+    assert_eq!(options.ubatch, Some(512));
+    assert_eq!(options.cache_type_k, Some(KvCacheDtype::Q4_0));
+    assert_eq!(options.cache_type_v, Some(KvCacheDtype::Q8_0));
+
+    assert!(parse(&args(&["m.gguf", "--batch", "128", "--ubatch", "512"])).is_err());
+    assert!(parse(&args(&["m.gguf", "--ubatch", "0"])).is_err());
+    assert!(parse(&args(&["m.gguf", "--cache-type-k", "q5_0"])).is_err());
+}
+
+#[test]
 fn argumentos_invalidos() {
     assert!(parse(&args(&[])).is_err());
     assert!(parse(&args(&["--message", "x"])).is_err());

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 
 use lobster_llm_gguf::{GgufError, GgufSet};
-use lobster_llm_runtime::{BackendKind, ChatTemplate, Runtime, RuntimeError};
+use lobster_llm_runtime::{BackendKind, ChatTemplate, KvCacheDtype, Runtime, RuntimeError};
 use lobster_llm_tokenizer::{Tokenizer, TokenizerError};
 use serde_json::json;
 
@@ -38,6 +38,14 @@ pub struct ServerConfig {
     pub api_key: Option<String>,
     /// Limite de requisições de geração simultâneas (`0` = sem limite).
     pub max_concurrency: usize,
+    /// Lote lógico de prefill (`-b`); `None` = padrão do modelo.
+    pub batch: Option<usize>,
+    /// Micro-lote físico de prefill (`-ub`); `None` = padrão do modelo.
+    pub ubatch: Option<usize>,
+    /// Tipo de armazenamento das chaves do KV cache.
+    pub cache_type_k: Option<KvCacheDtype>,
+    /// Tipo de armazenamento dos valores do KV cache.
+    pub cache_type_v: Option<KvCacheDtype>,
 }
 
 impl ServerConfig {
@@ -57,6 +65,10 @@ impl ServerConfig {
             model_name: None,
             api_key: None,
             max_concurrency: 0,
+            batch: None,
+            ubatch: None,
+            cache_type_k: None,
+            cache_type_v: None,
         }
     }
 }
@@ -157,7 +169,17 @@ pub fn serve(config: ServerConfig) -> Result<(), ServerError> {
     }
     let set = GgufSet::open(&config.path)?;
     let tokenizer = Tokenizer::from_gguf(set.primary())?;
-    let runtime = Runtime::from_gguf_set_with_backend(&set, config.backend, config.threads)?;
+    let mut runtime = Runtime::from_gguf_set_with_backend(&set, config.backend, config.threads)?;
+    if config.batch.is_some() || config.ubatch.is_some() {
+        runtime
+            .set_batch_sizes(config.batch, config.ubatch)
+            .map_err(ServerError::Runtime)?;
+    }
+    if config.cache_type_k.is_some() || config.cache_type_v.is_some() {
+        runtime
+            .set_kv_cache_dtypes(config.cache_type_k, config.cache_type_v)
+            .map_err(ServerError::Runtime)?;
+    }
     let eos_text = tokenizer
         .eos_token_id()
         .and_then(|id| tokenizer.token_text(id))

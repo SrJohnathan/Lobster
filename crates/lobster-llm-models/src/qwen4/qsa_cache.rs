@@ -1,8 +1,11 @@
 //! Cache de uma camada QSA: KV F32 e chaves cruas/agrupadas do indexador.
 
+use std::borrow::Cow;
+
 use lobster_core_tensor::{DType, F16, Shape, Tensor};
 
 use crate::error::ModelError;
+use crate::kv_cache::{KvCacheDtype, read_tensor, write_row};
 
 // Chaves do indexador em F32 ou F16 compacto.
 enum IndexStorage {
@@ -61,6 +64,10 @@ pub(crate) struct QsaCache {
     head_dim: usize,
     indexer_dim: usize,
     kpool: usize,
+    /// Armazenamento quantizado do KV (F32 aqui também cobre o modo F16
+    /// compacto, decidido pelo dtype do tensor).
+    keys_dtype: KvCacheDtype,
+    values_dtype: KvCacheDtype,
 }
 
 impl QsaCache {
@@ -88,6 +95,75 @@ impl QsaCache {
         compact: bool,
     ) -> Result<Self, ModelError> {
         let kv_shape = Shape::new(vec![n_kv_heads, capacity, head_dim]);
+        let keys = if compact {
+            Tensor::zeros_f16(kv_shape.clone())?
+        } else {
+            Tensor::zeros_f32(kv_shape.clone())?
+        };
+        let values = if compact {
+            Tensor::zeros_f16(kv_shape)?
+        } else {
+            Tensor::zeros_f32(kv_shape)?
+        };
+        Self::assemble(
+            keys,
+            values,
+            n_kv_heads,
+            head_dim,
+            indexer_dim,
+            kpool,
+            capacity,
+            compact,
+            KvCacheDtype::F32,
+            KvCacheDtype::F32,
+        )
+    }
+
+    // Aloca KV nos formatos quantizados informados; o indexador segue o
+    // modo compacto da variável `LOBSTER_QWEN4_KV_F16`, como em `new`.
+    pub(super) fn new_with_dtypes(
+        n_kv_heads: usize,
+        head_dim: usize,
+        indexer_dim: usize,
+        kpool: usize,
+        capacity: usize,
+        keys_dtype: KvCacheDtype,
+        values_dtype: KvCacheDtype,
+    ) -> Result<Self, ModelError> {
+        keys_dtype.validate_head_dim(head_dim)?;
+        values_dtype.validate_head_dim(head_dim)?;
+        let compact = std::env::var("LOBSTER_QWEN4_KV_F16")
+            .map(|value| value != "0" && !value.is_empty())
+            .unwrap_or(false);
+        let kv_shape = Shape::new(vec![n_kv_heads, capacity, head_dim]);
+        Self::assemble(
+            keys_dtype.alloc_zeros(kv_shape.clone())?,
+            values_dtype.alloc_zeros(kv_shape)?,
+            n_kv_heads,
+            head_dim,
+            indexer_dim,
+            kpool,
+            capacity,
+            compact,
+            keys_dtype,
+            values_dtype,
+        )
+    }
+
+    // Monta o cache a partir dos tensores KV já alocados.
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        keys: Tensor,
+        values: Tensor,
+        n_kv_heads: usize,
+        head_dim: usize,
+        indexer_dim: usize,
+        kpool: usize,
+        capacity: usize,
+        compact_indexer: bool,
+        keys_dtype: KvCacheDtype,
+        values_dtype: KvCacheDtype,
+    ) -> Result<Self, ModelError> {
         let raw_len = capacity
             .checked_mul(indexer_dim)
             .ok_or(ModelError::InvalidConfig(
@@ -100,23 +176,17 @@ impl QsaCache {
                 "tamanho das chaves QSA excede usize",
             ))?;
         Ok(Self {
-            keys: if compact {
-                Tensor::zeros_f16(kv_shape.clone())?
-            } else {
-                Tensor::zeros_f32(kv_shape.clone())?
-            },
-            values: if compact {
-                Tensor::zeros_f16(kv_shape)?
-            } else {
-                Tensor::zeros_f32(kv_shape)?
-            },
-            index_raw: IndexStorage::zeros(raw_len, compact),
-            index_pooled: IndexStorage::zeros(pooled_len, compact),
+            keys,
+            values,
+            index_raw: IndexStorage::zeros(raw_len, compact_indexer),
+            index_pooled: IndexStorage::zeros(pooled_len, compact_indexer),
             n_kv_heads,
             capacity,
             head_dim,
             indexer_dim,
             kpool,
+            keys_dtype,
+            values_dtype,
         })
     }
 
@@ -151,13 +221,20 @@ impl QsaCache {
     }
 
     /// Chaves KV `[n_kv, capacity, head_dim]`.
-    pub(super) fn keys(&self) -> &Tensor {
-        &self.keys
+    ///
+    /// F32/F16 por empréstimo; quantizado, cópia desquantizada em F32.
+    pub(super) fn keys(&self) -> Cow<'_, Tensor> {
+        read_tensor(&self.keys, self.keys_dtype)
     }
 
     /// Valores KV `[n_kv, capacity, head_dim]`.
-    pub(super) fn values(&self) -> &Tensor {
-        &self.values
+    pub(super) fn values(&self) -> Cow<'_, Tensor> {
+        read_tensor(&self.values, self.values_dtype)
+    }
+
+    /// Indica armazenamento quantizado de K ou V.
+    pub(super) fn is_quantized(&self) -> bool {
+        self.keys_dtype.is_quantized() || self.values_dtype.is_quantized()
     }
 
     /// Escreve K e V do token na posição `position` (layout `[head, dim]`).
@@ -175,6 +252,15 @@ impl QsaCache {
         }
         let capacity = self.capacity;
         let head_dim = self.head_dim;
+        if self.is_quantized() {
+            for head in 0..self.n_kv_heads {
+                let source = head * head_dim..(head + 1) * head_dim;
+                let base = (head * capacity + position) * head_dim;
+                write_row(&mut self.keys, self.keys_dtype, &keys[source.clone()], base)?;
+                write_row(&mut self.values, self.values_dtype, &values[source], base)?;
+            }
+            return Ok(());
+        }
         if self.keys.dtype() == DType::F16 {
             let key_data = self
                 .keys

@@ -23,14 +23,17 @@ Uso:
   lobster inspect <arquivo.gguf>
   lobster bench <arquivo.gguf> [--prompt N] [--gen N] [--context N] [--threads N]
                  [--backend cpu|vulkan|wgpu] [--vulkan-cache-mb N]
+                 [--batch N] [--ubatch N] [--cache-type-k T] [--cache-type-v T]
   lobster generate <arquivo.gguf> --prompt TEXTO [--max N] [--context N] [--threads N]
                    [--mmproj PROJETOR.gguf --image IMAGEM]
                    [--backend cpu|vulkan|wgpu] [--vulkan-cache-mb N]
+                   [--batch N] [--ubatch N] [--cache-type-k T] [--cache-type-v T]
                    [--temp F] [--top-k N] [--top-p F] [--min-p F]
                    [--repeat-penalty F] [--frequency-penalty F] [--presence-penalty F]
                    [--repeat-last-n N] [--seed N] [--stop TEXTO]
   lobster chat <arquivo.gguf> [--system TEXTO] [--message TEXTO] [--max N] [--context N] [--threads N]
                [--backend cpu|vulkan|wgpu] [--vulkan-cache-mb N]
+               [--batch N] [--ubatch N] [--cache-type-k T] [--cache-type-v T]
                [--temp F] [--top-k N] [--top-p F] [--min-p F]
                [--repeat-penalty F] [--frequency-penalty F] [--presence-penalty F]
                [--repeat-last-n N] [--seed N] [--stop TEXTO]
@@ -41,6 +44,10 @@ Opções:
   --backend B      Backend de execução: cpu (padrão), vulkan ou wgpu
   --threads N      Threads do backend CPU (ignorado por vulkan/wgpu)
   --vulkan-cache-mb N  Orçamento do cache de pesos Vulkan em MiB (padrão: automático)
+  --batch N        Lote lógico de prefill (-b); padrão do modelo
+  --ubatch N       Micro-lote físico de prefill (-ub); padrão do modelo
+  --cache-type-k T Tipo do KV de chaves: f32 (padrão), q8_0 ou q4_0
+  --cache-type-v T Tipo do KV de valores: f32 (padrão), q8_0 ou q4_0
 
 Comandos:
   inspect          Exibe versão, alinhamento, metadados e tensores de um arquivo GGUF

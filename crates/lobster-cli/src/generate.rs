@@ -4,7 +4,9 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use lobster_llm_gguf::GgufSet;
-use lobster_llm_runtime::{BackendKind, GenerationConfig, Runtime, SamplingParams, StopSequences};
+use lobster_llm_runtime::{
+    BackendKind, GenerationConfig, KvCacheDtype, Runtime, SamplingParams, StopSequences,
+};
 use lobster_llm_tokenizer::Tokenizer;
 
 use crate::args;
@@ -30,6 +32,14 @@ pub struct GenerateOptions {
     pub backend: BackendKind,
     /// Orçamento fixo do cache de pesos Vulkan em bytes (`None` = automático).
     pub vulkan_cache_bytes: Option<u64>,
+    /// Lote lógico de prefill (`-b`); `None` = padrão do modelo.
+    pub batch: Option<usize>,
+    /// Micro-lote físico de prefill (`-ub`); `None` = padrão do modelo.
+    pub ubatch: Option<usize>,
+    /// Tipo de armazenamento das chaves do KV cache.
+    pub cache_type_k: Option<KvCacheDtype>,
+    /// Tipo de armazenamento dos valores do KV cache.
+    pub cache_type_v: Option<KvCacheDtype>,
     /// Parâmetros de amostragem.
     pub sampling: SamplingParams,
     /// Sequências de parada opcionais.
@@ -51,6 +61,10 @@ impl GenerateOptions {
             threads,
             backend: BackendKind::Cpu,
             vulkan_cache_bytes: None,
+            batch: None,
+            ubatch: None,
+            cache_type_k: None,
+            cache_type_v: None,
             sampling: SamplingParams::default(),
             stop: Vec::new(),
         }
@@ -72,6 +86,7 @@ impl GenerateOptions {
         if self.image.is_some() && self.prompt.matches("<image>").count() != 1 {
             return Err("o prompt multimodal exige exatamente um marcador <image>".to_owned());
         }
+        args::validate_batch_sizes(self.batch, self.ubatch)?;
         self.sampling.validate().map_err(|err| err.to_string())?;
         StopSequences::new(self.stop.clone()).map_err(|err| err.to_string())?;
         Ok(())
@@ -120,6 +135,10 @@ pub fn parse(args: &[String]) -> Result<GenerateOptions, String> {
             "--vulkan-cache-mb" => {
                 options.vulkan_cache_bytes = args::parse_vulkan_cache_mb(flag, value)?
             }
+            "--batch" => options.batch = Some(args::parse_usize(flag, value)?),
+            "--ubatch" => options.ubatch = Some(args::parse_usize(flag, value)?),
+            "--cache-type-k" => options.cache_type_k = Some(args::parse_kv_dtype(flag, value)?),
+            "--cache-type-v" => options.cache_type_v = Some(args::parse_kv_dtype(flag, value)?),
             "--stop" => options.stop.push(
                 value
                     .cloned()
@@ -146,13 +165,20 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     options.validate()?;
     let set = GgufSet::open(&options.path).map_err(|err| err.to_string())?;
     let tokenizer = Tokenizer::from_gguf(set.primary()).map_err(|err| err.to_string())?;
-    let runtime = Runtime::from_gguf_set_with_backend_and_cache_budget(
+    let mut runtime = Runtime::from_gguf_set_with_backend_and_cache_budget(
         &set,
         options.backend,
         options.threads,
         options.vulkan_cache_bytes,
     )
     .map_err(|err| err.to_string())?;
+    args::apply_batch_and_kv(
+        &mut runtime,
+        options.batch,
+        options.ubatch,
+        options.cache_type_k,
+        options.cache_type_v,
+    )?;
 
     let vision = crate::generate_vision::VisionPrompt::prepare(options, &tokenizer)?;
     let prompt_ids = if let Some(vision) = &vision {

@@ -4,7 +4,9 @@ use lobster_core_backend::Backend;
 use lobster_core_tensor::Tensor;
 use lobster_llm_gguf::{GgufFile, GgufSet};
 use lobster_llm_models::qwen4::{Qwen4Cache, Qwen4Model};
-use lobster_llm_models::{Gemma4Cache, Gemma4Model, KvCache, LlamaConfig, LlamaModel, ModelError};
+use lobster_llm_models::{
+    Gemma4Cache, Gemma4Model, KvCache, KvCacheDtype, LlamaConfig, LlamaModel, ModelError,
+};
 
 pub(crate) enum Model {
     Llama(Box<LlamaModel>),
@@ -58,6 +60,24 @@ impl Model {
         }
     }
 
+    /// Tokens por chunk de prefill (micro-lote físico) da arquitetura.
+    pub(crate) fn prefill_chunk(&self) -> usize {
+        match self {
+            Self::Llama(model) => model.prefill_chunk(),
+            Self::Gemma4(model) => model.prefill_chunk(),
+            Self::Qwen4(model) => model.prefill_chunk(),
+        }
+    }
+
+    /// Define o tamanho do chunk de prefill (micro-lote físico, `-ub`).
+    pub(crate) fn set_prefill_chunk(&mut self, chunk: usize) -> Result<(), ModelError> {
+        match self {
+            Self::Llama(model) => model.set_prefill_chunk(chunk),
+            Self::Gemma4(model) => model.set_prefill_chunk(chunk),
+            Self::Qwen4(model) => model.set_prefill_chunk(chunk),
+        }
+    }
+
     pub(crate) fn new_cache(&self, capacity: usize) -> Result<Cache, ModelError> {
         match self {
             Self::Llama(model) => Ok(Cache::Llama(Box::new(model.new_cache(capacity)?))),
@@ -65,6 +85,33 @@ impl Model {
             Self::Qwen4(model) => Ok(Cache::Qwen4(Box::new(Qwen4Cache::new(
                 model.config(),
                 capacity,
+            )?))),
+        }
+    }
+
+    /// Cria o cache da arquitetura com os tipos de KV informados.
+    pub(crate) fn new_cache_with_dtypes(
+        &self,
+        capacity: usize,
+        keys_dtype: KvCacheDtype,
+        values_dtype: KvCacheDtype,
+    ) -> Result<Cache, ModelError> {
+        match self {
+            Self::Llama(model) => Ok(Cache::Llama(Box::new(model.new_cache_with_dtypes(
+                capacity,
+                keys_dtype,
+                values_dtype,
+            )?))),
+            Self::Gemma4(model) => Ok(Cache::Gemma4(Box::new(model.new_cache_with_dtypes(
+                capacity,
+                keys_dtype,
+                values_dtype,
+            )?))),
+            Self::Qwen4(model) => Ok(Cache::Qwen4(Box::new(Qwen4Cache::new_with_dtypes(
+                model.config(),
+                capacity,
+                keys_dtype,
+                values_dtype,
             )?))),
         }
     }

@@ -1,6 +1,6 @@
 //! Helpers compartilhados de parsing de opções numéricas e de amostragem.
 
-use lobster_llm_runtime::{BackendKind, SamplingParams};
+use lobster_llm_runtime::{BackendKind, KvCacheDtype, Runtime, SamplingParams};
 
 /// Lê o backend concreto da opção atual (`cpu`, `vulkan` ou `wgpu`).
 pub(crate) fn parse_backend(flag: &str, value: Option<&String>) -> Result<BackendKind, String> {
@@ -49,6 +49,57 @@ pub(crate) fn parse_vulkan_cache_mb(
         .checked_mul(1 << 20)
         .ok_or_else(|| format!("{flag}: valor grande demais"))?;
     Ok(Some(bytes))
+}
+
+/// Lê o tipo de armazenamento do KV cache (`f32`, `q8_0` ou `q4_0`).
+pub(crate) fn parse_kv_dtype(flag: &str, value: Option<&String>) -> Result<KvCacheDtype, String> {
+    let value = value.ok_or_else(|| format!("{flag} exige f32, q8_0 ou q4_0"))?;
+    KvCacheDtype::parse(value).map_err(|err| format!("valor inválido para {flag}: {err}"))
+}
+
+/// Valida tamanhos de lote opcionais antes de abrir o modelo.
+///
+/// Rejeita zero e lote lógico menor que o micro-lote, como o llama.cpp.
+pub(crate) fn validate_batch_sizes(
+    batch: Option<usize>,
+    ubatch: Option<usize>,
+) -> Result<(), String> {
+    if batch == Some(0) {
+        return Err("--batch precisa ser maior que zero".to_owned());
+    }
+    if ubatch == Some(0) {
+        return Err("--ubatch precisa ser maior que zero".to_owned());
+    }
+    if let (Some(batch), Some(ubatch)) = (batch, ubatch)
+        && batch < ubatch
+    {
+        return Err("--batch precisa ser maior ou igual a --ubatch".to_owned());
+    }
+    Ok(())
+}
+
+/// Aplica lote (`-b`/`-ub`) e tipos de KV ao runtime recém-aberto.
+///
+/// Deve ser chamado antes de criar sessões; opções ausentes mantêm os
+/// padrões do modelo/runtime.
+pub(crate) fn apply_batch_and_kv(
+    runtime: &mut Runtime,
+    batch: Option<usize>,
+    ubatch: Option<usize>,
+    cache_type_k: Option<KvCacheDtype>,
+    cache_type_v: Option<KvCacheDtype>,
+) -> Result<(), String> {
+    if batch.is_some() || ubatch.is_some() {
+        runtime
+            .set_batch_sizes(batch, ubatch)
+            .map_err(|err| err.to_string())?;
+    }
+    if cache_type_k.is_some() || cache_type_v.is_some() {
+        runtime
+            .set_kv_cache_dtypes(cache_type_k, cache_type_v)
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
 }
 
 /// Aplica uma opção de amostragem reconhecida em `sampling`.

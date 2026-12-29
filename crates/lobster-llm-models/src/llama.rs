@@ -19,6 +19,10 @@ use crate::workspace::Workspace;
 pub struct LlamaModel {
     pub(crate) config: LlamaConfig,
     pub(crate) weights: LlamaWeights,
+    /// Tokens por lote de prefill (micro-lote físico); padrão
+    /// [`PREFILL_CHUNK`]. Configurável via `set_prefill_chunk`
+    /// (equivalente ao `-ub` do llama.cpp).
+    pub(crate) prefill_chunk: usize,
 }
 
 impl std::fmt::Debug for LlamaModel {
@@ -42,7 +46,32 @@ impl LlamaModel {
             return Err(ModelError::InvalidConfig("use Gemma4Model para Gemma 4"));
         }
         let weights = LlamaWeights::load(gguf, &config)?;
-        Ok(Self { config, weights })
+        Ok(Self {
+            config,
+            weights,
+            prefill_chunk: PREFILL_CHUNK,
+        })
+    }
+
+    /// Tokens por lote de prefill atualmente configurados.
+    #[must_use]
+    pub fn prefill_chunk(&self) -> usize {
+        self.prefill_chunk
+    }
+
+    /// Define o tamanho do lote de prefill (micro-lote físico, `-ub`).
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro se `chunk` for zero.
+    pub fn set_prefill_chunk(&mut self, chunk: usize) -> Result<(), ModelError> {
+        if chunk == 0 {
+            return Err(ModelError::InvalidConfig(
+                "tamanho do lote de prefill deve ser maior que zero",
+            ));
+        }
+        self.prefill_chunk = chunk;
+        Ok(())
     }
 
     /// Configuração do modelo.
@@ -118,10 +147,25 @@ impl LlamaModel {
         KvCache::new(&self.config, capacity)
     }
 
+    /// Cria um KV cache com tipos de armazenamento independentes para K e V.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro se a capacidade for zero ou se um formato quantizado
+    /// não couber no `head_dim`.
+    pub fn new_cache_with_dtypes(
+        &self,
+        capacity: usize,
+        keys_dtype: crate::KvCacheDtype,
+        values_dtype: crate::KvCacheDtype,
+    ) -> Result<KvCache, ModelError> {
+        KvCache::new_with_dtypes(&self.config, capacity, keys_dtype, values_dtype)
+    }
+
     /// Executa o forward dos tokens informados e escreve os logits do último token.
     ///
     /// Um único token usa o caminho de decodificação; prompts com vários tokens
-    /// são processados em lotes de até [`PREFILL_CHUNK`] tokens (prefill em
+    /// são processados em lotes de até `self.prefill_chunk` tokens (prefill em
     /// lote, com atenção causal) a partir de `cache.len()`. O cache é avançado
     /// ao final de cada lote. A saída `logits` deve ter forma `[n_vocab]`.
     ///
@@ -197,7 +241,7 @@ impl LlamaModel {
             result?;
             return Ok(());
         }
-        for chunk in tokens.chunks(PREFILL_CHUNK) {
+        for chunk in tokens.chunks(self.prefill_chunk) {
             if !crate::device_forward::forward_batch_plan(
                 self,
                 backend,
@@ -292,10 +336,12 @@ impl LlamaModel {
             cache.write(index, position, &ws.k, &ws.v)?;
 
             ws.attn_out.reshape(Shape::new(q_dims.to_vec()))?;
+            let layer_keys = cache.keys(index);
+            let layer_values = cache.values(index);
             backend.attention(
                 &ws.q,
-                cache.keys(index),
-                cache.values(index),
+                &layer_keys,
+                &layer_values,
                 position + 1,
                 scale,
                 &mut ws.attn_out,

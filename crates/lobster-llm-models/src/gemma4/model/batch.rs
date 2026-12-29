@@ -281,10 +281,12 @@ impl Gemma4Model {
             let attn_t = scratch.attn.get(active, q_dim)?;
             attn_t.reshape(Shape::new(vec![active, s.n_heads, dim]))?;
             let window = spec.local.then_some(c.window);
+            let layer_keys = cache.keys(spec.kv_source)?;
+            let layer_values = cache.values(spec.kv_source)?;
             backend.attention_batch_windowed(
                 q_t,
-                cache.keys(spec.kv_source)?,
-                cache.values(spec.kv_source)?,
+                &layer_keys,
+                &layer_values,
                 active_start,
                 window,
                 1.0,

@@ -21,6 +21,14 @@ pub(crate) enum QuantizedData {
 }
 
 impl QuantizedData {
+    /// Fatia mutável dos bytes próprios; fontes compartilhadas são imutáveis.
+    pub(crate) fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
+        match self {
+            Self::Owned(data) => Some(data),
+            Self::Shared { .. } => None,
+        }
+    }
+
     /// Fatia efetiva de bytes de blocos.
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {

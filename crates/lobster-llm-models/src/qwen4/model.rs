@@ -20,6 +20,9 @@ pub struct Qwen4Model {
     pub(super) weights: Qwen4Weights,
     /// Resumo no formato comum, usado por runtime, CLI e servidor.
     summary: LlamaConfig,
+    /// Tokens por chunk de prefill (micro-lote físico, `-ub`); inicializado
+    /// de `LOBSTER_QWEN4_PREFILL_CHUNK` ou do padrão, reconfigurável via setter.
+    pub(super) prefill_chunk: usize,
 }
 
 impl std::fmt::Debug for Qwen4Model {
@@ -45,6 +48,7 @@ impl Qwen4Model {
             config,
             weights,
             summary,
+            prefill_chunk: super::prefill::prefill_chunk(),
         })
     }
 
@@ -52,6 +56,27 @@ impl Qwen4Model {
     #[must_use]
     pub fn config(&self) -> &Qwen4Config {
         &self.config
+    }
+
+    /// Tokens por chunk de prefill atualmente configurados.
+    #[must_use]
+    pub fn prefill_chunk(&self) -> usize {
+        self.prefill_chunk
+    }
+
+    /// Define o tamanho do chunk de prefill (micro-lote físico, `-ub`).
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro se `chunk` for zero.
+    pub fn set_prefill_chunk(&mut self, chunk: usize) -> Result<(), ModelError> {
+        if chunk == 0 {
+            return Err(ModelError::InvalidConfig(
+                "tamanho do lote de prefill deve ser maior que zero",
+            ));
+        }
+        self.prefill_chunk = chunk;
+        Ok(())
     }
 
     /// Indica se o bloco MTP (`nextn`) foi carregado.

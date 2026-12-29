@@ -171,7 +171,7 @@ impl Qwen4Model {
             .checked_add(tokens.len())
             .filter(|&end| end <= capacity)
             .ok_or(ModelError::ContextLengthExceeded { capacity })?;
-        let chunk = super::prefill::prefill_chunk();
+        let chunk = self.prefill_chunk;
         let n_embd = self.config().n_embd;
         let mut outputs = Vec::with_capacity(tokens.len() * n_embd);
         let mut residuals = if collect_h_nextn {

@@ -93,10 +93,12 @@ impl LlamaModel {
 
             ws.attn_out
                 .reshape(Shape::new(vec![batch, config.n_heads, head_dim]))?;
+            let layer_keys = cache.keys(index);
+            let layer_values = cache.values(index);
             backend.attention_batch(
                 &ws.q,
-                cache.keys(index),
-                cache.values(index),
+                &layer_keys,
+                &layer_values,
                 start_position,
                 scale,
                 &mut ws.attn_out,

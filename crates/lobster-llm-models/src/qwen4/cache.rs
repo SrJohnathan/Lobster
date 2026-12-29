@@ -70,6 +70,30 @@ impl Qwen4Cache {
     /// as lineares recebem histórico da conv e estado delta net zerados.
     /// Erros: capacidade zero, dimensões inválidas ou alocação falha.
     pub fn new(config: &Qwen4Config, capacity: usize) -> Result<Self, ModelError> {
+        Self::build(config, capacity, None)
+    }
+
+    /// Como [`new`](Self::new), com KV quantizado por tensor (K e V).
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro adicional se um formato quantizado não couber no
+    /// `head_dim`.
+    pub fn new_with_dtypes(
+        config: &Qwen4Config,
+        capacity: usize,
+        keys_dtype: crate::KvCacheDtype,
+        values_dtype: crate::KvCacheDtype,
+    ) -> Result<Self, ModelError> {
+        Self::build(config, capacity, Some((keys_dtype, values_dtype)))
+    }
+
+    // Construção comum; `dtypes` ativos trocam o construtor das camadas QSA.
+    fn build(
+        config: &Qwen4Config,
+        capacity: usize,
+        dtypes: Option<(crate::KvCacheDtype, crate::KvCacheDtype)>,
+    ) -> Result<Self, ModelError> {
         if capacity == 0 {
             return Err(ModelError::InvalidConfig(
                 "capacidade do cache deve ser maior que zero",
@@ -127,13 +151,25 @@ impl Qwen4Cache {
                     ssm.state_size,
                 )?));
             } else {
-                layers.push(Some(QsaCache::new(
-                    config.n_kv_heads,
-                    config.head_dim,
-                    config.indexer_key_length,
-                    config.compress_ratio,
-                    capacity,
-                )?));
+                let qsa = match dtypes {
+                    None => QsaCache::new(
+                        config.n_kv_heads,
+                        config.head_dim,
+                        config.indexer_key_length,
+                        config.compress_ratio,
+                        capacity,
+                    )?,
+                    Some((keys_dtype, values_dtype)) => QsaCache::new_with_dtypes(
+                        config.n_kv_heads,
+                        config.head_dim,
+                        config.indexer_key_length,
+                        config.compress_ratio,
+                        capacity,
+                        keys_dtype,
+                        values_dtype,
+                    )?,
+                };
+                layers.push(Some(qsa));
                 deltas.push(None);
             }
         }

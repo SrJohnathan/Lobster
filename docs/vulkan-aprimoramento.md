@@ -285,7 +285,8 @@ benchmark como régua.
 
 Registradas a partir da comparação com um `llama-server` real do Qwen4
 35B-A3B (`-b 2048 -ub 512`, `--cache-type-k/-v q4_0`). Não são pré-requisito
-dos portões acima, mas sem elas o Lobster não reproduz essa configuração:
+dos portões acima, mas sem elas o Lobster não reproduzia essa configuração.
+**Implementadas em 29/12/2026** (resumo nos itens):
 
 1. **Tamanho de lote configurável (`-b`/`-ub`).** Hoje o chunk de prefill é
    fixo ou só por variável de ambiente, por arquitetura, sem flags no CLI
@@ -300,6 +301,14 @@ dos portões acima, mas sem elas o Lobster não reproduz essa configuração:
    itens 1–2 (GEMM multi-token e atenção em lote): o micro-lote maior só
    vale se o kernel de lote continuar mais rápido nessa escala (o grupo de
    8 tokens foi rejeitado por medição — ver item 4 da Fase 1).
+   *Status:* implementado. Campo `prefill_chunk` por modelo (padrões atuais
+   preservados: Llama 64, Gemma 4/Qwen4 via env na carga) com
+   `set_prefill_chunk`; `Runtime::set_batch_sizes(logical, physical)`
+   valida `logical >= physical` e aplica o físico. Flags `--batch`/`--ubatch`
+   em `lobster chat|generate|bench` e no `lobster-server`. Semântica: o
+   lote lógico é validado/armazenado; o chunk efetivo de processamento é o
+   micro-lote físico (numa sessão sequencial não há outro consumidor para o
+   lote lógico).
 2. **Tipo do KV cache (`--cache-type-k`/`--cache-type-v`).** Hoje todo KV
    cache é F32: `KvCache` do Llama (`lobster-llm-models/src/kv_cache.rs`,
    com "KV cache deve ser F32" nas escritas), caches do Gemma 4/Qwen4 e os
@@ -311,6 +320,18 @@ dos portões acima, mas sem elas o Lobster não reproduz essa configuração:
    mantendo F32 como padrão até haver medição de paridade/perda. Relaciona-se
    à Fase 2, item 1 (KV persistente no dispositivo) e é pré-requisito
    prático para a Fase 3 em contexto longo.
+   *Status:* implementado para `f32|q8_0|q4_0` independentes por K/V
+   (`KvCacheDtype` em `lobster-llm-models`, flags `--cache-type-k/-v` no CLI
+   e no servidor, `Runtime::set_kv_cache_dtypes`). Abrange `KvCache`
+   (Llama), `Gemma4Cache` e `QsaCache` (Qwen4): escrita quantiza por linha
+   de cabeça, leitura desquantiza só o prefixo válido para F32 (marca
+   d'água de escrita). No plano Vulkan/WGPU o armazenamento host quantizado
+   é passado ao `attach_kv_cache` sem desquantizar; o primeiro upload
+   desquantiza e os buffers de dispositivo permanecem F32 (economia de
+   VRAM no dispositivo fica como evolução futura, junto do KV persistente
+   da Fase 2). Saída greedy idêntica a F32 nos testes manuais CPU/Vulkan
+   com o TinyLlama; decode Vulkan com q4_0 equivalente ao F32 dentro da
+   variância de clocks da sessão.
 
 ## Decisões e riscos
 

@@ -65,11 +65,13 @@ pub(crate) fn forward_token_plan(
     let mut kv_outputs = Vec::with_capacity(n_layers);
     let cache_id = cache.device_id();
     for layer_index in 0..n_layers {
+        // Tensor como armazenado (quantizado ou F32): o attach só lê do
+        // host na primeira criação do buffer; em reuso não desquantiza.
         let (keys, values) = plan.attach_kv_cache(
             cache_id,
             layer_index,
-            cache.keys(layer_index),
-            cache.values(layer_index),
+            cache.keys_storage(layer_index),
+            cache.values_storage(layer_index),
             position,
         )?;
         let k = alloc_f32(&mut *plan, &[kv_len])?;
@@ -182,8 +184,8 @@ pub(crate) fn forward_batch_plan(
         let (keys, values) = plan.attach_kv_cache(
             cache_id,
             layer_index,
-            cache.keys(layer_index),
-            cache.values(layer_index),
+            cache.keys_storage(layer_index),
+            cache.values_storage(layer_index),
             start_position,
         )?;
         let k = alloc_f32(&mut *plan, &[batch, kv_dim])?;

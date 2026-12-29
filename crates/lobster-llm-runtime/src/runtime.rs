@@ -5,7 +5,7 @@ use std::path::Path;
 use lobster_core_backend::Backend;
 use lobster_core_tensor::{Shape, Tensor};
 use lobster_llm_gguf::{GgufFile, GgufSet};
-use lobster_llm_models::{Architecture, LlamaConfig, ModelError};
+use lobster_llm_models::{Architecture, KvCacheDtype, LlamaConfig, ModelError};
 use lobster_llm_vision::{Gemma4Vision, LlavaVision};
 
 use crate::backend::{BackendKind, create_backend};
@@ -25,6 +25,11 @@ pub struct Runtime {
     model: Model,
     backend: Box<dyn Backend>,
     backend_kind: BackendKind,
+    /// Lote lógico configurado (`-b`); o chunk físico efetivo mora no modelo.
+    batch_logical: Option<usize>,
+    /// Tipos de armazenamento do KV das sessões criadas a partir daqui.
+    kv_keys_dtype: KvCacheDtype,
+    kv_values_dtype: KvCacheDtype,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -217,6 +222,9 @@ impl Runtime {
             model,
             backend: selected,
             backend_kind: backend,
+            batch_logical: None,
+            kv_keys_dtype: KvCacheDtype::F32,
+            kv_values_dtype: KvCacheDtype::F32,
         })
     }
 
@@ -232,13 +240,92 @@ impl Runtime {
         self.backend_kind
     }
 
+    /// Tokens por chunk de prefill (micro-lote físico, `-ub`) em vigor.
+    #[must_use]
+    pub fn prefill_chunk(&self) -> usize {
+        self.model.prefill_chunk()
+    }
+
+    /// Lote lógico configurado (`-b`), quando informado via
+    /// [`set_batch_sizes`](Self::set_batch_sizes).
+    #[must_use]
+    pub fn batch_logical(&self) -> Option<usize> {
+        self.batch_logical
+    }
+
+    /// Configura os tamanhos de lote (equivalente a `-b`/`-ub` do llama.cpp).
+    ///
+    /// `physical` é o micro-lote efetivamente processado por passo de
+    /// prefill; `logical` é validado como teto (`>= physical`). Campos
+    /// `None` mantêm o valor atual (o físico começa no padrão do modelo).
+    /// Deve ser chamado antes de criar sessões com
+    /// [`new_session`](Self::new_session) para valer desde o primeiro token.
+    ///
+    /// Retorna o tamanho físico efetivo.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro se o lote físico for zero ou menor que o lógico pedido.
+    pub fn set_batch_sizes(
+        &mut self,
+        logical: Option<usize>,
+        physical: Option<usize>,
+    ) -> Result<usize, RuntimeError> {
+        let physical = physical.unwrap_or(self.model.prefill_chunk());
+        let logical = logical.unwrap_or(physical);
+        if logical < physical {
+            return Err(ModelError::InvalidConfig(
+                "lote lógico (-b) deve ser maior ou igual ao micro-lote (-ub)",
+            )
+            .into());
+        }
+        self.model.set_prefill_chunk(physical)?;
+        self.batch_logical = Some(logical);
+        Ok(physical)
+    }
+
+    /// Define os tipos de armazenamento do KV cache de sessões futuras
+    /// (equivalente a `--cache-type-k`/`--cache-type-v`). Campos `None`
+    /// mantêm o tipo atual; sessões já criadas não são afetadas.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro se um formato quantizado não couber no `head_dim`.
+    pub fn set_kv_cache_dtypes(
+        &mut self,
+        keys: Option<KvCacheDtype>,
+        values: Option<KvCacheDtype>,
+    ) -> Result<(), RuntimeError> {
+        let head_dim = self.model.config().head_dim;
+        if let Some(dtype) = keys {
+            dtype.validate_head_dim(head_dim)?;
+            self.kv_keys_dtype = dtype;
+        }
+        if let Some(dtype) = values {
+            dtype.validate_head_dim(head_dim)?;
+            self.kv_values_dtype = dtype;
+        }
+        Ok(())
+    }
+
+    /// Tipos de KV configurados para as próximas sessões.
+    #[must_use]
+    pub fn kv_cache_dtypes(&self) -> (KvCacheDtype, KvCacheDtype) {
+        (self.kv_keys_dtype, self.kv_values_dtype)
+    }
+
     /// Cria uma sessão vazia com KV cache de capacidade `capacity`.
+    ///
+    /// O cache usa os tipos definidos por
+    /// [`set_kv_cache_dtypes`](Self::set_kv_cache_dtypes) (F32 por padrão).
     ///
     /// # Errors
     ///
     /// Retorna erro se a capacidade for zero ou se a alocação falhar.
     pub fn new_session(&self, capacity: usize) -> Result<Session, RuntimeError> {
-        let cache = self.model.new_cache(capacity)?;
+        let cache =
+            self.model
+                .new_cache_with_dtypes(capacity, self.kv_keys_dtype, self.kv_values_dtype)?;
         let logits = Tensor::zeros_f32(Shape::new(vec![self.model.config().n_vocab]))?;
         Ok(Session { cache, logits })
     }

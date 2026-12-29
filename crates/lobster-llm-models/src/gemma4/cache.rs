@@ -6,9 +6,12 @@
 //! do backend, então a atenção do Gemma 4 usa o kernel AVX2/paralelo sem
 //! copiar o cache.
 
+use std::borrow::Cow;
+
 use lobster_core_tensor::{Shape, Tensor};
 
 use crate::ModelError;
+use crate::kv_cache::{KvCacheDtype, read_tensor_valid, write_row};
 
 use super::model::TokenScratch;
 use super::{Gemma4Config, LayerConfig};
@@ -23,17 +26,36 @@ struct LayerCache {
 pub struct Gemma4Cache {
     layers: Vec<Option<LayerCache>>,
     len: usize,
+    /// Maior posição já escrita + 1; limita a desquantização na leitura
+    /// (a escrita do lote corrente precede a atenção, antes do commit).
+    written: usize,
     capacity: usize,
     dimensions: Vec<LayerConfig>,
     heads: (usize, usize),
+    keys_dtype: KvCacheDtype,
+    values_dtype: KvCacheDtype,
     scratch: Option<TokenScratch>,
 }
 
 impl Gemma4Cache {
     // Só camadas com KV próprio recebem tensores; as demais apontam para a origem.
     pub(super) fn new(config: &Gemma4Config, capacity: usize) -> Result<Self, ModelError> {
+        Self::new_with_dtypes(config, capacity, KvCacheDtype::F32, KvCacheDtype::F32)
+    }
+
+    // Como `new`, com tipos de armazenamento independentes para K e V.
+    pub(super) fn new_with_dtypes(
+        config: &Gemma4Config,
+        capacity: usize,
+        keys_dtype: KvCacheDtype,
+        values_dtype: KvCacheDtype,
+    ) -> Result<Self, ModelError> {
         if capacity == 0 {
             return Err(ModelError::InvalidConfig("capacidade KV deve ser positiva"));
+        }
+        for layer in &config.layers {
+            keys_dtype.validate_head_dim(layer.head_dim)?;
+            values_dtype.validate_head_dim(layer.head_dim)?;
         }
         let n_kv = config.summary.n_kv_heads;
         let mut layers = Vec::with_capacity(config.layers.len());
@@ -41,8 +63,8 @@ impl Gemma4Cache {
             if layer.kv_source == index {
                 let shape = Shape::new(vec![n_kv, capacity, layer.head_dim]);
                 layers.push(Some(LayerCache {
-                    keys: Tensor::zeros_f32(shape.clone())?,
-                    values: Tensor::zeros_f32(shape)?,
+                    keys: keys_dtype.alloc_zeros(shape.clone())?,
+                    values: values_dtype.alloc_zeros(shape)?,
                 }));
             } else {
                 layers.push(None);
@@ -51,9 +73,12 @@ impl Gemma4Cache {
         Ok(Self {
             layers,
             len: 0,
+            written: 0,
             capacity,
             dimensions: config.layers.clone(),
             heads: (config.summary.n_heads, config.summary.n_kv_heads),
+            keys_dtype,
+            values_dtype,
             scratch: None,
         })
     }
@@ -79,6 +104,7 @@ impl Gemma4Cache {
     /// Descarta as entradas da sequência atual.
     pub fn reset(&mut self) {
         self.len = 0;
+        self.written = 0;
     }
 
     // Verifica a geometria antes de reutilizar o cache.
@@ -112,21 +138,33 @@ impl Gemma4Cache {
     }
 
     /// Chaves da camada `source` (que produz KV), forma `[n_kv, capacity, head_dim]`.
-    pub(super) fn keys(&self, source: usize) -> Result<&Tensor, ModelError> {
-        self.layers
+    ///
+    /// F32 por empréstimo; quantizado, cópia desquantizada em F32.
+    pub(super) fn keys(&self, source: usize) -> Result<Cow<'_, Tensor>, ModelError> {
+        let layer = self
+            .layers
             .get(source)
             .and_then(Option::as_ref)
-            .map(|layer| &layer.keys)
-            .ok_or(ModelError::InvalidConfig("camada KV sem chaves"))
+            .ok_or(ModelError::InvalidConfig("camada KV sem chaves"))?;
+        Ok(read_tensor_valid(
+            &layer.keys,
+            self.keys_dtype,
+            self.written.max(self.len),
+        ))
     }
 
     /// Valores da camada `source` (que produz KV), forma `[n_kv, capacity, head_dim]`.
-    pub(super) fn values(&self, source: usize) -> Result<&Tensor, ModelError> {
-        self.layers
+    pub(super) fn values(&self, source: usize) -> Result<Cow<'_, Tensor>, ModelError> {
+        let layer = self
+            .layers
             .get(source)
             .and_then(Option::as_ref)
-            .map(|layer| &layer.values)
-            .ok_or(ModelError::InvalidConfig("camada KV sem valores"))
+            .ok_or(ModelError::InvalidConfig("camada KV sem valores"))?;
+        Ok(read_tensor_valid(
+            &layer.values,
+            self.values_dtype,
+            self.written.max(self.len),
+        ))
     }
 
     /// Escreve as chaves e valores de um token na posição `position`.
@@ -145,23 +183,19 @@ impl Gemma4Cache {
         if position >= self.capacity {
             return Err(ModelError::InvalidConfig("posição KV fora da capacidade"));
         }
+        self.written = self.written.max(position + 1);
         let capacity = self.capacity;
-        let entry = self.layers.get_mut(layer).and_then(Option::as_mut).ok_or(
-            ModelError::InvalidConfig("camada KV compartilhada não escreve"),
-        )?;
-        let key_data = entry
-            .keys
-            .as_f32_mut()
-            .ok_or(ModelError::InvalidConfig("cache KV deve ser F32"))?;
-        let value_data = entry
-            .values
-            .as_f32_mut()
-            .ok_or(ModelError::InvalidConfig("cache KV deve ser F32"))?;
         for head in 0..n_kv {
             let source = head * head_dim..(head + 1) * head_dim;
             let base = (head * capacity + position) * head_dim;
-            key_data[base..base + head_dim].copy_from_slice(&keys[source.clone()]);
-            value_data[base..base + head_dim].copy_from_slice(&values[source]);
+            // Borrows sequenciais por tensor (chaves, depois valores).
+            let keys_dtype = self.keys_dtype;
+            let values_dtype = self.values_dtype;
+            let entry = self.layers.get_mut(layer).and_then(Option::as_mut).ok_or(
+                ModelError::InvalidConfig("camada KV compartilhada não escreve"),
+            )?;
+            write_row(&mut entry.keys, keys_dtype, &keys[source.clone()], base)?;
+            write_row(&mut entry.values, values_dtype, &values[source], base)?;
         }
         Ok(())
     }
