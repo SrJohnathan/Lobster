@@ -209,7 +209,20 @@ motivos estão nos gargalos 3 e 4 abaixo.
    estável; restam ocupação do kernel multi-token, overhead de host entre
    tokens e a estratégia para linhas estreitas (attn_k/v com 256 colunas
    usam 8 das 32 threads por workgroup).
-   *Tentativas medidas e rejeitadas (29/12/2026):* grupo de 8 tokens no
+   *Multi-token com workgroup de 32 threads (29/12/2026):* mantido.
+   `mat_group_multi32` (mesmo kernel do grupo de 4, `@workgroup_size(32)`,
+   passo 32 e redução de 5 níveis) ficou ~19% mais rápido por despacho no
+   prefill p128 (~1500 µs vs ~1850 µs do de 64 threads; o kernel é bound por
+   latência e o passo menor expõe mais cargas independentes por thread).
+   Régua intercalada após a troca (mediana, 5 rodadas): prefill p16 ~320,
+   p128 ~353, decode ctx64 ~164, ctx128 ~176 tok/s — melhor sessão da série,
+   ainda sem bater de forma estável as metas (p128 ≥ 370, decode ≥ 200).
+   O `mat_group_multi` de 64 threads permanece como variante reserva.
+   *Tentativas medidas e rejeitadas (29/12/2026):* dual-row no multi-token
+   (2 linhas por workgroup nos modos grupo/add, entrada compartilhada)
+   piorou o prefill em A/B na mesma sessão (~2086 vs ~1801 µs/despacho),
+   pelo mesmo motivo do grupo de 8: menos paralelismo para esconder
+   latência. Grupo de 8 tokens no
    multi-token (`mat_group_multi8`, metade das leituras de peso) ficou
    ~2,2× mais lento no prefill p128 (4405 µs vs ~1936 µs por despacho):
    menos workgroups para esconder latência e maior pressão de registradores

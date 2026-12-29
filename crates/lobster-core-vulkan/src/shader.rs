@@ -29,11 +29,12 @@ pub(crate) enum ShaderKind {
     MatGroup,
     MatGroupMulti,
     RopePair,
+    MatGroupMulti32,
 }
 
 impl ShaderKind {
     /// Quantidade total de pipelines compilados na criação do backend.
-    pub(crate) const COUNT: usize = 21;
+    pub(crate) const COUNT: usize = 22;
 
     /// Quantidade de operandos por despacho (bindings 1..=8); o binding 0 é
     /// sempre o bloco de parâmetros.
@@ -65,6 +66,7 @@ impl ShaderKind {
         Self::MatGroup,
         Self::MatGroupMulti,
         Self::RopePair,
+        Self::MatGroupMulti32,
     ];
 
     /// Índice estável no array de pipelines e de módulos SPIR-V.
@@ -91,6 +93,7 @@ impl ShaderKind {
             Self::MatGroup => 18,
             Self::MatGroupMulti => 19,
             Self::RopePair => 20,
+            Self::MatGroupMulti32 => 21,
         }
     }
 
@@ -118,6 +121,7 @@ impl ShaderKind {
             Self::MatGroup => "mat_group",
             Self::MatGroupMulti => "mat_group_multi",
             Self::RopePair => "rope_pair",
+            Self::MatGroupMulti32 => "mat_group_multi32",
         }
     }
 
@@ -153,7 +157,9 @@ impl ShaderKind {
             // nos slots 4..6. O residual só é lido no modo epílogo, mas a
             // máscara conservadora pode custar uma barreira extra quando o
             // slot aponta para o buffer fictício compartilhado.
-            Self::MatGroup | Self::MatGroupMulti => (0b1000_1111, 0b0111_0000),
+            Self::MatGroup | Self::MatGroupMulti | Self::MatGroupMulti32 => {
+                (0b1000_1111, 0b0111_0000)
+            }
             // Ambos os tensores são rotacionados no lugar (slots 0 e 1).
             Self::RopePair => (0b0011, 0b0011),
         }

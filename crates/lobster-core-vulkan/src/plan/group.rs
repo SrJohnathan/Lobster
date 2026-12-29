@@ -199,7 +199,7 @@ pub(super) fn fused(
         sizes[7] = plan.tensor(residual, op)?.size;
     }
     let shader = if multi {
-        ShaderKind::MatGroupMulti
+        ShaderKind::MatGroupMulti32
     } else {
         ShaderKind::MatGroup
     };
