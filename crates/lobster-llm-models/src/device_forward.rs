@@ -57,11 +57,8 @@ pub(crate) fn forward_token_plan(
 
     let mut x = alloc_f32(&mut *plan, &[config.n_embd])?;
     let mut norm = alloc_f32(&mut *plan, &[config.n_embd])?;
-    let projected = alloc_f32(&mut *plan, &[config.n_embd])?;
     let q = alloc_f32(&mut *plan, &[q_len])?;
     let attn_out = alloc_f32(&mut *plan, &[q_len])?;
-    let gate = alloc_f32(&mut *plan, &[config.n_ffn])?;
-    let up = alloc_f32(&mut *plan, &[config.n_ffn])?;
     let ffn = alloc_f32(&mut *plan, &[config.n_ffn])?;
 
     let mut kv_caches = Vec::with_capacity(n_layers);
@@ -84,10 +81,11 @@ pub(crate) fn forward_token_plan(
     plan.embedding(&model.weights.token_embd, token, x)?;
     for (layer_index, layer) in model.weights.layers.iter().enumerate() {
         plan.rms_norm(x, &layer.attn_norm, config.rms_epsilon, norm)?;
-        plan.mat_vec(&layer.attn_q, norm, q)?;
         let (k, v) = kv_outputs[layer_index];
-        plan.mat_vec(&layer.attn_k, norm, k)?;
-        plan.mat_vec(&layer.attn_v, norm, v)?;
+        plan.mat_vec_group(
+            norm,
+            &mut [(&layer.attn_q, q), (&layer.attn_k, k), (&layer.attn_v, v)],
+        )?;
         if let Some(bias) = &layer.attn_q_bias {
             plan.add_bias_in_place(q, bias)?;
         }
@@ -101,8 +99,12 @@ pub(crate) fn forward_token_plan(
         plan.reshape(q, Shape::new(vec![n_heads, head_dim]))?;
         plan.reshape(k, Shape::new(vec![n_kv, head_dim]))?;
         plan.reshape(v, Shape::new(vec![n_kv, head_dim]))?;
-        plan.rope(q, rope_params(config, position, n_heads))?;
-        plan.rope(k, rope_params(config, position, n_kv))?;
+        plan.rope_pair(
+            q,
+            rope_params(config, position, n_heads),
+            k,
+            rope_params(config, position, n_kv),
+        )?;
         let (keys, values) = kv_caches[layer_index];
         plan.append_kv(keys, values, k, v, position, 1)?;
 
@@ -111,16 +113,12 @@ pub(crate) fn forward_token_plan(
         plan.reshape(q, Shape::new(vec![q_len]))?;
         plan.reshape(attn_out, Shape::new(vec![q_len]))?;
 
-        plan.mat_vec(&layer.attn_output, attn_out, projected)?;
-        plan.add(x, projected, norm)?;
+        plan.mat_vec_add(&layer.attn_output, attn_out, x, norm)?;
         std::mem::swap(&mut x, &mut norm);
 
         plan.rms_norm(x, &layer.ffn_norm, config.rms_epsilon, norm)?;
-        plan.mat_vec(&layer.ffn_gate, norm, gate)?;
-        plan.mat_vec(&layer.ffn_up, norm, up)?;
-        plan.swiglu(gate, up, ffn)?;
-        plan.mat_vec(&layer.ffn_down, ffn, projected)?;
-        plan.add(x, projected, norm)?;
+        plan.mat_vec_swiglu(&layer.ffn_gate, &layer.ffn_up, norm, ffn)?;
+        plan.mat_vec_add(&layer.ffn_down, ffn, x, norm)?;
         std::mem::swap(&mut x, &mut norm);
     }
 
@@ -173,11 +171,8 @@ pub(crate) fn forward_batch_plan(
 
     let mut x = alloc_f32(&mut *plan, &[batch, config.n_embd])?;
     let mut norm = alloc_f32(&mut *plan, &[batch, config.n_embd])?;
-    let projected = alloc_f32(&mut *plan, &[batch, config.n_embd])?;
     let q = alloc_f32(&mut *plan, &[batch, q_dim])?;
     let attn_out = alloc_f32(&mut *plan, &[batch, q_dim])?;
-    let gate = alloc_f32(&mut *plan, &[batch, config.n_ffn])?;
-    let up = alloc_f32(&mut *plan, &[batch, config.n_ffn])?;
     let ffn = alloc_f32(&mut *plan, &[batch, config.n_ffn])?;
 
     let mut kv_caches = Vec::with_capacity(n_layers);
@@ -200,10 +195,11 @@ pub(crate) fn forward_batch_plan(
     plan.embedding_batch(&model.weights.token_embd, tokens, x)?;
     for (layer_index, layer) in model.weights.layers.iter().enumerate() {
         plan.rms_norm_batch(x, &layer.attn_norm, config.rms_epsilon, norm)?;
-        plan.mat_mul(&layer.attn_q, norm, q)?;
         let (k, v) = kv_outputs[layer_index];
-        plan.mat_mul(&layer.attn_k, norm, k)?;
-        plan.mat_mul(&layer.attn_v, norm, v)?;
+        plan.mat_mul_group(
+            norm,
+            &mut [(&layer.attn_q, q), (&layer.attn_k, k), (&layer.attn_v, v)],
+        )?;
         if let Some(bias) = &layer.attn_q_bias {
             plan.add_bias_in_place(q, bias)?;
         }
@@ -219,8 +215,12 @@ pub(crate) fn forward_batch_plan(
         plan.reshape(q, q_shape)?;
         plan.reshape(k, kv_shape.clone())?;
         plan.reshape(v, kv_shape)?;
-        plan.rope_batch(q, rope_params(config, start_position, n_heads))?;
-        plan.rope_batch(k, rope_params(config, start_position, n_kv))?;
+        plan.rope_pair(
+            q,
+            rope_params(config, start_position, n_heads),
+            k,
+            rope_params(config, start_position, n_kv),
+        )?;
         let (keys, values) = kv_caches[layer_index];
         plan.append_kv(keys, values, k, v, start_position, batch)?;
 
@@ -230,16 +230,12 @@ pub(crate) fn forward_batch_plan(
         plan.reshape(q, Shape::new(vec![batch, q_dim]))?;
         plan.reshape(attn_out, Shape::new(vec![batch, q_dim]))?;
 
-        plan.mat_mul(&layer.attn_output, attn_out, projected)?;
-        plan.add(x, projected, norm)?;
+        plan.mat_mul_add(&layer.attn_output, attn_out, x, norm)?;
         std::mem::swap(&mut x, &mut norm);
 
         plan.rms_norm_batch(x, &layer.ffn_norm, config.rms_epsilon, norm)?;
-        plan.mat_mul(&layer.ffn_gate, norm, gate)?;
-        plan.mat_mul(&layer.ffn_up, norm, up)?;
-        plan.swiglu(gate, up, ffn)?;
-        plan.mat_mul(&layer.ffn_down, ffn, projected)?;
-        plan.add(x, projected, norm)?;
+        plan.mat_mul_swiglu(&layer.ffn_gate, &layer.ffn_up, norm, ffn)?;
+        plan.mat_mul_add(&layer.ffn_down, ffn, x, norm)?;
         std::mem::swap(&mut x, &mut norm);
     }
 

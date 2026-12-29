@@ -11,6 +11,7 @@ use crate::plan::descriptor::{BarrierTracker, full_barrier, update_descriptors};
 use crate::plan::prepare::{prepare_params, prepare_readbacks, prepare_uploads};
 use crate::plan::{PlanCommand, VulkanPlan};
 use crate::profile;
+use crate::shader::ShaderKind;
 
 /// Aloca os conjuntos de descritores do commit, um por despacho.
 fn allocate_descriptor_sets(
@@ -120,16 +121,16 @@ pub(super) fn commit(plan: &mut VulkanPlan<'_>) -> Result<(), BackendError> {
             match command {
                 PlanCommand::Dispatch(dispatch) => {
                     let (read_mask, write_mask) = dispatch.shader.slot_access();
-                    let mut reads = [vk::Buffer::null(); 4];
-                    let mut writes = [vk::Buffer::null(); 4];
+                    let mut reads = [vk::Buffer::null(); ShaderKind::OPERAND_SLOTS];
+                    let mut writes = [vk::Buffer::null(); ShaderKind::OPERAND_SLOTS];
                     let mut read_count = 0usize;
                     let mut write_count = 0usize;
                     for (slot, &buffer) in dispatch.buffers.iter().enumerate() {
-                        if read_mask & (1u8 << slot) != 0 {
+                        if read_mask & (1u16 << slot) != 0 {
                             reads[read_count] = buffer;
                             read_count += 1;
                         }
-                        if write_mask & (1u8 << slot) != 0 {
+                        if write_mask & (1u16 << slot) != 0 {
                             writes[write_count] = buffer;
                             write_count += 1;
                         }

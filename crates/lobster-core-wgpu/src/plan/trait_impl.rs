@@ -14,6 +14,10 @@ impl DevicePlan for WgpuPlan<'_> {
         tensor::reshape(self, tensor_id, shape)
     }
 
+    fn tensor_shape(&self, tensor_id: DeviceTensorId) -> Result<Shape, BackendError> {
+        Ok(self.tensor(tensor_id, "tensor_shape")?.shape.clone())
+    }
+
     fn upload(&mut self, tensor_id: DeviceTensorId, source: &Tensor) -> Result<(), BackendError> {
         tensor::upload(self, tensor_id, source)
     }

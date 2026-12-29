@@ -29,37 +29,33 @@ pub(crate) struct ReadbackJob {
 }
 
 impl Context {
-    /// Associa os cinco buffers (parâmetros e até quatro operandos) ao
-    /// conjunto de descritores persistente do contexto.
+    /// Associa os buffers (parâmetros e até quatro operandos) ao conjunto de
+    /// descritores persistente do contexto. Os demais bindings do layout
+    /// apontam para o buffer fictício.
     pub(crate) fn update_descriptors(
         &self,
         params_buffer: vk::Buffer,
         buffers: [vk::Buffer; 4],
         sizes: [u64; 4],
     ) -> vk::DescriptorSet {
-        let descriptor_buffers = [
-            vk::DescriptorBufferInfo::default()
-                .buffer(params_buffer)
+        let mut descriptor_buffers =
+            [vk::DescriptorBufferInfo::default(); crate::shader::ShaderKind::BINDING_COUNT];
+        descriptor_buffers[0] = vk::DescriptorBufferInfo::default()
+            .buffer(params_buffer)
+            .offset(0)
+            .range(64);
+        for (slot, info) in descriptor_buffers[1..].iter_mut().enumerate() {
+            let (buffer, size) = if slot < 4 {
+                (buffers[slot], sizes[slot])
+            } else {
+                (self.dummy_buffer, 4)
+            };
+            *info = vk::DescriptorBufferInfo::default()
+                .buffer(buffer)
                 .offset(0)
-                .range(64),
-            vk::DescriptorBufferInfo::default()
-                .buffer(buffers[0])
-                .offset(0)
-                .range(sizes[0]),
-            vk::DescriptorBufferInfo::default()
-                .buffer(buffers[1])
-                .offset(0)
-                .range(sizes[1]),
-            vk::DescriptorBufferInfo::default()
-                .buffer(buffers[2])
-                .offset(0)
-                .range(sizes[2]),
-            vk::DescriptorBufferInfo::default()
-                .buffer(buffers[3])
-                .offset(0)
-                .range(sizes[3]),
-        ];
-        let writes: Vec<vk::WriteDescriptorSet<'_>> = (0..5usize)
+                .range(size);
+        }
+        let writes: Vec<vk::WriteDescriptorSet<'_>> = (0..crate::shader::ShaderKind::BINDING_COUNT)
             .map(|binding| {
                 vk::WriteDescriptorSet::default()
                     .dst_set(self.descriptor_set)

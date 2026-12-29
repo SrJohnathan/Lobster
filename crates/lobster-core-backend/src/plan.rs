@@ -46,6 +46,18 @@ pub trait DevicePlan {
     /// A quantidade de elementos precisa ser preservada.
     fn reshape(&mut self, tensor: DeviceTensorId, shape: Shape) -> Result<(), BackendError>;
 
+    /// Retorna a forma lógica atual de um tensor residente.
+    ///
+    /// A implementação padrão retorna erro; backends com plano residente
+    /// informam a forma registrada. Usada pelas implementações padrão das
+    /// operações fundidas para alocar temporários.
+    fn tensor_shape(&self, _tensor: DeviceTensorId) -> Result<Shape, BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "tensor_shape",
+            detail: "backend não informa a forma de tensores do plano".to_owned(),
+        })
+    }
+
     /// Envia o conteúdo de `source` para um tensor previamente alocado.
     fn upload(&mut self, tensor: DeviceTensorId, source: &Tensor) -> Result<(), BackendError>;
 
@@ -98,6 +110,104 @@ pub trait DevicePlan {
         output: DeviceTensorId,
     ) -> Result<(), BackendError>;
 
+    /// Registra produtos matriz-vetor que compartilham a mesma entrada.
+    ///
+    /// Cada item contém o peso e sua saída. Backends podem executar o grupo
+    /// num único despacho (projeções Q/K/V). A implementação padrão executa
+    /// [`mat_vec`](Self::mat_vec) em sequência, podendo ter escrito saídas
+    /// anteriores quando encontra um erro.
+    fn mat_vec_group(
+        &mut self,
+        input: DeviceTensorId,
+        products: &mut [(&Tensor, DeviceTensorId)],
+    ) -> Result<(), BackendError> {
+        for (weight, output) in products.iter().copied() {
+            self.mat_vec(weight, input, output)?;
+        }
+        Ok(())
+    }
+
+    /// Registra produtos matriz-matriz que compartilham a mesma entrada.
+    ///
+    /// Mesmo contrato de [`mat_vec_group`](Self::mat_vec_group) para lotes,
+    /// via [`mat_mul`](Self::mat_mul) na implementação padrão.
+    fn mat_mul_group(
+        &mut self,
+        input: DeviceTensorId,
+        products: &mut [(&Tensor, DeviceTensorId)],
+    ) -> Result<(), BackendError> {
+        for (weight, output) in products.iter().copied() {
+            self.mat_mul(weight, input, output)?;
+        }
+        Ok(())
+    }
+
+    /// Registra `output = weight * input + residual` (vetor), com a soma
+    /// residual como epílogo do produto.
+    ///
+    /// `residual` e `output` têm a mesma forma. A implementação padrão
+    /// executa o produto e soma elemento a elemento reusando `output` como
+    /// segundo operando (cada elemento é lido e escrito uma única vez).
+    fn mat_vec_add(
+        &mut self,
+        weight: &Tensor,
+        input: DeviceTensorId,
+        residual: DeviceTensorId,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        self.mat_vec(weight, input, output)?;
+        self.add(output, residual, output)
+    }
+
+    /// Registra `output = weight * input + residual` (lote de vetores).
+    ///
+    /// Mesmo contrato de [`mat_vec_add`](Self::mat_vec_add) para lotes.
+    fn mat_mul_add(
+        &mut self,
+        weight: &Tensor,
+        input: DeviceTensorId,
+        residual: DeviceTensorId,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        self.mat_mul(weight, input, output)?;
+        self.add(output, residual, output)
+    }
+
+    /// Registra `output = silu(gate_weight * input) * (up_weight * input)`.
+    ///
+    /// `gate_weight` e `up_weight` têm a mesma forma `[linhas, colunas]`.
+    /// Backends podem fundir os dois produtos e o SwiGLU num despacho. A
+    /// implementação padrão materializa o produto de `up` num temporário com
+    /// a forma de `output` (ver [`tensor_shape`](Self::tensor_shape)).
+    fn mat_vec_swiglu(
+        &mut self,
+        gate_weight: &Tensor,
+        up_weight: &Tensor,
+        input: DeviceTensorId,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        let up = self.alloc(self.tensor_shape(output)?, DType::F32)?;
+        self.mat_vec(up_weight, input, up)?;
+        self.mat_vec(gate_weight, input, output)?;
+        self.swiglu(output, up, output)
+    }
+
+    /// Registra o SwiGLU fundido sobre produtos em lote.
+    ///
+    /// Mesmo contrato de [`mat_vec_swiglu`](Self::mat_vec_swiglu) para lotes.
+    fn mat_mul_swiglu(
+        &mut self,
+        gate_weight: &Tensor,
+        up_weight: &Tensor,
+        input: DeviceTensorId,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        let up = self.alloc(self.tensor_shape(output)?, DType::F32)?;
+        self.mat_mul(up_weight, input, up)?;
+        self.mat_mul(gate_weight, input, output)?;
+        self.swiglu(output, up, output)
+    }
+
     /// Registra RMSNorm de um vetor.
     fn rms_norm(
         &mut self,
@@ -122,6 +232,30 @@ pub trait DevicePlan {
     /// Registra RoPE no lugar sobre um lote de tokens.
     fn rope_batch(&mut self, input: DeviceTensorId, params: RopeParams)
     -> Result<(), BackendError>;
+
+    /// Registra RoPE no lugar sobre dois tensores de uma só vez.
+    ///
+    /// Cada tensor segue o contrato de [`rope`](Self::rope) ou de
+    /// [`rope_batch`](Self::rope_batch) conforme sua forma. Backends podem
+    /// executar o par num único despacho (query/chave da mesma camada). A
+    /// implementação padrão distingue os casos pela forma via
+    /// [`tensor_shape`](Self::tensor_shape) e aplica os dois RoPEs.
+    fn rope_pair(
+        &mut self,
+        a: DeviceTensorId,
+        params_a: RopeParams,
+        b: DeviceTensorId,
+        params_b: RopeParams,
+    ) -> Result<(), BackendError> {
+        match self.tensor_shape(a)?.dims().len() {
+            3 => self.rope_batch(a, params_a)?,
+            _ => self.rope(a, params_a)?,
+        }
+        match self.tensor_shape(b)?.dims().len() {
+            3 => self.rope_batch(b, params_b),
+            _ => self.rope(b, params_b),
+        }
+    }
 
     /// Registra SwiGLU elemento a elemento.
     fn swiglu(

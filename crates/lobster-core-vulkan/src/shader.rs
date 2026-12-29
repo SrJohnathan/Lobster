@@ -26,11 +26,21 @@ pub(crate) enum ShaderKind {
     MatMulQ4KMulti,
     MatMulQ6KMulti,
     AttentionFlash,
+    MatGroup,
+    MatGroupMulti,
+    RopePair,
 }
 
 impl ShaderKind {
     /// Quantidade total de pipelines compilados na criação do backend.
-    pub(crate) const COUNT: usize = 18;
+    pub(crate) const COUNT: usize = 21;
+
+    /// Quantidade de operandos por despacho (bindings 1..=8); o binding 0 é
+    /// sempre o bloco de parâmetros.
+    pub(crate) const OPERAND_SLOTS: usize = 8;
+
+    /// Quantidade total de bindings do layout (parâmetros + operandos).
+    pub(crate) const BINDING_COUNT: usize = Self::OPERAND_SLOTS + 1;
 
     /// Todas as variantes na ordem dos índices usados pelo cache de pipelines.
     pub(crate) const ALL: [Self; Self::COUNT] = [
@@ -52,6 +62,9 @@ impl ShaderKind {
         Self::MatMulQ4KMulti,
         Self::MatMulQ6KMulti,
         Self::AttentionFlash,
+        Self::MatGroup,
+        Self::MatGroupMulti,
+        Self::RopePair,
     ];
 
     /// Índice estável no array de pipelines e de módulos SPIR-V.
@@ -75,6 +88,9 @@ impl ShaderKind {
             Self::MatMulQ4KMulti => 15,
             Self::MatMulQ6KMulti => 16,
             Self::AttentionFlash => 17,
+            Self::MatGroup => 18,
+            Self::MatGroupMulti => 19,
+            Self::RopePair => 20,
         }
     }
 
@@ -99,15 +115,18 @@ impl ShaderKind {
             Self::MatMulQ4KMulti => "mat_mul_q4_k_multi",
             Self::MatMulQ6KMulti => "mat_mul_q6_k_multi",
             Self::AttentionFlash => "attention_flash",
+            Self::MatGroup => "mat_group",
+            Self::MatGroupMulti => "mat_group_multi",
+            Self::RopePair => "rope_pair",
         }
     }
 
-    /// Máscaras de leitura e escrita dos slots de operandos (bits 0..3
-    /// correspondem aos bindings 1..4).
+    /// Máscaras de leitura e escrita dos slots de operandos (bits 0..7
+    /// correspondem aos bindings 1..8).
     ///
     /// Usadas pelo rastreador de barreiras do plano para só emitir barreiras
     /// quando dois comandos consecutivos acessam o mesmo buffer com conflito.
-    pub(crate) const fn slot_access(self) -> (u8, u8) {
+    pub(crate) const fn slot_access(self) -> (u16, u16) {
         match self {
             Self::MatMulDense
             | Self::MatMulQuant
@@ -130,6 +149,13 @@ impl ShaderKind {
             Self::Rope => (0b0001, 0b0001),
             // Query, chaves e valores lidos; saída no quarto slot.
             Self::AttentionFlash => (0b0111, 0b1000),
+            // Pesos (slots 0..2), entrada (3) e residual (7) lidos; saídas
+            // nos slots 4..6. O residual só é lido no modo epílogo, mas a
+            // máscara conservadora pode custar uma barreira extra quando o
+            // slot aponta para o buffer fictício compartilhado.
+            Self::MatGroup | Self::MatGroupMulti => (0b1000_1111, 0b0111_0000),
+            // Ambos os tensores são rotacionados no lugar (slots 0 e 1).
+            Self::RopePair => (0b0011, 0b0011),
         }
     }
 }

@@ -174,6 +174,17 @@ motivos estão nos gargalos 3 e 4 abaixo.
    perfil justificar; reduzir barreiras e reaproveitar descritores no commit.
    *Aceite:* queda ≥ 40% no número de despachos por token no Llama e ganho
    de decode medido contra o baseline da Fase 0.
+   *Status (29/12/2026):* concluído no plano Vulkan. Novos métodos com
+   padrão no `DevicePlan` (`mat_vec_group`/`mat_mul_group`, `*_add`,
+   `*_swiglu`, `rope_pair`, `tensor_shape`); layout com 8 slots de operando;
+   shaders `mat_group`/`mat_group_multi` (até 3 pesos, tipos mistos
+   Q4_K/Q6_K/Q8_0/Q4_0/denso, modos grupo/SwiGLU/add) e `rope_pair`
+   (Q/K num despacho). Despachos por token no TinyLlama: 333 → 179 (−46%),
+   barreiras 268 → 201. Régua intercalada (mediana, 5 rodadas): prefill
+   p16 229 (baseline 117–120), p128 316 (194–197), decode ctx64 130
+   (129–131, estável), decode ctx128 123 (102–103). O kernel genérico de
+   grupo ainda é mais lento por produto que os kernels especializados
+   Q4_K/Q6_K de um token no decode; o item 4 (GEMV) ataca essa parte.
 4. **GEMV de decode:** leitura de pesos em `uvec4`, decodificação de escalas
    Q4_K/Q6_K mais enxuta, redução com menos barreiras (ex.: uma barreira e
    soma final na thread 0), tamanho de workgroup/estratégia por forma

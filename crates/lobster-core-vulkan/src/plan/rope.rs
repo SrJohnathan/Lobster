@@ -89,6 +89,95 @@ pub(super) fn rope(
     rope_impl(plan, "rope", input, params, 1, false)
 }
 
+/// Registra RoPE em dois tensores num único despacho.
+///
+/// O shader `rope_pair` exige os mesmos parâmetros nos dois tensores, exceto
+/// a quantidade de cabeças (e o lote implícito, que precisa coincidir). Nos
+/// demais casos recai para dois despachos `rope`/`rope_batch` ordinários.
+pub(super) fn rope_pair(
+    plan: &mut VulkanPlan<'_>,
+    a: DeviceTensorId,
+    params_a: RopeParams,
+    b: DeviceTensorId,
+    params_b: RopeParams,
+) -> Result<(), BackendError> {
+    const OP: &str = "rope_pair";
+    // Forma do lote de cada tensor: rank 2 = um token, rank 3 = lote.
+    let batch_of = |plan: &VulkanPlan<'_>, id: DeviceTensorId| {
+        let dims = plan.tensor(id, OP)?.shape.dims().to_vec();
+        match dims.len() {
+            2 => Ok((1usize, false)),
+            3 => Ok((dims[0], true)),
+            rank => Err(BackendError::InvalidRank {
+                op: OP,
+                expected: "2 ([n_heads, head_dim]) ou 3 ([lote, n_heads, head_dim])",
+                actual: rank,
+            }),
+        }
+    };
+    let (batch_a, batched_a) = batch_of(plan, a)?;
+    let (batch_b, batched_b) = batch_of(plan, b)?;
+    let same_common = params_a.position == params_b.position
+        && params_a.head_dim == params_b.head_dim
+        && params_a.rope_dim == params_b.rope_dim
+        && params_a.freq_base.to_bits() == params_b.freq_base.to_bits()
+        && params_a.rope_type == params_b.rope_type
+        && batch_a == batch_b
+        && batched_a == batched_b;
+    if !same_common {
+        if batched_a {
+            rope_impl(plan, OP, a, params_a, batch_a, true)?;
+        } else {
+            rope_impl(plan, OP, a, params_a, 1, false)?;
+        }
+        if batched_b {
+            return rope_impl(plan, OP, b, params_b, batch_b, true);
+        }
+        return rope_impl(plan, OP, b, params_b, 1, false);
+    }
+    // Valida cada lado com a validação ordinária e reaproveita position,
+    // head_dim, rope_dim, freq e tipo do lado A; pares saem de p[7].
+    let valid_a = validate_rope(OP, params_a, batch_a)?;
+    let valid_b = validate_rope(OP, params_b, batch_b)?;
+    let total_pairs = valid_a[7]
+        .checked_add(valid_b[7])
+        .ok_or(BackendError::InvalidParameter {
+            op: OP,
+            name: "pares do RoPE",
+        })?;
+    let mut params = [0u32; 16];
+    params[0] = valid_a[0];
+    params[1] = valid_a[1];
+    params[2] = valid_b[1];
+    params[3] = valid_a[2];
+    params[4] = valid_a[3];
+    params[5] = valid_a[4];
+    params[6] = valid_a[5];
+    params[7] = valid_a[6];
+    params[8] = valid_a[7];
+    params[9] = valid_b[7];
+    if batched_a {
+        plan.expect_f32_shape(a, OP, &[batch_a, params_a.n_heads, params_a.head_dim])?;
+        plan.expect_f32_shape(b, OP, &[batch_b, params_b.n_heads, params_b.head_dim])?;
+    } else {
+        plan.expect_f32_shape(a, OP, &[params_a.n_heads, params_a.head_dim])?;
+        plan.expect_f32_shape(b, OP, &[params_b.n_heads, params_b.head_dim])?;
+    }
+    let buffer_a = plan.tensor(a, OP)?.buffer;
+    let size_a = plan.tensor(a, OP)?.size;
+    let buffer_b = plan.tensor(b, OP)?.buffer;
+    let size_b = plan.tensor(b, OP)?.size;
+    let dummy = plan.context.dummy_buffer;
+    plan.push_dispatch(
+        OP,
+        ShaderKind::RopePair,
+        [total_pairs, 1, 1],
+        params,
+        [buffer_a, buffer_b, dummy, dummy],
+        [size_a, size_b, 4, 4],
+    )
+}
+
 /// Registra RoPE em um lote de tokens.
 pub(super) fn rope_batch(
     plan: &mut VulkanPlan<'_>,

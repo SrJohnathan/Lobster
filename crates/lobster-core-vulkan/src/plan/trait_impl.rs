@@ -3,7 +3,9 @@
 use lobster_core_backend::{BackendError, DevicePlan, DeviceTensorId, RopeParams};
 use lobster_core_tensor::{DType, Shape, Tensor};
 
-use crate::plan::{VulkanPlan, attention, elementwise, kv, product, record, rope, tensor};
+use crate::plan::{
+    VulkanPlan, attention, elementwise, epilogue, group, kv, product, record, rope, tensor,
+};
 
 impl DevicePlan for VulkanPlan<'_> {
     fn alloc(&mut self, shape: Shape, dtype: DType) -> Result<DeviceTensorId, BackendError> {
@@ -12,6 +14,10 @@ impl DevicePlan for VulkanPlan<'_> {
 
     fn reshape(&mut self, tensor_id: DeviceTensorId, shape: Shape) -> Result<(), BackendError> {
         tensor::reshape(self, tensor_id, shape)
+    }
+
+    fn tensor_shape(&self, tensor_id: DeviceTensorId) -> Result<Shape, BackendError> {
+        Ok(self.tensor(tensor_id, "tensor_shape")?.shape.clone())
     }
 
     fn upload(&mut self, tensor_id: DeviceTensorId, source: &Tensor) -> Result<(), BackendError> {
@@ -65,6 +71,62 @@ impl DevicePlan for VulkanPlan<'_> {
         product::mat_mul(self, weight, input, output)
     }
 
+    fn mat_vec_group(
+        &mut self,
+        input: DeviceTensorId,
+        products: &mut [(&Tensor, DeviceTensorId)],
+    ) -> Result<(), BackendError> {
+        group::mat_vec_group(self, input, products)
+    }
+
+    fn mat_mul_group(
+        &mut self,
+        input: DeviceTensorId,
+        products: &mut [(&Tensor, DeviceTensorId)],
+    ) -> Result<(), BackendError> {
+        group::mat_mul_group(self, input, products)
+    }
+
+    fn mat_vec_add(
+        &mut self,
+        weight: &Tensor,
+        input: DeviceTensorId,
+        residual: DeviceTensorId,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        epilogue::mat_vec_add(self, weight, input, residual, output)
+    }
+
+    fn mat_mul_add(
+        &mut self,
+        weight: &Tensor,
+        input: DeviceTensorId,
+        residual: DeviceTensorId,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        epilogue::mat_mul_add(self, weight, input, residual, output)
+    }
+
+    fn mat_vec_swiglu(
+        &mut self,
+        gate_weight: &Tensor,
+        up_weight: &Tensor,
+        input: DeviceTensorId,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        epilogue::mat_vec_swiglu(self, gate_weight, up_weight, input, output)
+    }
+
+    fn mat_mul_swiglu(
+        &mut self,
+        gate_weight: &Tensor,
+        up_weight: &Tensor,
+        input: DeviceTensorId,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        epilogue::mat_mul_swiglu(self, gate_weight, up_weight, input, output)
+    }
+
     fn rms_norm(
         &mut self,
         input: DeviceTensorId,
@@ -95,6 +157,16 @@ impl DevicePlan for VulkanPlan<'_> {
         params: RopeParams,
     ) -> Result<(), BackendError> {
         rope::rope_batch(self, input, params)
+    }
+
+    fn rope_pair(
+        &mut self,
+        a: DeviceTensorId,
+        params_a: RopeParams,
+        b: DeviceTensorId,
+        params_b: RopeParams,
+    ) -> Result<(), BackendError> {
+        rope::rope_pair(self, a, params_a, b, params_b)
     }
 
     fn swiglu(

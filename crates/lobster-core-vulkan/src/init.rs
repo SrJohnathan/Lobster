@@ -52,7 +52,8 @@ impl Context {
                 .create_fence(&vk::FenceCreateInfo::default(), None)
                 .map_err(|err| device_error("create_fence", err))?;
 
-            let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..5u32)
+            let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0
+                ..crate::shader::ShaderKind::BINDING_COUNT as u32)
                 .map(|binding| {
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(binding)
@@ -70,7 +71,7 @@ impl Context {
                 .map_err(|err| device_error("create_descriptor_set_layout", err))?;
             let pool_size = vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 5,
+                descriptor_count: crate::shader::ShaderKind::BINDING_COUNT as u32,
             };
             self.descriptor_pool = self
                 .device
@@ -83,7 +84,8 @@ impl Context {
                 .map_err(|err| device_error("create_descriptor_pool", err))?;
             let plan_pool_size = vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 5 * crate::plan::PLAN_MAX_DISPATCHES,
+                descriptor_count: (crate::shader::ShaderKind::BINDING_COUNT as u32)
+                    * crate::plan::PLAN_MAX_DISPATCHES,
             };
             self.plan_descriptor_pool = self
                 .device

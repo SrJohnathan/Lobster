@@ -8,6 +8,8 @@
 mod attention;
 mod descriptor;
 mod elementwise;
+mod epilogue;
+mod group;
 mod kv;
 mod prepare;
 mod product;
@@ -77,8 +79,8 @@ pub(super) struct DispatchCommand {
     pub(super) shader: ShaderKind,
     pub(super) groups: [u32; 3],
     pub(super) params: [u32; 16],
-    pub(super) buffers: [vk::Buffer; 4],
-    pub(super) sizes: [u64; 4],
+    pub(super) buffers: [vk::Buffer; ShaderKind::OPERAND_SLOTS],
+    pub(super) sizes: [u64; ShaderKind::OPERAND_SLOTS],
 }
 
 /// Comando na ordem em que será gravado no command buffer.
@@ -237,7 +239,8 @@ impl VulkanPlan<'_> {
         Ok(())
     }
 
-    /// Registra um despacho com parâmetros e buffers.
+    /// Registra um despacho com até quatro operandos; os demais slots
+    /// apontam para o buffer fictício do contexto.
     pub(super) fn push_dispatch(
         &mut self,
         op: &'static str,
@@ -246,6 +249,23 @@ impl VulkanPlan<'_> {
         params: [u32; 16],
         buffers: [vk::Buffer; 4],
         sizes: [u64; 4],
+    ) -> Result<(), BackendError> {
+        let mut full_buffers = [self.context.dummy_buffer; ShaderKind::OPERAND_SLOTS];
+        let mut full_sizes = [4u64; ShaderKind::OPERAND_SLOTS];
+        full_buffers[..4].copy_from_slice(&buffers);
+        full_sizes[..4].copy_from_slice(&sizes);
+        self.push_dispatch_full(op, shader, groups, params, full_buffers, full_sizes)
+    }
+
+    /// Registra um despacho com todos os slots de operandos.
+    pub(super) fn push_dispatch_full(
+        &mut self,
+        op: &'static str,
+        shader: ShaderKind,
+        groups: [u32; 3],
+        params: [u32; 16],
+        buffers: [vk::Buffer; ShaderKind::OPERAND_SLOTS],
+        sizes: [u64; ShaderKind::OPERAND_SLOTS],
     ) -> Result<(), BackendError> {
         if self.commands.len() >= PLAN_MAX_DISPATCHES as usize {
             return Err(exec_error(

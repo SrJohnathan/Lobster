@@ -33,37 +33,30 @@ pub(super) fn full_barrier(context: &Context) {
 }
 
 /// Atualiza um conjunto de descritores com os buffers de um despacho.
+///
+/// Escreve todos os bindings do layout (parâmetros + operandos); slots não
+/// usados apontam para o buffer fictício preenchido pelo chamador.
 pub(super) fn update_descriptors(
     context: &Context,
     set: vk::DescriptorSet,
     params_buffer: vk::Buffer,
     params_offset: u64,
-    buffers: [vk::Buffer; 4],
-    sizes: [u64; 4],
+    buffers: [vk::Buffer; crate::shader::ShaderKind::OPERAND_SLOTS],
+    sizes: [u64; crate::shader::ShaderKind::OPERAND_SLOTS],
 ) {
-    let descriptor_buffers = [
-        vk::DescriptorBufferInfo::default()
-            .buffer(params_buffer)
-            .offset(params_offset)
-            .range(64),
-        vk::DescriptorBufferInfo::default()
-            .buffer(buffers[0])
+    let mut descriptor_buffers =
+        [vk::DescriptorBufferInfo::default(); crate::shader::ShaderKind::BINDING_COUNT];
+    descriptor_buffers[0] = vk::DescriptorBufferInfo::default()
+        .buffer(params_buffer)
+        .offset(params_offset)
+        .range(64);
+    for (slot, info) in descriptor_buffers[1..].iter_mut().enumerate() {
+        *info = vk::DescriptorBufferInfo::default()
+            .buffer(buffers[slot])
             .offset(0)
-            .range(sizes[0]),
-        vk::DescriptorBufferInfo::default()
-            .buffer(buffers[1])
-            .offset(0)
-            .range(sizes[1]),
-        vk::DescriptorBufferInfo::default()
-            .buffer(buffers[2])
-            .offset(0)
-            .range(sizes[2]),
-        vk::DescriptorBufferInfo::default()
-            .buffer(buffers[3])
-            .offset(0)
-            .range(sizes[3]),
-    ];
-    let writes: Vec<vk::WriteDescriptorSet<'_>> = (0..5usize)
+            .range(sizes[slot]);
+    }
+    let writes: Vec<vk::WriteDescriptorSet<'_>> = (0..crate::shader::ShaderKind::BINDING_COUNT)
         .map(|binding| {
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
