@@ -281,6 +281,37 @@ Atualizar `docs/notas-shaders-gpu.md`, `FASES.md`, `docs/gemma4.md` e
 e testes do workspace; remover exemplos temporários; manter o script de
 benchmark como régua.
 
+## Pendências de paridade com o `llama-server`
+
+Registradas a partir da comparação com um `llama-server` real do Qwen4
+35B-A3B (`-b 2048 -ub 512`, `--cache-type-k/-v q4_0`). Não são pré-requisito
+dos portões acima, mas sem elas o Lobster não reproduz essa configuração:
+
+1. **Tamanho de lote configurável (`-b`/`-ub`).** Hoje o chunk de prefill é
+   fixo ou só por variável de ambiente, por arquitetura, sem flags no CLI
+   nem no servidor e sem a separação do llama.cpp entre lote lógico (`-b`,
+   tokens processados por passo) e micro-lote físico (`-ub`, tokens por
+   despacho): Llama usa a constante `PREFILL_CHUNK = 64`
+   (`lobster-llm-models/src/prefill.rs`); Gemma 4 usa 128 com override
+   `LOBSTER_PREFILL_CHUNK`; Qwen4 usa override `LOBSTER_QWEN4_PREFILL_CHUNK`.
+   Pendência: unificar a configuração (flags `--batch`/`--ubatch` no CLI e
+   no `lobster-server`, com defaults medidos) e ligá-la ao `PREFILL_CHUNK`
+   do Llama e aos equivalentes do Gemma 4/Qwen4. Relaciona-se à Fase 1,
+   itens 1–2 (GEMM multi-token e atenção em lote): o micro-lote maior só
+   vale se o kernel de lote continuar mais rápido nessa escala (o grupo de
+   8 tokens foi rejeitado por medição — ver item 4 da Fase 1).
+2. **Tipo do KV cache (`--cache-type-k`/`--cache-type-v`).** Hoje todo KV
+   cache é F32: `KvCache` do Llama (`lobster-llm-models/src/kv_cache.rs`,
+   com "KV cache deve ser F32" nas escritas), caches do Gemma 4/Qwen4 e os
+   buffers persistentes de dispositivo do plano Vulkan. Não há opção
+   `q4_0`/`q8_0`/`f16`, o que pesa em contexto longo (ex.: 32768 tokens no
+   servidor multiplicam o consumo de RAM/VRAM do KV). Pendência: `dtype`
+   configurável do KV (host e dispositivo) com escrita quantizada por bloco
+   e atenção consumindo o formato diretamente ou desquantizando no kernel,
+   mantendo F32 como padrão até haver medição de paridade/perda. Relaciona-se
+   à Fase 2, item 1 (KV persistente no dispositivo) e é pré-requisito
+   prático para a Fase 3 em contexto longo.
+
 ## Decisões e riscos
 
 - **Vulkan 1.0 base:** não depender de subgrupos, `coopmat` ou push
