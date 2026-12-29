@@ -213,7 +213,13 @@ motivos estão nos gargalos 3 e 4 abaixo.
    multi-token (`mat_group_multi8`, metade das leituras de peso) ficou
    ~2,2× mais lento no prefill p128 (4405 µs vs ~1936 µs por despacho):
    menos workgroups para esconder latência e maior pressão de registradores
-   por thread; removido, mantido o grupo de 4. Instrumentação temporária do
+   por thread; removido, mantido o grupo de 4. Empacotamento de linhas
+   estreitas no decode (várias linhas Q4_K de 256 colunas por workgroup,
+   ex.: attn_k/v, para ocupar as 32 threads) ficou neutro em A/B na mesma
+   sessão (36,4 vs 35,1 µs/despacho de `mat_group`, dentro da deriva de
+   clocks de +5% nos demais kernels) e foi revertido: o despacho Q/K/V é
+   dominado pelo produto Q (2048 colunas), então encurtar K/V não encurta
+   o despacho. Instrumentação temporária do
    forward de token mostrou build do plano ~184 µs e readbacks ~149 µs por
    token (staging persistentemente mapeado, sem custo relevante de
    alocação); o tempo de parede é dominado pelo commit/GPU e pela variação
