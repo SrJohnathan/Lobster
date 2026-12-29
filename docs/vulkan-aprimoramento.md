@@ -61,6 +61,10 @@ O mesmo `ultimo_token` (890) nos dois backends em p128. O Vulkan funciona,
 mas é 7× mais lento no prefill e até 15× no decode com contexto 128 — os
 motivos estão nos gargalos 3 e 4 abaixo.
 
+Esses números são o baseline anterior ao plano residente. Com o plano ligado
+(29/12/2026) o Gemma 4 passa a 57,3/72,9 tok/s em p4/gen 2 e 462,2/63,4 em
+p128/gen 16 (ver Fase 2, item 4).
+
 ### Estado dos testes e do Qwen4
 
 - `cargo test --release -p lobster-core-vulkan`: **34 testes passam** (5
@@ -87,7 +91,9 @@ motivos estão nos gargalos 3 e 4 abaixo.
    somar e ponderar os `V`. Há ainda um buffer global de `scores`, uma
    segunda submissão e uma barreira entre eles. Em decode com contexto 128
    são 32×128 grupos de 1 thread por camada; em prefill, centenas de milhares.
-3. **Gemma 4 fora do plano residente (e Qwen4 também).**
+3. ~~**Gemma 4 fora do plano residente (e Qwen4 também).**~~ **Resolvido para
+   o Gemma 4 em 29/12/2026** (`gemma4/device_forward.rs`; ver Fase 2, item 2).
+   O Qwen4 continua fora.
    `gemma4/math.rs::linear_into` copia a ativação do host para um `Tensor` e
    chama `backend.mat_vec` a cada projeção: cada chamada faz upload, submissão,
    espera de fence e readback. São ~350 idas e voltas por token; além disso
@@ -311,11 +317,35 @@ pendência.
    logits (host ou shader), escala por camada e residuais.
    *Aceite:* logits/top-1 iguais ao CPU no GGUF real, nos modos token e
    lote, com testes opt-in.
+   *Status (29/12/2026):* concluído. `gemma4/device_forward.rs` executa o
+   forward inteiro no plano (embedding, PLE, normas, QK-norm por cabeça,
+   RoPE por tabela, atenção com janela em lote, KV compartilhado, GELU-mul,
+   escala por camada e saída) e o `Gemma4Model::forward` usa o plano quando o
+   backend o oferece, caindo na referência no CPU/WGPU e com
+   `LOBSTER_GEMMA4_PLAN=0`. Só os K/V das camadas com KV próprio e os logits
+   voltam ao host. Teste opt-in novo
+   `gemma4_plan_parity::plano_residente_concorda_com_cpu_em_token_e_lote`
+   (GGUF real): top-1 igual ao CPU nos 8 passos de decode e no lote de
+   prefill; cosseno dos logits 0,9963–0,99998. O plano reproduz o caminho
+   host do Vulkan com os mesmos logits (mesmos números com
+   `LOBSTER_GEMMA4_PLAN=0`); a diferença contra o CPU vem da quantização de
+   ativações em Q8_K do CPU (tolerância de 0,02 por produto em
+   `tests/quant.rs`) e o pior passo mediu rel L2 0,112 — pendente de
+   investigação fina, sem afetar top-1.
+   Correção de apoio: `rms_norm_batch` do plano Vulkan aceita lote de uma
+   linha (`[1, n]`) em vez de exigir rank 1.
 3. **Agrupamentos e fusões específicos:** gate/up e PLE num despacho,
    epílogos, remoção de cópias host.
 4. **Benchmark intercalado** contra CPU 6 threads: p128/gen 16 e p4/gen 2.
    **Meta:** p128 ≥ 450 tok/s e decode ≥ 30–60 tok/s (hoje 62,1/0,97;
    CPU 443,6/14,5).
+   *Régua medida (29/12/2026,* `scripts/bench-vulkan-gemma4.ps1 -Rounds 5`,
+   *mediana [faixa] em tok/s):* p4/gen 2 — Vulkan prefill 57,3 [41,4–66,4] e
+   decode 72,9 [48,4–74,0]; CPU 61,4 e 17,2. p128/gen 16 — Vulkan prefill
+   **462,2** [428,1–486,9] e decode **63,4** [62,6–64,0]; CPU 483,9 e 17,1.
+   As duas metas batem com o plano residente ligado (antes: 62,1 e 0,97 no
+   p128). O decode Vulkan fica 3,7× acima do CPU. O item 3 segue aberto:
+   ganhos adicionais de fusão não são necessários para a meta.
 
 ### Fase 3 — Qwen4 35B-A3B (híbrido)
 
