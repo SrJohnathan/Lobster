@@ -1,0 +1,260 @@
+# Plano de aprimoramento do backend Vulkan
+
+Estratégia em três portões, cada um só libera o próximo com medição e
+paridade verdes:
+
+1. **TinyLlama 1.1B Q4_K_M** — modelo pequeno, cabe inteiro nos 8 GB do RX
+   7600, cobre Q4_K/Q6_K/F32 e todas as operações do caminho Llama. É o
+   campo de provas de GEMM em lote, atenção, fusões, GEMV e cache.
+2. **Gemma 4 E2B Q4_K_M** — ~3,1 GB (1,61 GB são a tabela PLE Q5_K consultada
+   no host; o resto é Q4_K/Q6_K/F32). Cabe na VRAM, mas exige plano residente
+   próprio, atenção com janela, GELU, QK-norm, KV compartilhado e orçamento de
+   cache maior que 1 GiB.
+3. **Qwen4 35B-A3B** — 35 GB, MoE com 256 especialistas, HC, delta net, QSA,
+   PLE e multi-shard. Não cabe no RX 7600; exige caminho híbrido/streaming e
+   novos tipos (Q5_K, IQ4_XS, IQ4_NL, BF16).
+
+Regras de sempre: Rust puro (sem C/C++), shaders WGSL traduzidos por `naga`
+em tempo de build, WGPU e CPU continuam funcionando (métodos novos no trait
+com implementação padrão), arquivos ~300 linhas, medir antes de afirmar.
+
+## Baseline medido (29/12/2026)
+
+Máquina: i5-13400F, 63,8 GB RAM, Windows, **AMD Radeon RX 7600** (8 GB,
+Vulkan 1.4.367, driver `0x008001a8`). A máquina tem carga de fundo variável;
+os números abaixo são da mesma janela e servem de régua, não de recorde.
+
+### TinyLlama 1.1B Q4_K_M (`vendor/`, 669 MB; Q4_K/Q6_K/F32)
+
+| Medição | Vulkan | CPU 4 threads | llama.cpp Vulkan |
+| --- | ---: | ---: | ---: |
+| Carga | 0,69 s | 0,24–0,26 s | 2,35–2,49 s |
+| Prefill p16 | **117–120 tok/s** | 254–321 tok/s | 263 tok/s (18 tokens) |
+| Prefill p128 | **194–197 tok/s** | 369 tok/s | — |
+| Decode (ctx 64) | **129–131 tok/s** | 33–39 tok/s | 59 tok/s (31 tokens) |
+| Decode (ctx 128) | **102–103 tok/s** | 38 tok/s | — |
+
+O Vulkan é ~3,5× mais rápido que o CPU no decode, mas **2–3× mais lento no
+prefill** e perde ~20% de decode quando o contexto vai de 64 para 128. O
+llama.cpp Vulkan de referência (`target/llama-vulkan/bin/Release/
+llama-completion.exe`, 18/31 tokens) é ~2,2× mais rápido no prefill e bem
+mais lento no decode nessa janela; o `llama-bench` do build estático mede
+outra coisa (CPU), então vale só como ordem de grandeza.
+
+Comandos:
+
+```powershell
+.\target\release\lobster.exe bench vendor/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf --prompt 16 --gen 32 --context 64 --backend vulkan
+.\target\release\lobster.exe bench vendor/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf --prompt 128 --gen 32 --context 256 --backend vulkan
+.\target\release\lobster.exe bench vendor/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf --prompt 16 --gen 32 --context 64 --threads 4 --backend cpu
+```
+
+### Gemma 4 E2B Q4_K_M (`E:/`, 3,1 GB; 212 Q4_K, 34 Q6_K, 353 F32, 1 Q5_K, 1 BF16)
+
+| Medição | Vulkan | CPU 6 threads |
+| --- | ---: | ---: |
+| Carga | 4,04 s (frio) / 1,67 s (quente) | 0,73–0,78 s |
+| Prefill p4 / gen 2 | **24,7 / 8,5 tok/s** | 58,6 / 16,0 tok/s |
+| Prefill p128 / gen 16 | **62,1 / 0,97 tok/s** | 443,6 / 14,5 tok/s |
+
+O mesmo `ultimo_token` (890) nos dois backends em p128. O Vulkan funciona,
+mas é 7× mais lento no prefill e até 15× no decode com contexto 128 — os
+motivos estão nos gargalos 3 e 4 abaixo.
+
+### Estado dos testes e do Qwen4
+
+- `cargo test --release -p lobster-core-vulkan`: **34 testes passam** (5
+  unitários + 29 de integração: dense, quant, attention, cache, plan, pool,
+  validation).
+- **Qwen4 não roda no Vulkan**: tipos Q5_K/IQ4_XS/IQ4_NL/BF16 rejeitados em
+  `quant_format_id`/`QuantMatrix`, operações MoE/HC/delta net/QSA/PLE sem
+  caminho de dispositivo e 35 GB contra 8 GB de VRAM.
+
+## Gargalos encontrados no código
+
+1. **`mat_mul` relê os pesos uma vez por token.**
+   `plan/product.rs` (e `ops_product.rs`) lança a grade `[rows, batch]` e o
+   shader usa `wid.y` como token: cada token decodifica a matriz inteira de
+   novo. Em p128 isso é 128× a leitura de 0,62 GB de pesos (~79 GB de VRAM)
+   em vez de ~20 GB com 4 tokens por bloco. O CPU já resolve isso com GEMM de
+   4 tokens (`group4`), e é a razão direta do prefill Vulkan (117–197) ficar
+   atrás do CPU (254–369).
+2. **Atenção escalar em dois passes.**
+   `attention_scores.wgsl` usa `@workgroup_size(1)`: uma invocação por
+   `(token*cabeça, posição)` fazendo o produto escalar serial. O
+   `attention_output.wgsl` também é `workgroup_size(1)`: uma invocação por
+   `(token*cabeça, dimensão)` varre todas as posições para achar o máximo,
+   somar e ponderar os `V`. Há ainda um buffer global de `scores`, uma
+   segunda submissão e uma barreira entre eles. Em decode com contexto 128
+   são 32×128 grupos de 1 thread por camada; em prefill, centenas de milhares.
+3. **Gemma 4 fora do plano residente (e Qwen4 também).**
+   `gemma4/math.rs::linear_into` copia a ativação do host para um `Tensor` e
+   chama `backend.mat_vec` a cada projeção: cada chamada faz upload, submissão,
+   espera de fence e readback. São ~350 idas e voltas por token; além disso
+   `attention_windowed` cai no fallback escalar do host
+   (`lobster-core-backend/src/attention.rs`), GELU, PLE e softcap rodam no
+   host e `mat_vec_group` cai no laço padrão (uma submissão por produto). O
+   `device_forward.rs` existente só atende o Llama.
+4. **Cache de pesos com orçamento fixo de 1 GiB.**
+   `cache.rs::WEIGHT_CACHE_BUDGET_BYTES = 1 << 30` e
+   `runtime/backend.rs::create_backend` usa `VulkanBackend::new()`. O
+   TinyLlama (0,62 GB) cabe; os pesos lineares do Gemma 4 passam de 1 GiB
+   (o arquivo tem 3,1 GB, sendo 1,61 GB da tabela PLE Q5_K que fica no host),
+   então o LRU expulsa e reenvia pesos a cada token. Em p128 o decode cai para
+   0,97 tok/s somando isso à atenção no host. Não há env nem flag para
+   aumentar o orçamento.
+5. **Operações agrupadas e fusões inexistentes no Vulkan.**
+   `mat_vec_group` (Q/K/V, gate/up), `mat_mul_group`, `mat_vec_many` e
+   `mat_mul_id` usam as implementações padrão do trait (laço de `mat_vec`/
+   `mat_mul`), cada produto com seu despacho. `swiglu` e `add` residual são
+   despachos separados com barreira entre eles.
+6. **Uma barreira global por despacho e descritores realocados a cada plano.**
+   `plan/record.rs` emite `vkCmdPipelineBarrier(COMPUTE|TRANSFER →
+   COMPUTE)` antes de cada despacho, e o commit zera o pool, aloca um
+   descriptor set por despacho e atualiza os cinco bindings. São ~200
+   despachos por token no TinyLlama (mais em Gemma 4/Qwen4); funciona, mas o
+   custo cresce com o número de operações.
+7. **GEMV de decode com sobra de trabalho.**
+   Os shaders `mat_mul_q4_k/q6_k/quant` usam 64 threads por linha, com
+   `block_reduce` de 6 estágios × 2 `workgroupBarrier` (12 barreiras) e
+   leitura de pesos em `u32` escalar com `read_u8`; cada chunk decodifica
+   cabeçalho/escalas de novo. Linhas estreitas (ex.: `attn_k/v` com 256
+   colunas = 8 chunks) deixam 56 das 64 threads ociosas.
+8. **Cobertura de tipos insuficiente para os próximos modelos.**
+   `host.rs::quant_format_id` só aceita Q8_0, Q4_0, Q4_K e Q6_K. Faltam
+   Q5_K (down dos especialistas Qwen4, gate/up 32–39), IQ4_XS (gate/up 0–7 e
+   32–39), IQ4_NL (PLE) e BF16 (indexador/PLE do Qwen4; no Gemma 4 o
+   `per_layer_model_proj` já é convertido para F32 na carga). Peso F16 denso é
+   convertido para F32 no host, dobrando upload e VRAM.
+9. **Qwen4: operações e memória.**
+   MoE (`mat_vec_group`/`mat_vec_many`/`mat_mul_id`), HC (`mix`/`combine`),
+   delta net (projeções + recorrência), QSA (atenção + indexador + cache
+   híbrido F32/F16), PLE (gather da tabela Q5_K de 11,5 GB no shard 2),
+   IMRoPE por seções e leitura multi-shard. Com 35 GB contra 8 GB de VRAM,
+   nem cabe: exige híbrido CPU/GPU ou streaming por camada/especialista.
+
+## Fases
+
+### Fase 0 — Régua e perfil (curta)
+
+- Script `scripts/bench-vulkan-tinyllama.ps1` com rodadas intercaladas
+  (Vulkan, CPU 4 threads, llama.cpp Vulkan), p16/p128 e decode em ctx 64/128,
+  reportando mediana e faixa.
+- Perfil por operação no Vulkan: `LOBSTER_VULKAN_PROFILE=1` acumulando
+  despachos e tempo por rótulo de operação no plano (e o tempo de commit no
+  host), impresso no `bench`; hoje só há métricas agregadas em
+  `VulkanMetrics`.
+- Teste opt-in `tinyllama_vulkan` no runtime: mesma sequência greedy do CPU
+  no GGUF real, logits dentro da tolerância adotada, e métricas de cache com
+  100% de acerto após a pré-carga.
+- **Critério de saída:** baseline reproduzível e perfil apontando as 5
+  operações mais caras do decode e do prefill.
+
+### Fase 1 — TinyLlama (portão para Gemma 4)
+
+1. **GEMM multi-token no `mat_mul`** (Q4_K, Q6_K, Q8_0, Q4_0 e denso):
+   workgroup por linha processando 4 (ou 8, medir) tokens; o bloco de peso é
+   decodificado uma vez e acumulado em N registradores de token; cauda do
+   lote repetida e ignorada na escrita, como no `group4` do CPU. Mesmo
+   caminho no plano (`plan/product.rs`) e nas operações síncronas.
+   *Aceite:* em formas do TinyLlama, `mat_mul` ≥ 2,5× o lote de `mat_vec`;
+   paridade com CPU dentro da tolerância; p128 ≥ 369 tok/s (CPU 4 threads).
+2. **Atenção flash em um passe** (`attention_flash.wgsl`): um workgroup por
+   `(token, cabeça)` no decode e um bloco de tokens por workgroup no prefill
+   (reaproveitando K/V), softmax online, GQA, causal, `start_position`,
+   lote e janela opcional (para Gemma 4). Elimina `scores` global, a segunda
+   submissão e a barreira; `attention_scores`/`attention_output` ficam como
+   referência de teste.
+   *Aceite:* paridade com CPU; decode em ctx 128 ≥ decode em ctx 64 (sem a
+   queda atual de 20%); atenção abaixo de 20% do tempo de prefill p128.
+3. **Despachos agrupados e fusões de epílogo:** `mat_vec_group`/
+   `mat_mul_group` nativos (Q/K/V e gate/up num único despacho), SwiGLU
+   aplicado na saída do gate/up (elimina um despacho e um buffer), `add`
+   residual como epílogo do `mat_vec`/`mat_mul` de saída, `rms_norm` onde o
+   perfil justificar; reduzir barreiras e reaproveitar descritores no commit.
+   *Aceite:* queda ≥ 40% no número de despachos por token no Llama e ganho
+   de decode medido contra o baseline da Fase 0.
+4. **GEMV de decode:** leitura de pesos em `uvec4`, decodificação de escalas
+   Q4_K/Q6_K mais enxuta, redução com menos barreiras (ex.: uma barreira e
+   soma final na thread 0), tamanho de workgroup/estratégia por forma
+   (linhas estreitas).
+   *Aceite:* microbench de GEMV nas formas do TinyLlama (ffn 5632×2048,
+   attn 2048×256) e `bench_product_vulkan` mostrando ≥ 60–70% da banda
+   efetiva do RX 7600; decode p16 ≥ 200 tok/s e ctx 128 ≥ 150 tok/s.
+5. **Orçamento de cache e pré-carga:** orçamento automático a partir dos
+   pesos lineares (limitado por uma fração do heap `DEVICE_LOCAL`), com
+   `LOBSTER_VULKAN_CACHE_MB` e flag no CLI para sobrepor; pré-carga de todos
+   os pesos lineares; aviso explícito quando o modelo não couber.
+   *Aceite:* 100% de acerto no decode, carga ≤ 1 s no TinyLlama.
+
+**Meta da Fase 1:** p16 ≥ 250 tok/s, p128 ≥ 370 tok/s, decode ctx 64 ≥ 200
+tok/s, ctx 128 ≥ 150 tok/s (hoje 117–120, 194–197, 129–131 e 102–103).
+Testes do workspace + `tinyllama_vulkan` verdes antes de abrir o portão.
+
+### Fase 2 — Gemma 4 E2B (portão para Qwen4)
+
+1. **Orçamento/pré-carga e KV persistente:** o que a Fase 1 entregou,
+   aplicado aos ~1,2–1,5 GB de pesos lineares do Gemma 4, com KV por camada
+   no dispositivo.
+   *Aceite:* 100% de acerto, carga ≤ 2 s, sem reenvio de pesos no decode.
+2. **Plano residente do Gemma 4** (`gemma4/device_forward.rs`, token e
+   lote): embedding, lineares, QK-norm por cabeça (novo op/shader),
+   RoPE do modelo (conferir variante e bases por camada), atenção flash com
+   janela local/global e MQA (`head_count_kv = 1`), **KV compartilhado**
+   (20 camadas usam o KV de uma camada de origem), GELU-mul (novo op no
+   contrato com padrão escalar no CPU/WGPU), PLE (gather da tabela Q5_K no
+   host por token, subida única, projeção e gates no plano), softcap de
+   logits (host ou shader), escala por camada e residuais.
+   *Aceite:* logits/top-1 iguais ao CPU no GGUF real, nos modos token e
+   lote, com testes opt-in.
+3. **Agrupamentos e fusões específicos:** gate/up e PLE num despacho,
+   epílogos, remoção de cópias host.
+4. **Benchmark intercalado** contra CPU 6 threads: p128/gen 16 e p4/gen 2.
+   **Meta:** p128 ≥ 450 tok/s e decode ≥ 30–60 tok/s (hoje 62,1/0,97;
+   CPU 443,6/14,5).
+
+### Fase 3 — Qwen4 35B-A3B (híbrido)
+
+1. **Tipos faltantes:** Q5_K, IQ4_XS e IQ4_NL em `quant_format_id`, shaders
+   de produto e embedding; BF16/F16 (converter no preload para F32 ou ler
+   nativo). Testes de paridade com CPU por tipo e forma.
+2. **MoE no dispositivo:** arena de pesos/descritores para um despacho
+   agrupado de gate/up (8 especialistas + compartilhado) e de down
+   (`mat_vec_many`), `mat_mul_id` para lote; roteador/top-k decidido por
+   medição (host com sincronização por camada ou shader).
+3. **Camadas específicas:** HC mix/combine, delta net (projeções no plano,
+   recorrência no host ou shader), QSA (atenção + indexador + cache híbrido
+   F32/F16), PLE (gather da tabela Q5_K do shard 2), IMRoPE por seções.
+4. **Memória e hibridismo:** 35 GB > 8 GB. Manter na VRAM os densos Q8_0
+   (1,77 GB) e o compartilhado; avaliar duas rotas com medição:
+   (a) MoE nos especialistas do CPU e densos/atenção na GPU, transferindo o
+   oculto (~8 KB por camada); (b) streaming PCIe dos especialistas
+   selecionados (~560 MB/token de especialistas, piso de ~35 ms/token a
+   16 GB/s, a medir). Prefill em lote.
+5. **Paridade e decisão:** top-1 igual ao CPU em N tokens no GGUF real;
+   comparar com o CPU (~35 tok/s de prefill p128 e ~6 tok/s de decode).
+   **Critério:** se o híbrido não superar o CPU, registrar a decisão e manter
+   o Vulkan oficialmente validado até Gemma 4.
+
+### Fase 4 — Consolidação
+
+Atualizar `docs/notas-shaders-gpu.md`, `FASES.md`, `docs/gemma4.md` e
+`docs/qwen4-moe.md` com números e limites; `cargo fmt`, `clippy -D warnings`
+e testes do workspace; remover exemplos temporários; manter o script de
+benchmark como régua.
+
+## Decisões e riscos
+
+- **Vulkan 1.0 base:** não depender de subgrupos, `coopmat` ou push
+  descriptors sem checar suporte em runtime; se valerem, detectar por
+  extensão e manter fallback.
+- **WGPU não quebra:** novos ops no trait `Backend` entram com implementação
+  padrão; o WGPU só recebe o que for medido como vantajoso.
+- **Paridade numérica:** a GPU muda a ordem de soma em F32; o critério é
+  top-1 (e tolerância por logits), como já adotado em Qwen4.
+- **RX 7600 (8 GB):** Gemma 4 cabe; Qwen4 não. O caminho híbrido é parte do
+  escopo da Fase 3, não um detalhe.
+- **Ganho de fusão:** pode ser menor que o esperado; cada item da Fase 1/2
+  tem medição própria antes de seguir.
+- **Gemma 4:** KV compartilhado, RoPE por camada, PLE e softcap são os
+  pontos delicados de paridade; validar contra CPU antes de otimizar.

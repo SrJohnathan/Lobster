@@ -209,4 +209,5 @@ $d = 'vendor/llama.cpp/ggml/src/ggml-vulkan/vulkan-shaders'
 - Próximos candidatos, somente após novo perfilamento: especialização dos
   shaders quantizados (incluindo Q6_K) por formato, kernels de atenção
   dedicados, redução de barreiras/troca de passes entre despachos e otimização
-  do CPU (repack/layouts e mais paralelismo).
+  do CPU (repack/layouts e mais paralelismo). O plano em fases (TinyLlama →
+  Gemma 4 → Qwen4) está em [vulkan-aprimoramento.md](vulkan-aprimoramento.md).

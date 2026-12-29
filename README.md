@@ -28,6 +28,7 @@ Consulte [Gemma 4](docs/gemma4.md), [LLaVA](docs/llava.md) e
 - [Plano do projeto](Plano%20Lobster%20-%20motor%20de%20infer%C3%AAncia%20GGUF%20em%20Rust%20puro.md)
 - [Fases](FASES.md) e [recursos futuros](FUTURO.md)
 - [Desempenho em CPU](docs/roadmap-desempenho-cpu.md)
+- [Plano de aprimoramento do Vulkan](docs/vulkan-aprimoramento.md)
 - [Diagnóstico e resolução do Q8_0 em CPU](docs/q8-llama-gap.md)
 - [Teste de afinidade no i5-13400F](docs/benchmark-afinidade-cpu.md)
 - [Regras de contribuição](AGENTS.md)
