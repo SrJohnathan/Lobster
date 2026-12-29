@@ -192,6 +192,23 @@ motivos estão nos gargalos 3 e 4 abaixo.
    *Aceite:* microbench de GEMV nas formas do TinyLlama (ffn 5632×2048,
    attn 2048×256) e `bench_product_vulkan` mostrando ≥ 60–70% da banda
    efetiva do RX 7600; decode p16 ≥ 200 tok/s e ctx 128 ≥ 150 tok/s.
+   *Status (29/12/2026):* parcial. `mat_group` (1 token) ganhou caminhos
+   especializados Q4_K (grupos de 64 valores, escalas extraídas dos
+   registradores do cabeçalho) e Q6_K (janela deslizante de palavras, como
+   no kernel dedicado), além do processamento dual-row Q4_K (2 linhas por
+   workgroup) nos modos grupo/add e no SwiGLU gate/up Q4_K — grade ajustada
+   em `plan/group.rs`. `mat_group_multi` recebeu escalas em registradores e
+   Q6_K deslizante (efeito neutro medido no prefill). Mesmo perfil de GPU,
+   `mat_group` caiu de ~57 µs para ~32–45 µs por despacho conforme a sessão
+   (clocks da RX 7600 variam bastante entre execuções); banda efetiva dos
+   produtos lineares (576 MB/token) entre ~145 e ~205 GB/s (50–72% dos
+   288 GB/s teóricos). Régua intercalada (mediana, 5 rodadas): decode
+   ctx64 ~131–157 tok/s, ctx128 ~123–163 tok/s, prefill p16 ~230–249 e
+   p128 ~262–325 tok/s conforme a sessão. As metas de aceite (decode ≥ 200,
+   ctx128 ≥ 150 consistentes, p128 ≥ 370) ainda não estão batidas de forma
+   estável; restam ocupação do kernel multi-token, overhead de host entre
+   tokens e a estratégia para linhas estreitas (attn_k/v com 256 colunas
+   usam 8 das 32 threads por workgroup).
 5. **Orçamento de cache e pré-carga:** orçamento automático a partir dos
    pesos lineares (limitado por uma fração do heap `DEVICE_LOCAL`), com
    `LOBSTER_VULKAN_CACHE_MB` e flag no CLI para sobrepor; pré-carga de todos

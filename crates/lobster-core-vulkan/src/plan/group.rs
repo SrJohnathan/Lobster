@@ -152,7 +152,18 @@ pub(super) fn fused(
         described.push(fused_weight);
     }
     let multi = batch >= 2;
-    let max_rows = described.iter().map(|w| w.rows).max().unwrap_or(0);
+    // No caminho de um token o shader processa produtos Q4_K em pares de
+    // linhas por workgroup; o eixo x da grade conta linhas efetivas por
+    // produto. No modo SwiGLU o par só existe quando gate e up são Q4_K.
+    let all_q4_k = described.iter().all(|w| w.dtype_id == 2);
+    let max_rows = described
+        .iter()
+        .map(|w| {
+            let dual = !multi && w.dtype_id == 2 && (mode != MODE_SWIGLU || all_q4_k);
+            if dual { w.rows.div_ceil(2) } else { w.rows }
+        })
+        .max()
+        .unwrap_or(0);
     let grid_x = to_u32(op, max_rows, "linhas")?;
     let grid_y = to_u32(op, if multi { batch.div_ceil(4) } else { 1 }, "lote")?;
     if grid_x > plan.context.max_work_group_counts[0]

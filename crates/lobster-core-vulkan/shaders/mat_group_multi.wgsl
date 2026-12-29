@@ -149,6 +149,39 @@ fn chunk_q4_0_multi_s0(offset: u32, x0: u32, x1: u32, x2: u32, x3: u32) -> vec4<
     return acc * d;
 }
 
+
+// Escala/minimo Q4_K extraidos dos registradores do cabecalho (slot 0).
+fn scale_byte_regs_s0(y: u32, z: u32, w: u32, j: u32) -> u32 {
+    var word = w;
+    var shift = (j - 8u) * 8u;
+    if (j < 4u) {
+        word = y;
+        shift = j * 8u;
+    } else if (j < 8u) {
+        word = z;
+        shift = (j - 4u) * 8u;
+    }
+    return (word >> shift) & 0xffu;
+}
+
+fn scale_min_regs_s0(y: u32, z: u32, w: u32, j: u32) -> vec2<f32> {
+    if (j < 4u) {
+        let scale = scale_byte_regs_s0(y, z, w, j) & 63u;
+        let min = scale_byte_regs_s0(y, z, w, j + 4u) & 63u;
+        return vec2<f32>(f32(scale), f32(min));
+    }
+    let sj4 = scale_byte_regs_s0(y, z, w, j + 4u);
+    let sjm4 = scale_byte_regs_s0(y, z, w, j - 4u);
+    let sj = scale_byte_regs_s0(y, z, w, j);
+    let scale = (sj4 & 0x0fu) | ((sjm4 >> 6u) << 4u);
+    let min = (sj4 >> 4u) | ((sj >> 6u) << 4u);
+    return vec2<f32>(f32(scale), f32(min));
+}
+
+fn unaligned_s0(prev: u32, next: u32, shift: u32, hi_mask: u32) -> u32 {
+    return (prev >> shift) | ((next << 16u) & hi_mask);
+}
+
 fn chunk_q4_k_multi_s0(
     offset: u32,
     sub: u32,
@@ -162,7 +195,7 @@ fn chunk_q4_k_multi_s0(
     let dmin = f16_to_f32_s0(w0[header] >> 16u);
     let group = sub >> 1u;
     let high = sub & 1u;
-    let sc = scale_min_s0(offset + 4u, group * 2u + high);
+    let sc = scale_min_regs_s0(w0[header + 1u], w0[header + 2u], w0[header + 3u], group * 2u + high);
     let qs_base = (offset + 16u + group * 32u) >> 2u;
     var acc = vec4<f32>(0.0);
     var sum_x = vec4<f32>(0.0);
@@ -210,25 +243,37 @@ fn chunk_q6_k_multi_s0(
     x2: u32,
     x3: u32,
 ) -> vec4<f32> {
+    // Janela deslizante: cada palavra de ql/qh e lida uma vez e recombinada
+    // em registradores, como no kernel dedicado de Q6_K de um token.
     let d = f16_to_f32_s0(read_u16_le_s0(offset + 208u));
     let half = sub >> 2u;
     let quartet = sub & 3u;
-    let ql_base = offset + half * 64u + (quartet & 1u) * 32u;
-    let qh_base = offset + 128u + half * 32u;
+    let ql_byte = offset + half * 64u + (quartet & 1u) * 32u;
+    let qh_byte = offset + 128u + half * 32u;
     let nibble_shift = (quartet >> 1u) * 4u;
     let qh_shift = quartet * 2u;
     let sc_base = offset + 192u + half * 8u + quartet * 2u;
     let sc0 = read_i8_as_f32_s0(sc_base);
     let sc1 = read_i8_as_f32_s0(sc_base + 1u);
+    let shift = (ql_byte & 3u) * 8u;
+    let hi_mask = select(0u, 0xffffffffu, shift != 0u);
+    let ql0 = ql_byte >> 2u;
+    let qh0 = qh_byte >> 2u;
     var acc = vec4<f32>(0.0);
+    var pa = w0[ql0];
+    var ph = w0[qh0];
     for (var k = 0u; k < 8u; k = k + 1u) {
-        let ql_word = read_u32_le_s0(ql_base + k * 4u);
-        let qh_word = read_u32_le_s0(qh_base + k * 4u);
+        let na = w0[ql0 + k + 1u];
+        let nh = w0[qh0 + k + 1u];
+        let qa = unaligned_s0(pa, na, shift, hi_mask);
+        let qh = unaligned_s0(ph, nh, shift, hi_mask);
+        pa = na;
+        ph = nh;
         let q = vec4<f32>(
-            q6_quarter_s0(ql_word, qh_word, 0u, nibble_shift, qh_shift),
-            q6_quarter_s0(ql_word, qh_word, 1u, nibble_shift, qh_shift),
-            q6_quarter_s0(ql_word, qh_word, 2u, nibble_shift, qh_shift),
-            q6_quarter_s0(ql_word, qh_word, 3u, nibble_shift, qh_shift),
+            q6_quarter_s0(qa, qh, 0u, nibble_shift, qh_shift),
+            q6_quarter_s0(qa, qh, 1u, nibble_shift, qh_shift),
+            q6_quarter_s0(qa, qh, 2u, nibble_shift, qh_shift),
+            q6_quarter_s0(qa, qh, 3u, nibble_shift, qh_shift),
         );
         var sc = sc0;
         if (k >= 4u) {
@@ -372,6 +417,39 @@ fn chunk_q4_0_multi_s1(offset: u32, x0: u32, x1: u32, x2: u32, x3: u32) -> vec4<
     return acc * d;
 }
 
+
+// Escala/minimo Q4_K extraidos dos registradores do cabecalho (slot 1).
+fn scale_byte_regs_s1(y: u32, z: u32, w: u32, j: u32) -> u32 {
+    var word = w;
+    var shift = (j - 8u) * 8u;
+    if (j < 4u) {
+        word = y;
+        shift = j * 8u;
+    } else if (j < 8u) {
+        word = z;
+        shift = (j - 4u) * 8u;
+    }
+    return (word >> shift) & 0xffu;
+}
+
+fn scale_min_regs_s1(y: u32, z: u32, w: u32, j: u32) -> vec2<f32> {
+    if (j < 4u) {
+        let scale = scale_byte_regs_s1(y, z, w, j) & 63u;
+        let min = scale_byte_regs_s1(y, z, w, j + 4u) & 63u;
+        return vec2<f32>(f32(scale), f32(min));
+    }
+    let sj4 = scale_byte_regs_s1(y, z, w, j + 4u);
+    let sjm4 = scale_byte_regs_s1(y, z, w, j - 4u);
+    let sj = scale_byte_regs_s1(y, z, w, j);
+    let scale = (sj4 & 0x0fu) | ((sjm4 >> 6u) << 4u);
+    let min = (sj4 >> 4u) | ((sj >> 6u) << 4u);
+    return vec2<f32>(f32(scale), f32(min));
+}
+
+fn unaligned_s1(prev: u32, next: u32, shift: u32, hi_mask: u32) -> u32 {
+    return (prev >> shift) | ((next << 16u) & hi_mask);
+}
+
 fn chunk_q4_k_multi_s1(
     offset: u32,
     sub: u32,
@@ -385,7 +463,7 @@ fn chunk_q4_k_multi_s1(
     let dmin = f16_to_f32_s1(w1[header] >> 16u);
     let group = sub >> 1u;
     let high = sub & 1u;
-    let sc = scale_min_s1(offset + 4u, group * 2u + high);
+    let sc = scale_min_regs_s1(w1[header + 1u], w1[header + 2u], w1[header + 3u], group * 2u + high);
     let qs_base = (offset + 16u + group * 32u) >> 2u;
     var acc = vec4<f32>(0.0);
     var sum_x = vec4<f32>(0.0);
@@ -433,25 +511,37 @@ fn chunk_q6_k_multi_s1(
     x2: u32,
     x3: u32,
 ) -> vec4<f32> {
+    // Janela deslizante: cada palavra de ql/qh e lida uma vez e recombinada
+    // em registradores, como no kernel dedicado de Q6_K de um token.
     let d = f16_to_f32_s1(read_u16_le_s1(offset + 208u));
     let half = sub >> 2u;
     let quartet = sub & 3u;
-    let ql_base = offset + half * 64u + (quartet & 1u) * 32u;
-    let qh_base = offset + 128u + half * 32u;
+    let ql_byte = offset + half * 64u + (quartet & 1u) * 32u;
+    let qh_byte = offset + 128u + half * 32u;
     let nibble_shift = (quartet >> 1u) * 4u;
     let qh_shift = quartet * 2u;
     let sc_base = offset + 192u + half * 8u + quartet * 2u;
     let sc0 = read_i8_as_f32_s1(sc_base);
     let sc1 = read_i8_as_f32_s1(sc_base + 1u);
+    let shift = (ql_byte & 3u) * 8u;
+    let hi_mask = select(0u, 0xffffffffu, shift != 0u);
+    let ql0 = ql_byte >> 2u;
+    let qh0 = qh_byte >> 2u;
     var acc = vec4<f32>(0.0);
+    var pa = w1[ql0];
+    var ph = w1[qh0];
     for (var k = 0u; k < 8u; k = k + 1u) {
-        let ql_word = read_u32_le_s1(ql_base + k * 4u);
-        let qh_word = read_u32_le_s1(qh_base + k * 4u);
+        let na = w1[ql0 + k + 1u];
+        let nh = w1[qh0 + k + 1u];
+        let qa = unaligned_s1(pa, na, shift, hi_mask);
+        let qh = unaligned_s1(ph, nh, shift, hi_mask);
+        pa = na;
+        ph = nh;
         let q = vec4<f32>(
-            q6_quarter_s1(ql_word, qh_word, 0u, nibble_shift, qh_shift),
-            q6_quarter_s1(ql_word, qh_word, 1u, nibble_shift, qh_shift),
-            q6_quarter_s1(ql_word, qh_word, 2u, nibble_shift, qh_shift),
-            q6_quarter_s1(ql_word, qh_word, 3u, nibble_shift, qh_shift),
+            q6_quarter_s1(qa, qh, 0u, nibble_shift, qh_shift),
+            q6_quarter_s1(qa, qh, 1u, nibble_shift, qh_shift),
+            q6_quarter_s1(qa, qh, 2u, nibble_shift, qh_shift),
+            q6_quarter_s1(qa, qh, 3u, nibble_shift, qh_shift),
         );
         var sc = sc0;
         if (k >= 4u) {
@@ -595,6 +685,39 @@ fn chunk_q4_0_multi_s2(offset: u32, x0: u32, x1: u32, x2: u32, x3: u32) -> vec4<
     return acc * d;
 }
 
+
+// Escala/minimo Q4_K extraidos dos registradores do cabecalho (slot 2).
+fn scale_byte_regs_s2(y: u32, z: u32, w: u32, j: u32) -> u32 {
+    var word = w;
+    var shift = (j - 8u) * 8u;
+    if (j < 4u) {
+        word = y;
+        shift = j * 8u;
+    } else if (j < 8u) {
+        word = z;
+        shift = (j - 4u) * 8u;
+    }
+    return (word >> shift) & 0xffu;
+}
+
+fn scale_min_regs_s2(y: u32, z: u32, w: u32, j: u32) -> vec2<f32> {
+    if (j < 4u) {
+        let scale = scale_byte_regs_s2(y, z, w, j) & 63u;
+        let min = scale_byte_regs_s2(y, z, w, j + 4u) & 63u;
+        return vec2<f32>(f32(scale), f32(min));
+    }
+    let sj4 = scale_byte_regs_s2(y, z, w, j + 4u);
+    let sjm4 = scale_byte_regs_s2(y, z, w, j - 4u);
+    let sj = scale_byte_regs_s2(y, z, w, j);
+    let scale = (sj4 & 0x0fu) | ((sjm4 >> 6u) << 4u);
+    let min = (sj4 >> 4u) | ((sj >> 6u) << 4u);
+    return vec2<f32>(f32(scale), f32(min));
+}
+
+fn unaligned_s2(prev: u32, next: u32, shift: u32, hi_mask: u32) -> u32 {
+    return (prev >> shift) | ((next << 16u) & hi_mask);
+}
+
 fn chunk_q4_k_multi_s2(
     offset: u32,
     sub: u32,
@@ -608,7 +731,7 @@ fn chunk_q4_k_multi_s2(
     let dmin = f16_to_f32_s2(w2[header] >> 16u);
     let group = sub >> 1u;
     let high = sub & 1u;
-    let sc = scale_min_s2(offset + 4u, group * 2u + high);
+    let sc = scale_min_regs_s2(w2[header + 1u], w2[header + 2u], w2[header + 3u], group * 2u + high);
     let qs_base = (offset + 16u + group * 32u) >> 2u;
     var acc = vec4<f32>(0.0);
     var sum_x = vec4<f32>(0.0);
@@ -656,25 +779,37 @@ fn chunk_q6_k_multi_s2(
     x2: u32,
     x3: u32,
 ) -> vec4<f32> {
+    // Janela deslizante: cada palavra de ql/qh e lida uma vez e recombinada
+    // em registradores, como no kernel dedicado de Q6_K de um token.
     let d = f16_to_f32_s2(read_u16_le_s2(offset + 208u));
     let half = sub >> 2u;
     let quartet = sub & 3u;
-    let ql_base = offset + half * 64u + (quartet & 1u) * 32u;
-    let qh_base = offset + 128u + half * 32u;
+    let ql_byte = offset + half * 64u + (quartet & 1u) * 32u;
+    let qh_byte = offset + 128u + half * 32u;
     let nibble_shift = (quartet >> 1u) * 4u;
     let qh_shift = quartet * 2u;
     let sc_base = offset + 192u + half * 8u + quartet * 2u;
     let sc0 = read_i8_as_f32_s2(sc_base);
     let sc1 = read_i8_as_f32_s2(sc_base + 1u);
+    let shift = (ql_byte & 3u) * 8u;
+    let hi_mask = select(0u, 0xffffffffu, shift != 0u);
+    let ql0 = ql_byte >> 2u;
+    let qh0 = qh_byte >> 2u;
     var acc = vec4<f32>(0.0);
+    var pa = w2[ql0];
+    var ph = w2[qh0];
     for (var k = 0u; k < 8u; k = k + 1u) {
-        let ql_word = read_u32_le_s2(ql_base + k * 4u);
-        let qh_word = read_u32_le_s2(qh_base + k * 4u);
+        let na = w2[ql0 + k + 1u];
+        let nh = w2[qh0 + k + 1u];
+        let qa = unaligned_s2(pa, na, shift, hi_mask);
+        let qh = unaligned_s2(ph, nh, shift, hi_mask);
+        pa = na;
+        ph = nh;
         let q = vec4<f32>(
-            q6_quarter_s2(ql_word, qh_word, 0u, nibble_shift, qh_shift),
-            q6_quarter_s2(ql_word, qh_word, 1u, nibble_shift, qh_shift),
-            q6_quarter_s2(ql_word, qh_word, 2u, nibble_shift, qh_shift),
-            q6_quarter_s2(ql_word, qh_word, 3u, nibble_shift, qh_shift),
+            q6_quarter_s2(qa, qh, 0u, nibble_shift, qh_shift),
+            q6_quarter_s2(qa, qh, 1u, nibble_shift, qh_shift),
+            q6_quarter_s2(qa, qh, 2u, nibble_shift, qh_shift),
+            q6_quarter_s2(qa, qh, 3u, nibble_shift, qh_shift),
         );
         var sc = sc0;
         if (k >= 4u) {
