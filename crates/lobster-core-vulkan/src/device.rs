@@ -66,6 +66,9 @@ pub(crate) struct Context {
     /// Lajes de memória de dispositivo compartilhadas entre buffers.
     pub(crate) slabs: crate::slab::SlabPool,
     pub(crate) max_storage_buffer_range: u64,
+    /// Soma dos heaps `DEVICE_LOCAL` do dispositivo, usada no orçamento
+    /// automático do cache de pesos.
+    pub(crate) device_local_bytes: u64,
     /// Limites de grupos de trabalho por eixo (`maxComputeWorkGroupCount`).
     pub(crate) max_work_group_counts: [u32; 3],
     pub(crate) live_bytes: u64,
@@ -179,7 +182,16 @@ impl VulkanBackend {
     /// [`VulkanError::Shader`] para falhas de criação de pipelines a partir do
     /// SPIR-V gerado em tempo de build.
     pub fn new() -> Result<Self, VulkanError> {
-        Self::new_with_weight_budget(crate::cache::WEIGHT_CACHE_BUDGET_BYTES)
+        let env_budget = std::env::var("LOBSTER_VULKAN_CACHE_MB")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb.saturating_mul(1 << 20));
+        let data = Context::create(env_budget)?;
+        Ok(Self {
+            info: data.info,
+            state: Mutex::new(data.context),
+        })
     }
 
     /// Inicializa o backend com um orçamento explícito de cache de pesos.
@@ -193,7 +205,7 @@ impl VulkanBackend {
     ///
     /// Retorna os mesmos erros de [`new`](Self::new).
     pub fn new_with_weight_budget(weight_cache_budget: u64) -> Result<Self, VulkanError> {
-        let data = Context::create(weight_cache_budget)?;
+        let data = Context::create(Some(weight_cache_budget))?;
         Ok(Self {
             info: data.info,
             state: Mutex::new(data.context),

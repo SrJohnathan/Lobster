@@ -22,6 +22,8 @@ pub struct BenchOptions {
     pub threads: usize,
     /// Backend concreto (CPU por padrão).
     pub backend: BackendKind,
+    /// Orçamento fixo do cache de pesos Vulkan em bytes (`None` = automático).
+    pub vulkan_cache_bytes: Option<u64>,
 }
 
 impl BenchOptions {
@@ -37,6 +39,7 @@ impl BenchOptions {
             context: 256,
             threads,
             backend: BackendKind::Cpu,
+            vulkan_cache_bytes: None,
         }
     }
 
@@ -79,7 +82,7 @@ fn parse_usize(flag: &str, value: Option<&String>) -> Result<usize, String> {
 pub fn parse(args: &[String]) -> Result<BenchOptions, String> {
     let Some(first) = args.first() else {
         return Err(
-            "uso: lobster bench <arquivo.gguf> [--prompt N] [--gen N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu]"
+            "uso: lobster bench <arquivo.gguf> [--prompt N] [--gen N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu] [--vulkan-cache-mb N]"
                 .to_owned(),
         );
     };
@@ -97,6 +100,9 @@ pub fn parse(args: &[String]) -> Result<BenchOptions, String> {
             "--context" => options.context = parse_usize(flag, value)?,
             "--threads" => options.threads = parse_usize(flag, value)?,
             "--backend" => options.backend = args::parse_backend(flag, value)?,
+            "--vulkan-cache-mb" => {
+                options.vulkan_cache_bytes = args::parse_vulkan_cache_mb(flag, value)?
+            }
             other => return Err(format!("opção desconhecida em bench: {other}")),
         }
         index += 2;
@@ -133,8 +139,13 @@ fn rate(count: usize, seconds: f64) -> f64 {
 pub fn run(options: &BenchOptions) -> Result<(), String> {
     options.validate()?;
     let load_start = Instant::now();
-    let runtime = Runtime::open_with_backend(&options.path, options.backend, options.threads)
-        .map_err(|err| err.to_string())?;
+    let runtime = Runtime::open_with_backend_and_cache_budget(
+        &options.path,
+        options.backend,
+        options.threads,
+        options.vulkan_cache_bytes,
+    )
+    .map_err(|err| err.to_string())?;
     let load_s = load_start.elapsed().as_secs_f64();
 
     let n_vocab = runtime.config().n_vocab;
@@ -221,6 +232,11 @@ mod tests {
         assert_eq!(options.context, 8);
         assert_eq!(options.threads, 3);
         assert_eq!(options.backend, BackendKind::Vulkan);
+        assert_eq!(options.vulkan_cache_bytes, None);
+
+        let options =
+            parse(&args(&["m.gguf", "--vulkan-cache-mb", "512"])).expect("orçamento Vulkan");
+        assert_eq!(options.vulkan_cache_bytes, Some(512 << 20));
     }
 
     #[test]
@@ -233,5 +249,7 @@ mod tests {
         assert!(parse(&args(&["m.gguf", "--threads", "0"])).is_err());
         assert!(parse(&args(&["m.gguf", "--context", "4"])).is_err());
         assert!(parse(&args(&["m.gguf", "--backend", "metal"])).is_err());
+        assert!(parse(&args(&["m.gguf", "--vulkan-cache-mb", "0"])).is_err());
+        assert!(parse(&args(&["m.gguf", "--vulkan-cache-mb", "x"])).is_err());
     }
 }

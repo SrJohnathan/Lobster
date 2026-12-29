@@ -140,6 +140,53 @@ fn preload_envia_peso_uma_vez_e_plano_reutiliza_cache() {
 }
 
 #[test]
+fn preload_automatico_mantem_pesos_sem_eviccao() {
+    if std::env::var_os("LOBSTER_VULKAN_CACHE_MB").is_some() {
+        return;
+    }
+    let Ok(vulkan) = lobster_core_vulkan::VulkanBackend::new() else {
+        return;
+    };
+    let weight_a = t32(&[2, 4], &values(0x1111, 8));
+    let weight_b = t32(&[2, 4], &values(0x2222, 8));
+    let input = t32(&[4], &values(0x3333, 4));
+    let mut out = Tensor::zeros_f32(Shape::new(vec![2])).expect("saída");
+
+    vulkan
+        .preload_weights(&[&weight_a, &weight_b])
+        .expect("preload automático");
+    let after_preload = vulkan.metrics();
+    assert_eq!(after_preload.weight_cache_misses, 2);
+    assert_eq!(after_preload.weight_cache_evictions, 0);
+
+    vulkan.mat_vec(&weight_a, &input, &mut out).expect("A");
+    vulkan.mat_vec(&weight_b, &input, &mut out).expect("B");
+    let after_use = vulkan.metrics();
+    assert_eq!(after_use.weight_cache_hits, 2);
+    assert_eq!(after_use.weight_cache_misses, 2);
+    assert_eq!(after_use.weight_cache_evictions, 0);
+}
+
+#[test]
+fn orcamento_explicito_limita_cache_e_nao_cresce() {
+    let Ok(vulkan) = lobster_core_vulkan::VulkanBackend::new_with_weight_budget(1) else {
+        return;
+    };
+    let weight_a = t32(&[2, 4], &values(0x1111, 8));
+    let weight_b = t32(&[2, 4], &values(0x2222, 8));
+
+    vulkan
+        .preload_weights(&[&weight_a])
+        .expect("preload A com orçamento explícito");
+    vulkan
+        .preload_weights(&[&weight_b])
+        .expect("preload B com orçamento explícito");
+    let metrics = vulkan.metrics();
+    assert_eq!(metrics.weight_cache_misses, 2);
+    assert_eq!(metrics.weight_cache_evictions, 1);
+}
+
+#[test]
 fn attach_kv_cache_envia_uma_vez_e_reutiliza_buffers() {
     let Some(vulkan) = backend_or_skip() else {
         return;

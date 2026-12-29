@@ -68,15 +68,24 @@ impl FromStr for BackendKind {
 /// Instancia o backend concreto escolhido.
 ///
 /// `threads` só é usado por [`BackendKind::Cpu`]; para os backends GPU é
-/// ignorado. Falhas de inicialização de GPU (adaptador indisponível,
-/// dispositivo ou shader) retornam [`BackendError::ExecutionFailed`].
+/// ignorado. `vulkan_cache_bytes`, quando presente, fixa o orçamento do cache
+/// de pesos Vulkan; `None` usa o orçamento automático (ou o ambiente). Falhas
+/// de inicialização de GPU (adaptador indisponível, dispositivo ou shader)
+/// retornam [`BackendError::ExecutionFailed`].
 pub(crate) fn create_backend(
     kind: BackendKind,
     threads: usize,
+    vulkan_cache_bytes: Option<u64>,
 ) -> Result<Box<dyn Backend>, BackendError> {
     match kind {
         BackendKind::Cpu => Ok(Box::new(CpuBackend::with_threads(threads)?)),
-        BackendKind::Vulkan => Ok(Box::new(VulkanBackend::new().map_err(BackendError::from)?)),
+        BackendKind::Vulkan => {
+            let backend = match vulkan_cache_bytes {
+                Some(bytes) => VulkanBackend::new_with_weight_budget(bytes),
+                None => VulkanBackend::new(),
+            };
+            Ok(Box::new(backend.map_err(BackendError::from)?))
+        }
         BackendKind::Wgpu => Ok(Box::new(WgpuBackend::new().map_err(BackendError::from)?)),
     }
 }

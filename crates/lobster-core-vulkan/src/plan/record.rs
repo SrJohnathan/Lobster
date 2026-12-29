@@ -250,7 +250,7 @@ pub(super) fn commit(plan: &mut VulkanPlan<'_>) -> Result<(), BackendError> {
                 .filter(|command| matches!(command, PlanCommand::Copy(_)))
                 .count();
             profile::line(format_args!(
-                "plan dispatches={} copies={} barriers={} readbacks={} prepare={:.1}us desc={:.1}us record={:.1}us submit={:.1}us wait={:.1}us total={:.1}us",
+                "plan dispatches={} copies={} barriers={} readbacks={} prepare={:.1}us desc={:.1}us record={:.1}us submit={:.1}us wait={:.1}us total={:.1}us cache_hits={} cache_misses={} cache_evictions={} cache_budget={}",
                 dispatch_count,
                 copies,
                 tracker.emitted(),
@@ -261,6 +261,10 @@ pub(super) fn commit(plan: &mut VulkanPlan<'_>) -> Result<(), BackendError> {
                 profile::micros(record_end, submit_end),
                 profile::micros(submit_end, wait_end),
                 profile::micros(commit_start, wait_end),
+                context.metrics.weight_cache_hits,
+                context.metrics.weight_cache_misses,
+                context.metrics.weight_cache_evictions,
+                context.weight_cache.budget(),
             ));
         }
     }

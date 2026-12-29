@@ -56,6 +56,9 @@ fn padroes_e_opcoes() {
     assert_eq!(options.reasoning_effort, Some(ReasoningEffort::Low));
     assert_eq!(options.enable_thinking, Some(false));
     assert!(!options.preserve_thinking);
+
+    let options = parse(&args(&["m.gguf", "--vulkan-cache-mb", "1024"])).expect("orçamento Vulkan");
+    assert_eq!(options.vulkan_cache_bytes, Some(1024 << 20));
 }
 
 #[test]
@@ -69,4 +72,6 @@ fn argumentos_invalidos() {
     assert!(parse(&args(&["m.gguf", "--max", "x"])).is_err());
     assert!(parse(&args(&["m.gguf", "--reasoning-effort", "extremo"])).is_err());
     assert!(parse(&args(&["m.gguf", "--enable-thinking", "talvez"])).is_err());
+    assert!(parse(&args(&["m.gguf", "--vulkan-cache-mb", "0"])).is_err());
+    assert!(parse(&args(&["m.gguf", "--vulkan-cache-mb", "x"])).is_err());
 }

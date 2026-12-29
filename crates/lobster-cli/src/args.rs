@@ -34,6 +34,23 @@ pub(crate) fn parse_u64(flag: &str, value: Option<&String>) -> Result<u64, Strin
         .map_err(|_| format!("valor inválido para {flag}: {value}"))
 }
 
+/// Lê o orçamento do cache de pesos Vulkan em MiB e devolve em bytes.
+///
+/// Rejeita zero e valores que multiplicados por 1 MiB não cabem em `u64`.
+pub(crate) fn parse_vulkan_cache_mb(
+    flag: &str,
+    value: Option<&String>,
+) -> Result<Option<u64>, String> {
+    let mb = parse_u64(flag, value)?;
+    if mb == 0 {
+        return Err(format!("{flag} precisa ser maior que zero"));
+    }
+    let bytes = mb
+        .checked_mul(1 << 20)
+        .ok_or_else(|| format!("{flag}: valor grande demais"))?;
+    Ok(Some(bytes))
+}
+
 /// Aplica uma opção de amostragem reconhecida em `sampling`.
 ///
 /// Retorna `Ok(true)` quando a opção pertence à amostragem (e foi aplicada) ou

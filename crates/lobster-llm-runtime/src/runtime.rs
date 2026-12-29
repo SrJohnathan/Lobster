@@ -74,6 +74,30 @@ impl Runtime {
         Self::from_gguf_set_with_backend(&set, backend, threads)
     }
 
+    /// Abre um arquivo GGUF e seleciona explicitamente o backend, com um
+    /// orçamento fixo opcional de cache de pesos para o Vulkan (em bytes).
+    ///
+    /// `None` mantém o orçamento automático (ou `LOBSTER_VULKAN_CACHE_MB`);
+    /// o valor só se aplica ao [`BackendKind::Vulkan`].
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`open_with_backend`](Self::open_with_backend).
+    pub fn open_with_backend_and_cache_budget(
+        path: impl AsRef<Path>,
+        backend: BackendKind,
+        threads: usize,
+        vulkan_cache_bytes: Option<u64>,
+    ) -> Result<Self, RuntimeError> {
+        let set = GgufSet::open(path)?;
+        Self::from_gguf_set_with_backend_and_cache_budget(
+            &set,
+            backend,
+            threads,
+            vulkan_cache_bytes,
+        )
+    }
+
     /// Carrega o modelo a partir de um conjunto de shards com backend CPU em 1 thread.
     ///
     /// Aceita arquivo único ou conjunto dividido, inclusive o Qwen4 de dois
@@ -111,7 +135,27 @@ impl Runtime {
         threads: usize,
     ) -> Result<Self, RuntimeError> {
         let model = Model::load(set)?;
-        Self::build(model, backend, threads)
+        Self::build(model, backend, threads, None)
+    }
+
+    /// Carrega o modelo a partir de um conjunto de shards com backend
+    /// explícito e orçamento opcional de cache de pesos Vulkan (em bytes).
+    ///
+    /// `None` mantém o orçamento automático (ou `LOBSTER_VULKAN_CACHE_MB`);
+    /// o valor só se aplica ao [`BackendKind::Vulkan`].
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de
+    /// [`from_gguf_set_with_backend`](Self::from_gguf_set_with_backend).
+    pub fn from_gguf_set_with_backend_and_cache_budget(
+        set: &GgufSet,
+        backend: BackendKind,
+        threads: usize,
+        vulkan_cache_bytes: Option<u64>,
+    ) -> Result<Self, RuntimeError> {
+        let model = Model::load(set)?;
+        Self::build(model, backend, threads, vulkan_cache_bytes)
     }
 
     /// Carrega o modelo a partir de um GGUF já aberto com backend CPU em 1 thread.
@@ -149,12 +193,17 @@ impl Runtime {
         threads: usize,
     ) -> Result<Self, RuntimeError> {
         let model = Model::load_file(gguf)?;
-        Self::build(model, backend, threads)
+        Self::build(model, backend, threads, None)
     }
 
     // Selecione o backend, pré-carrega os pesos e monta o runtime.
-    fn build(model: Model, backend: BackendKind, threads: usize) -> Result<Self, RuntimeError> {
-        let selected = create_backend(backend, threads)?;
+    fn build(
+        model: Model,
+        backend: BackendKind,
+        threads: usize,
+        vulkan_cache_bytes: Option<u64>,
+    ) -> Result<Self, RuntimeError> {
+        let selected = create_backend(backend, threads, vulkan_cache_bytes)?;
         model.preload(selected.as_ref())?;
         // O WGPU compila/aciona pipelines sob demanda no primeiro uso; um
         // forward mínimo na carga move esse custo para fora do primeiro

@@ -28,6 +28,8 @@ pub struct GenerateOptions {
     pub threads: usize,
     /// Backend concreto (CPU por padrão).
     pub backend: BackendKind,
+    /// Orçamento fixo do cache de pesos Vulkan em bytes (`None` = automático).
+    pub vulkan_cache_bytes: Option<u64>,
     /// Parâmetros de amostragem.
     pub sampling: SamplingParams,
     /// Sequências de parada opcionais.
@@ -48,6 +50,7 @@ impl GenerateOptions {
             context: 512,
             threads,
             backend: BackendKind::Cpu,
+            vulkan_cache_bytes: None,
             sampling: SamplingParams::default(),
             stop: Vec::new(),
         }
@@ -82,7 +85,7 @@ impl GenerateOptions {
 /// Retorna mensagem de uso ou validação para argumentos inválidos.
 pub fn parse(args: &[String]) -> Result<GenerateOptions, String> {
     let Some(first) = args.first() else {
-        return Err("uso: lobster generate <arquivo.gguf> --prompt TEXTO [--max N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed N]".to_owned());
+        return Err("uso: lobster generate <arquivo.gguf> --prompt TEXTO [--max N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu] [--vulkan-cache-mb N] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed N]".to_owned());
     };
     if first.starts_with('-') {
         return Err("informe o arquivo GGUF antes das opções".to_owned());
@@ -114,6 +117,9 @@ pub fn parse(args: &[String]) -> Result<GenerateOptions, String> {
             "--context" => options.context = args::parse_usize(flag, value)?,
             "--threads" | "-t" => options.threads = args::parse_usize(flag, value)?,
             "--backend" => options.backend = args::parse_backend(flag, value)?,
+            "--vulkan-cache-mb" => {
+                options.vulkan_cache_bytes = args::parse_vulkan_cache_mb(flag, value)?
+            }
             "--stop" => options.stop.push(
                 value
                     .cloned()
@@ -140,8 +146,13 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     options.validate()?;
     let set = GgufSet::open(&options.path).map_err(|err| err.to_string())?;
     let tokenizer = Tokenizer::from_gguf(set.primary()).map_err(|err| err.to_string())?;
-    let runtime = Runtime::from_gguf_set_with_backend(&set, options.backend, options.threads)
-        .map_err(|err| err.to_string())?;
+    let runtime = Runtime::from_gguf_set_with_backend_and_cache_budget(
+        &set,
+        options.backend,
+        options.threads,
+        options.vulkan_cache_bytes,
+    )
+    .map_err(|err| err.to_string())?;
 
     let vision = crate::generate_vision::VisionPrompt::prepare(options, &tokenizer)?;
     let prompt_ids = if let Some(vision) = &vision {
@@ -271,6 +282,16 @@ mod tests {
         assert_eq!(options.sampling.repetition_penalty, 1.2);
         assert_eq!(options.sampling.repeat_last_n, 16);
         assert_eq!(options.sampling.seed, 7);
+
+        let options = parse(&args(&[
+            "m.gguf",
+            "--prompt",
+            "x",
+            "--vulkan-cache-mb",
+            "256",
+        ]))
+        .expect("orçamento Vulkan");
+        assert_eq!(options.vulkan_cache_bytes, Some(256 << 20));
     }
 
     #[test]
@@ -285,5 +306,25 @@ mod tests {
         assert!(parse(&args(&["m.gguf", "--prompt", "x", "--threads", "0"])).is_err());
         assert!(parse(&args(&["m.gguf", "--prompt", "x", "--backend", "metal"])).is_err());
         assert!(parse(&args(&["m.gguf", "--prompt", "x", "--top-p", "0"])).is_err());
+        assert!(
+            parse(&args(&[
+                "m.gguf",
+                "--prompt",
+                "x",
+                "--vulkan-cache-mb",
+                "0"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse(&args(&[
+                "m.gguf",
+                "--prompt",
+                "x",
+                "--vulkan-cache-mb",
+                "x"
+            ]))
+            .is_err()
+        );
     }
 }

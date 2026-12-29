@@ -28,7 +28,7 @@ struct Selection {
 
 impl Context {
     /// Carrega o loader, seleciona o dispositivo e cria o contexto lógico.
-    pub(crate) fn create(weight_cache_budget: u64) -> Result<Created, VulkanError> {
+    pub(crate) fn create(weight_cache_budget: Option<u64>) -> Result<Created, VulkanError> {
         // SAFETY: `Entry::load` carrega apenas a biblioteca do sistema; todos
         // os handles retornados são validados antes de qualquer uso.
         let entry = unsafe { Entry::load() }.map_err(|err| {
@@ -128,7 +128,12 @@ impl Context {
             pipelines: [vk::Pipeline::null(); ShaderKind::COUNT],
             dummy_buffer: vk::Buffer::null(),
             dummy_memory: vk::DeviceMemory::null(),
-            weight_cache: crate::cache::WeightCache::with_budget(weight_cache_budget),
+            weight_cache: match weight_cache_budget {
+                Some(budget) => crate::cache::WeightCache::with_budget(budget),
+                None => crate::cache::WeightCache::with_auto_budget(
+                    crate::cache::WEIGHT_CACHE_BUDGET_BYTES,
+                ),
+            },
             temp_pool: Vec::new(),
             temp_pool_bytes: 0,
             staging_pool: Vec::new(),
@@ -140,6 +145,7 @@ impl Context {
             memory_flags,
             slabs: crate::slab::SlabPool::new(slab_alignment(&limits)),
             max_storage_buffer_range: selection.info.max_storage_buffer_range,
+            device_local_bytes: device_local_heap_bytes(&memory_properties),
             max_work_group_counts: limits.max_compute_work_group_count,
             live_bytes: 0,
             metrics: VulkanMetrics::default(),
@@ -211,6 +217,24 @@ fn select_device(instance: &ash::Instance) -> Result<Selection, VulkanError> {
             max_storage_buffer_range: u64::from(properties.limits.max_storage_buffer_range),
         },
     })
+}
+
+/// Soma dos tamanhos dos heaps que possuem ao menos um tipo `DEVICE_LOCAL`.
+fn device_local_heap_bytes(properties: &vk::PhysicalDeviceMemoryProperties) -> u64 {
+    let mut total = 0u64;
+    for heap in 0..properties.memory_heap_count as usize {
+        let heap_index = heap as u32;
+        let local = (0..properties.memory_type_count as usize).any(|kind| {
+            properties.memory_types[kind].heap_index == heap_index
+                && properties.memory_types[kind]
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        });
+        if local {
+            total = total.saturating_add(properties.memory_heaps[heap].size);
+        }
+    }
+    total
 }
 
 /// Alinhamento exigido para offsets de bind de buffers nas lajes.

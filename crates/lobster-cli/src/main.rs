@@ -22,15 +22,15 @@ Uso:
   lobster [OPÇÕES]
   lobster inspect <arquivo.gguf>
   lobster bench <arquivo.gguf> [--prompt N] [--gen N] [--context N] [--threads N]
-                 [--backend cpu|vulkan|wgpu]
+                 [--backend cpu|vulkan|wgpu] [--vulkan-cache-mb N]
   lobster generate <arquivo.gguf> --prompt TEXTO [--max N] [--context N] [--threads N]
                    [--mmproj PROJETOR.gguf --image IMAGEM]
-                   [--backend cpu|vulkan|wgpu]
+                   [--backend cpu|vulkan|wgpu] [--vulkan-cache-mb N]
                    [--temp F] [--top-k N] [--top-p F] [--min-p F]
                    [--repeat-penalty F] [--frequency-penalty F] [--presence-penalty F]
                    [--repeat-last-n N] [--seed N] [--stop TEXTO]
   lobster chat <arquivo.gguf> [--system TEXTO] [--message TEXTO] [--max N] [--context N] [--threads N]
-               [--backend cpu|vulkan|wgpu]
+               [--backend cpu|vulkan|wgpu] [--vulkan-cache-mb N]
                [--temp F] [--top-k N] [--top-p F] [--min-p F]
                [--repeat-penalty F] [--frequency-penalty F] [--presence-penalty F]
                [--repeat-last-n N] [--seed N] [--stop TEXTO]
@@ -40,6 +40,7 @@ Opções:
   -V, --version    Exibe a versão
   --backend B      Backend de execução: cpu (padrão), vulkan ou wgpu
   --threads N      Threads do backend CPU (ignorado por vulkan/wgpu)
+  --vulkan-cache-mb N  Orçamento do cache de pesos Vulkan em MiB (padrão: automático)
 
 Comandos:
   inspect          Exibe versão, alinhamento, metadados e tensores de um arquivo GGUF

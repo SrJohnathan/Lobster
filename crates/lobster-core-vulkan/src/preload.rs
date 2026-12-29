@@ -110,6 +110,31 @@ impl<'a> ChunkUploader<'a> {
 }
 
 impl Context {
+    /// Ajusta o orçamento automático do cache para caber todos os pesos
+    /// pré-carregados, limitado a 2/3 da memória `DEVICE_LOCAL` do dispositivo.
+    ///
+    /// Emite um aviso quando os pesos não cabem no orçamento efetivo, pois
+    /// nesse caso eles serão reenviados durante a execução.
+    fn adjust_auto_budget(&mut self, weights: &[&Tensor]) {
+        let mut seen = HashSet::new();
+        let mut total = 0u64;
+        for &tensor in weights {
+            if !seen.insert(tensor.content_id()) {
+                continue;
+            }
+            let bytes = match tensor.as_bytes() {
+                Some(raw) => raw.len() as u64,
+                None => (tensor.len() as u64).saturating_mul(4),
+            };
+            total = total.saturating_add(padded_size(bytes));
+        }
+        let desired = crate::cache::desired_auto_budget(total, self.device_local_bytes);
+        self.weight_cache.set_auto_budget(desired);
+        if let Some(warning) = crate::cache::budget_warning(total, self.weight_cache.budget()) {
+            eprintln!("{warning}");
+        }
+    }
+
     /// Envia em lote os pesos que ainda não estão no cache persistente.
     ///
     /// Duplicatas por `content_id` são enviadas uma única vez. Em caso de erro,
@@ -121,6 +146,7 @@ impl Context {
     ) -> Result<(), BackendError> {
         const OP: &str = "preload_weights";
         self.weight_cache.start_operation();
+        self.adjust_auto_budget(weights);
         let mut seen = HashSet::new();
         let mut pending: Vec<PendingWeight<'a>> = Vec::new();
         let mut hits = 0u64;
