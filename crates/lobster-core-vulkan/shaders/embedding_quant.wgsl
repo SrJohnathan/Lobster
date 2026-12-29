@@ -1,5 +1,5 @@
 // Embedding com tabela quantizada: decodifica um elemento por invocação.
-// dtype: 0 = Q8_0, 1 = Q4_0, 2 = Q4_K, 3 = Q6_K.
+// dtype: 0 = Q8_0, 1 = Q4_0, 2 = Q4_K, 3 = Q6_K, 4 = Q5_K.
 // Layout: grid [ceil(dim / 64), tokens]; cada saída é um f32 em [tokens, dim].
 
 struct Params {
@@ -98,6 +98,28 @@ fn decode_q4_k(offset: u32, within: u32) -> f32 {
     return d * f32(sc.x) * f32(quant) - dmin * f32(sc.y);
 }
 
+fn decode_q5_k(offset: u32, within: u32) -> f32 {
+    let d = f16_to_f32(read_u16(offset));
+    let dmin = f16_to_f32(read_u16(offset + 2u));
+    let group = within / 64u;
+    let rem = within % 64u;
+    let low = rem < 32u;
+    let l = rem % 32u;
+    let byte = read_u8(offset + 48u + group * 32u + l);
+    var quant = 0u;
+    var j = 0u;
+    if (low) {
+        quant = byte & 15u;
+        j = group * 2u;
+    } else {
+        quant = byte >> 4u;
+        j = group * 2u + 1u;
+    }
+    let fifth = (read_u8(offset + 16u + l) >> j) & 1u;
+    let sc = scale_min(offset + 4u, j);
+    return d * f32(sc.x) * f32(quant + 16u * fifth) - dmin * f32(sc.y);
+}
+
 fn decode_q6_k(offset: u32, within: u32) -> f32 {
     let d = f16_to_f32(read_u16(offset + 208u));
     let half = within / 128u;
@@ -147,8 +169,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         value = decode_q4_0(offset, within);
     } else if (dtype == 2u) {
         value = decode_q4_k(offset, within);
-    } else {
+    } else if (dtype == 3u) {
         value = decode_q6_k(offset, within);
+    } else {
+        value = decode_q5_k(offset, within);
     }
     output[token_index * dim + column] = value;
 }

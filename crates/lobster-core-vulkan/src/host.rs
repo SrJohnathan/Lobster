@@ -89,7 +89,8 @@ pub(crate) fn quant_format_id(dtype: lobster_core_tensor::DType) -> Option<u32> 
         DType::Q4_0 => Some(1),
         DType::Q4_K => Some(2),
         DType::Q6_K => Some(3),
-        DType::Q5_K | DType::IQ4_NL | DType::IQ4_XS => None,
+        DType::Q5_K => Some(4),
+        DType::IQ4_NL | DType::IQ4_XS => None,
         DType::F32 | DType::F16 => None,
     }
 }
@@ -139,6 +140,8 @@ mod tests {
         assert_eq!(quant_format_id(DType::Q4_0), Some(1));
         assert_eq!(quant_format_id(DType::Q4_K), Some(2));
         assert_eq!(quant_format_id(DType::Q6_K), Some(3));
+        assert_eq!(quant_format_id(DType::Q5_K), Some(4));
+        assert_eq!(quant_format_id(DType::IQ4_XS), None);
         assert_eq!(quant_format_id(DType::F32), None);
         assert_eq!(quant_format_id(DType::F16), None);
     }

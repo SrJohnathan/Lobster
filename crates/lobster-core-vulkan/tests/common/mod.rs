@@ -9,12 +9,18 @@
 #![allow(dead_code)]
 
 use lobster_core_cpu::CpuBackend;
-use lobster_core_quant::{q4_0, q4_k, q6_k, q8_0};
+use lobster_core_quant::{q4_0, q4_k, q5_k, q6_k, q8_0};
 use lobster_core_tensor::{DType, F16, Shape, Tensor};
 use lobster_core_vulkan::{VulkanBackend, VulkanError};
 
 /// Formatos quantizados exercitados nos testes numéricos.
-pub const FORMATS: [DType; 4] = [DType::Q8_0, DType::Q4_0, DType::Q4_K, DType::Q6_K];
+pub const FORMATS: [DType; 5] = [
+    DType::Q8_0,
+    DType::Q4_0,
+    DType::Q4_K,
+    DType::Q5_K,
+    DType::Q6_K,
+];
 
 /// Cria o backend Vulkan ou retorna `None` quando o ambiente não tem Vulkan.
 pub fn backend_or_skip() -> Option<VulkanBackend> {
@@ -65,6 +71,7 @@ pub fn quantize(dtype: DType, values: &[f32]) -> Vec<u8> {
         DType::Q8_0 => q8_0::quantize_row(values, &mut data),
         DType::Q4_0 => q4_0::quantize_row(values, &mut data),
         DType::Q4_K => q4_k::quantize_row(values, &mut data),
+        DType::Q5_K => q5_k::quantize_row(values, &mut data),
         DType::Q6_K => q6_k::quantize_row(values, &mut data),
         other => panic!("formato não quantizado: {}", other.as_str()),
     };
@@ -100,7 +107,7 @@ pub fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
 /// pode usar ativações Q8_K em Q4_K/Q6_K no x86_64 com AVX2, introduzindo erro
 /// de quantização de ~1%. A tolerância cobre esse caminho.
 pub fn quant_tolerance(dtype: DType) -> f32 {
-    if matches!(dtype, DType::Q4_K | DType::Q6_K) {
+    if matches!(dtype, DType::Q4_K | DType::Q5_K | DType::Q6_K) {
         0.02
     } else {
         1e-4

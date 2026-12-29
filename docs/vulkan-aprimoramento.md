@@ -368,6 +368,13 @@ pendência.
 1. **Tipos faltantes:** Q5_K, IQ4_XS e IQ4_NL em `quant_format_id`, shaders
    de produto e embedding; BF16/F16 (converter no preload para F32 ou ler
    nativo). Testes de paridade com CPU por tipo e forma.
+   *Status (29/12/2026):* Q5_K completo no Vulkan — `quant_format_id` = 4,
+   `chunk_q5_k`/`chunk_q5_k_multi` em `mat_mul_quant.wgsl`/
+   `mat_mul_quant_multi.wgsl` (um token e lote de 4) e `decode_q5_k` em
+   `embedding_quant.wgsl`; `FORMATS` dos testes subiu para 5 tipos e
+   `tests/quant.rs` (mat_vec, F16 entrada/saída, lote e embedding) passa
+   contra o CPU. Faltam IQ4_NL, IQ4_XS e BF16 (não é `DType` ainda); F16
+   denso já é convertido para F32 no upload.
 2. **MoE no dispositivo:** arena de pesos/descritores para um despacho
    agrupado de gate/up (8 especialistas + compartilhado) e de down
    (`mat_vec_many`), `mat_mul_id` para lote; roteador/top-k decidido por

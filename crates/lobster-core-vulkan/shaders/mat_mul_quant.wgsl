@@ -1,5 +1,5 @@
 // Produto matriz-matriz com peso quantizado consumido bloco a bloco.
-// dtype: 0 = Q8_0, 1 = Q4_0, 2 = Q4_K, 3 = Q6_K.
+// dtype: 0 = Q8_0, 1 = Q4_0, 2 = Q4_K, 3 = Q6_K, 4 = Q5_K.
 // Cada grupo de trabalho (64 threads) processa uma linha de saída para um token.
 // O trabalho é dividido em blocos de 32 valores; cada thread consome um bloco
 // de 32 valores por iteração e reduz o somatório parcial no final. Assim todas
@@ -166,6 +166,41 @@ fn chunk_q4_k(offset: u32, sub: u32, x4: u32) -> f32 {
     return acc * (d * sc.x) - sum_x * (dmin * sc.y);
 }
 
+// Bloco Q5_K: d/dmin (0..4), escalas/mínimos (4..16), qh (16..48, bit `sub`
+// do byte `lane`), qs (48..176, 4 grupos de 32 bytes com nibbles pares no
+// baixo e ímpares no alto). `sub` é o sub-bloco de 32 valores (0..8).
+fn chunk_q5_k(offset: u32, sub: u32, x4: u32) -> f32 {
+    let d = f16_to_f32(read_u16_le(offset));
+    let dmin = f16_to_f32(read_u16_le(offset + 2u));
+    let group = sub >> 1u;
+    let high = sub & 1u;
+    let sc = scale_min(offset + 4u, sub);
+    let qs_base = offset + 48u + group * 32u;
+    let qh_base = offset + 16u;
+    var acc = 0.0;
+    var sum_x = 0.0;
+    for (var k = 0u; k < 8u; k = k + 1u) {
+        let word = read_u32_le(qs_base + k * 4u);
+        let bits = read_u32_le(qh_base + k * 4u) >> sub;
+        let fifth = vec4<f32>(
+            f32(bits & 1u),
+            f32((bits >> 8u) & 1u),
+            f32((bits >> 16u) & 1u),
+            f32((bits >> 24u) & 1u),
+        ) * 16.0;
+        var q: vec4<f32>;
+        if (high == 0u) {
+            q = nibbles_low(word) + fifth;
+        } else {
+            q = nibbles_high(word) + fifth;
+        }
+        let xv = input[x4 + k];
+        acc = acc + dot(q, xv);
+        sum_x = sum_x + xv.x + xv.y + xv.z + xv.w;
+    }
+    return acc * (d * sc.x) - sum_x * (dmin * sc.y);
+}
+
 fn q6_quarter(ql_word: u32, qh_word: u32, byte: u32, nibble_shift: u32, qh_shift: u32) -> f32 {
     let ql = (ql_word >> (byte * 8u + nibble_shift)) & 15u;
     let qh = (qh_word >> (byte * 8u + qh_shift)) & 3u;
@@ -261,10 +296,14 @@ fn main(
             let block = chunk >> 3u;
             let sub = chunk & 7u;
             sum = sum + chunk_q4_k(row_offset + block * 144u, sub, x4);
-        } else {
+        } else if (dtype == 3u) {
             let block = chunk >> 3u;
             let sub = chunk & 7u;
             sum = sum + chunk_q6_k(row_offset + block * 210u, sub, x4);
+        } else {
+            let block = chunk >> 3u;
+            let sub = chunk & 7u;
+            sum = sum + chunk_q5_k(row_offset + block * 176u, sub, x4);
         }
         chunk = chunk + 32u;
     }

@@ -1,5 +1,5 @@
 // Produto matriz-matriz em lote com peso quantizado: até 4 tokens por grupo.
-// dtype: 0 = Q8_0, 1 = Q4_0, 2 = Q4_K, 3 = Q6_K.
+// dtype: 0 = Q8_0, 1 = Q4_0, 2 = Q4_K, 3 = Q6_K, 4 = Q5_K.
 // Mesmo contrato de parâmetros do shader de um token:
 // p[0]=dtype, p[1]=rows, p[2]=cols, p[3]=batch, p[4]=row_bytes.
 // O bloco de peso é decodificado uma vez e multiplicado pelos 4 tokens do
@@ -191,6 +191,60 @@ fn chunk_q4_k_multi(
     return acc * scale - sum_x * min;
 }
 
+fn chunk_q5_k_multi(
+    offset: u32,
+    sub: u32,
+    x0: u32,
+    x1: u32,
+    x2: u32,
+    x3: u32,
+) -> vec4<f32> {
+    let d = f16_to_f32(read_u16_le(offset));
+    let dmin = f16_to_f32(read_u16_le(offset + 2u));
+    let group = sub >> 1u;
+    let high = sub & 1u;
+    let sc = scale_min(offset + 4u, sub);
+    let qs_base = offset + 48u + group * 32u;
+    let qh_base = offset + 16u;
+    var acc = vec4<f32>(0.0);
+    var sum_x = vec4<f32>(0.0);
+    for (var k = 0u; k < 8u; k = k + 1u) {
+        let word = read_u32_le(qs_base + k * 4u);
+        let bits = read_u32_le(qh_base + k * 4u) >> sub;
+        let fifth = vec4<f32>(
+            f32(bits & 1u),
+            f32((bits >> 8u) & 1u),
+            f32((bits >> 16u) & 1u),
+            f32((bits >> 24u) & 1u),
+        ) * 16.0;
+        var q: vec4<f32>;
+        if (high == 0u) {
+            q = nibbles_low(word) + fifth;
+        } else {
+            q = nibbles_high(word) + fifth;
+        }
+        let y0 = input[x0 + k];
+        let y1 = input[x1 + k];
+        let y2 = input[x2 + k];
+        let y3 = input[x3 + k];
+        acc = vec4<f32>(
+            acc.x + dot(q, y0),
+            acc.y + dot(q, y1),
+            acc.z + dot(q, y2),
+            acc.w + dot(q, y3),
+        );
+        sum_x = vec4<f32>(
+            sum_x.x + y0.x + y0.y + y0.z + y0.w,
+            sum_x.y + y1.x + y1.y + y1.z + y1.w,
+            sum_x.z + y2.x + y2.y + y2.z + y2.w,
+            sum_x.w + y3.x + y3.y + y3.z + y3.w,
+        );
+    }
+    let scale = d * sc.x;
+    let min = dmin * sc.y;
+    return acc * scale - sum_x * min;
+}
+
 fn q6_quarter(ql_word: u32, qh_word: u32, byte: u32, nibble_shift: u32, qh_shift: u32) -> f32 {
     let ql = (ql_word >> (byte * 8u + nibble_shift)) & 15u;
     let qh = (qh_word >> (byte * 8u + qh_shift)) & 3u;
@@ -285,11 +339,16 @@ fn main(
             let sub = chunk & 7u;
             sum = sum
                 + chunk_q4_k_multi(row_offset + block * 144u, sub, x0, x1, x2, x3);
-        } else {
+        } else if (dtype == 3u) {
             let block = chunk >> 3u;
             let sub = chunk & 7u;
             sum = sum
                 + chunk_q6_k_multi(row_offset + block * 210u, sub, x0, x1, x2, x3);
+        } else {
+            let block = chunk >> 3u;
+            let sub = chunk & 7u;
+            sum = sum
+                + chunk_q5_k_multi(row_offset + block * 176u, sub, x0, x1, x2, x3);
         }
         chunk = chunk + 64u;
     }
