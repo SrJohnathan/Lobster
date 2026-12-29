@@ -6,6 +6,7 @@ use crate::config::{Architecture, LlamaConfig, optional_f32, optional_u32, requi
 use crate::error::ModelError;
 
 mod cache;
+mod device_forward;
 mod math;
 mod model;
 mod per_layer;
@@ -14,7 +15,7 @@ mod profile;
 mod simd;
 
 pub use cache::Gemma4Cache;
-pub use model::{Gemma4Model, Layer};
+pub use model::Gemma4Model;
 pub use profile::{enable as profile_enable, take as profile_take};
 
 /// Dimensões do Gemma 4 e configuração de atenção de cada bloco.

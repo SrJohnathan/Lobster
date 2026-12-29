@@ -21,7 +21,6 @@ pub(super) use scratch::{LinearWorkspace, TokenScratch};
 
 use norms::ModelNorms;
 
-
 pub struct Layer {
     pub norm: Vec<f32>,
     pub q: Tensor,
@@ -336,6 +335,28 @@ impl Gemma4Model {
                     vocab: self.config.summary.n_vocab,
                 });
             }
+        }
+        // O plano residente atende token e lote. Quando o backend não oferece
+        // plano (CPU/WGPU), `forward_plan` devolve `false` antes de tocar o
+        // cache e o caminho de referência abaixo assume.
+        let mut planned = 0usize;
+        while planned < tokens.len() {
+            let end = (planned + self.prefill_chunk).min(tokens.len());
+            let chunk = &tokens[planned..end];
+            let output = (end == tokens.len()).then_some(&mut *logits);
+            let done = match output {
+                Some(out) => {
+                    super::device_forward::forward_plan(self, backend, chunk, cache, Some(out))?
+                }
+                None => super::device_forward::forward_plan(self, backend, chunk, cache, None)?,
+            };
+            if !done {
+                break;
+            }
+            planned = end;
+        }
+        if planned == tokens.len() {
+            return Ok(());
         }
         if tokens.len() == 1 {
             if let Err(err) = self.forward_token(backend, tokens[0] as usize, cache, Some(logits)) {

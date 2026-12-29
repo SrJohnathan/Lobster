@@ -20,7 +20,10 @@ fn expect_dense_vector(
     expect_dense(weight, op)
 }
 
-/// Implementação comum de RMSNorm (uma ou várias linhas).
+/// Implementação comum de RMSNorm (uma linha em rank 1 ou um lote em rank 2).
+///
+/// `batch` é `None` para uma linha em rank 1 e `Some(linhas)` para um lote em
+/// rank 2. O lote de uma linha continua sendo `[1, n]`, como qualquer outro.
 fn rms_norm_impl(
     plan: &mut VulkanPlan<'_>,
     op: &'static str,
@@ -28,11 +31,15 @@ fn rms_norm_impl(
     weight: &Tensor,
     epsilon: f32,
     output: DeviceTensorId,
-    batch: usize,
+    batch: Option<usize>,
 ) -> Result<(), BackendError> {
     let input_dims = plan.tensor(input, op)?.shape.dims().to_vec();
     let n = weight.len();
-    let expected = if batch == 1 { vec![n] } else { vec![batch, n] };
+    let rows = batch.unwrap_or(1);
+    let expected = match batch {
+        Some(lines) => vec![lines, n],
+        None => vec![n],
+    };
     if input_dims != expected {
         return Err(BackendError::ShapeMismatch {
             op,
@@ -47,7 +54,7 @@ fn rms_norm_impl(
     plan.expect_f32_shape(output, op, &expected)?;
     expect_positive(op, "epsilon", epsilon)?;
     let n_u32 = to_u32(op, n, "n")?;
-    let batch_u32 = to_u32(op, batch, "lote")?;
+    let batch_u32 = to_u32(op, rows, "lote")?;
     let mut params = [0u32; 16];
     params[0] = n_u32;
     params[1] = batch_u32;
@@ -80,7 +87,7 @@ pub(super) fn rms_norm(
     epsilon: f32,
     output: DeviceTensorId,
 ) -> Result<(), BackendError> {
-    rms_norm_impl(plan, "rms_norm", input, weight, epsilon, output, 1)
+    rms_norm_impl(plan, "rms_norm", input, weight, epsilon, output, None)
 }
 
 /// Registra RMSNorm em um lote de linhas.
@@ -112,7 +119,7 @@ pub(super) fn rms_norm_batch(
         weight,
         epsilon,
         output,
-        dims[0],
+        Some(dims[0]),
     )
 }
 

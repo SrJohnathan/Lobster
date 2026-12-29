@@ -210,16 +210,29 @@ pub(super) fn copy_rows(
     let total_u32 = u32::try_from(total)
         .map_err(|_| exec_error(OP, "cópia excede u32 elementos".to_owned()))?;
     let mut params = [0u32; 16];
-    params[0] = u32::try_from(row_bytes / 4)
-        .map_err(|_| BackendError::InvalidParameter { op: OP, name: "row_bytes" })?;
-    params[1] = u32::try_from(rows)
-        .map_err(|_| BackendError::InvalidParameter { op: OP, name: "rows" })?;
-    params[2] = u32::try_from(source_stride_bytes / 4)
-        .map_err(|_| BackendError::InvalidParameter { op: OP, name: "stride" })?;
-    params[3] = u32::try_from(source_offset_bytes / 4)
-        .map_err(|_| BackendError::InvalidParameter { op: OP, name: "origem" })?;
-    params[4] = u32::try_from(target_offset_bytes / 4)
-        .map_err(|_| BackendError::InvalidParameter { op: OP, name: "destino" })?;
+    params[0] = u32::try_from(row_bytes / 4).map_err(|_| BackendError::InvalidParameter {
+        op: OP,
+        name: "row_bytes",
+    })?;
+    params[1] = u32::try_from(rows).map_err(|_| BackendError::InvalidParameter {
+        op: OP,
+        name: "rows",
+    })?;
+    params[2] =
+        u32::try_from(source_stride_bytes / 4).map_err(|_| BackendError::InvalidParameter {
+            op: OP,
+            name: "stride",
+        })?;
+    params[3] =
+        u32::try_from(source_offset_bytes / 4).map_err(|_| BackendError::InvalidParameter {
+            op: OP,
+            name: "origem",
+        })?;
+    params[4] =
+        u32::try_from(target_offset_bytes / 4).map_err(|_| BackendError::InvalidParameter {
+            op: OP,
+            name: "destino",
+        })?;
     let source_buffer = source_tensor.buffer;
     let source_size = source_tensor.size;
     let target_buffer = target_tensor.buffer;
@@ -229,7 +242,12 @@ pub(super) fn copy_rows(
         crate::shader::ShaderKind::CopyRows,
         [total_u32.div_ceil(64), 1, 1],
         params,
-        [source_buffer, target_buffer, plan.context.dummy_buffer, plan.context.dummy_buffer],
+        [
+            source_buffer,
+            target_buffer,
+            plan.context.dummy_buffer,
+            plan.context.dummy_buffer,
+        ],
         [source_size, target_size, 4, 4],
     )
 }
