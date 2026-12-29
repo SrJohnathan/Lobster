@@ -10,7 +10,7 @@ use std::fs;
 use std::path::PathBuf;
 
 /// Shaders na ordem dos índices de `ShaderKind` (sem a extensão `.wgsl`).
-const SHADERS: [&str; 26] = [
+const SHADERS: [&str; 27] = [
     "mat_mul_dense",
     "mat_mul_quant",
     "rms_norm",
@@ -37,6 +37,7 @@ const SHADERS: [&str; 26] = [
     "gelu_mul",
     "rope_table",
     "copy_rows",
+    "attention_flash_wide",
 ];
 
 fn main() {

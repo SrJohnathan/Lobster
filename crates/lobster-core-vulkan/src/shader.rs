@@ -34,11 +34,12 @@ pub(crate) enum ShaderKind {
     GeluMul,
     RopeTable,
     CopyRows,
+    AttentionFlashWide,
 }
 
 impl ShaderKind {
     /// Quantidade total de pipelines compilados na criação do backend.
-    pub(crate) const COUNT: usize = 26;
+    pub(crate) const COUNT: usize = 27;
 
     /// Quantidade de operandos por despacho (bindings 1..=8); o binding 0 é
     /// sempre o bloco de parâmetros.
@@ -75,6 +76,7 @@ impl ShaderKind {
         Self::GeluMul,
         Self::RopeTable,
         Self::CopyRows,
+        Self::AttentionFlashWide,
     ];
 
     /// Índice estável no array de pipelines e de módulos SPIR-V.
@@ -106,6 +108,7 @@ impl ShaderKind {
             Self::GeluMul => 23,
             Self::RopeTable => 24,
             Self::CopyRows => 25,
+            Self::AttentionFlashWide => 26,
         }
     }
 
@@ -138,6 +141,7 @@ impl ShaderKind {
             Self::GeluMul => "gelu_mul",
             Self::RopeTable => "rope_table",
             Self::CopyRows => "copy_rows",
+            Self::AttentionFlashWide => "attention_flash_wide",
         }
     }
 
@@ -168,7 +172,7 @@ impl ShaderKind {
             // RoPE opera no lugar sobre o slot 0.
             Self::Rope => (0b0001, 0b0001),
             // Query, chaves e valores lidos; saída no quarto slot.
-            Self::AttentionFlash => (0b0111, 0b1000),
+            Self::AttentionFlash | Self::AttentionFlashWide => (0b0111, 0b1000),
             // Pesos (slots 0..2), entrada (3) e residual (7) lidos; saídas
             // nos slots 4..6. O residual só é lido no modo epílogo, mas a
             // máscara conservadora pode custar uma barreira extra quando o

@@ -112,6 +112,18 @@ fn ensure_scores(
     Ok((buffer, size))
 }
 
+/// Indica se a atenção de um token usa a variante larga (256 threads).
+///
+/// `LOBSTER_ATTN_WIDE=0` força a variante de 64 threads, para comparação A/B.
+fn wide_attention_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LOBSTER_ATTN_WIDE")
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
+}
+
 /// Implementação comum de atenção (query única ou lote).
 #[allow(clippy::too_many_arguments)]
 fn attention_impl(
@@ -221,9 +233,17 @@ fn attention_impl(
     // acima disso mantém o caminho de dois passes como referência, que não
     // implementa janela.
     if head_dim <= 512 {
+        // Com um token só há `n_heads` grupos de trabalho; a variante larga
+        // (256 threads) ocupa mais a GPU. Em lote os grupos já sobram e a de
+        // 64 threads mantém mais trabalho por grupo.
+        let kind = if batch == 1 && wide_attention_enabled() {
+            ShaderKind::AttentionFlashWide
+        } else {
+            ShaderKind::AttentionFlash
+        };
         return plan.push_dispatch(
             op,
-            ShaderKind::AttentionFlash,
+            kind,
             [token_heads_u32, 1, 1],
             params,
             [query_buffer, keys_buffer, values_buffer, output_buffer],

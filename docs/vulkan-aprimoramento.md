@@ -63,7 +63,8 @@ motivos estão nos gargalos 3 e 4 abaixo.
 
 Esses números são o baseline anterior ao plano residente. Com o plano ligado
 (29/12/2026) o Gemma 4 passa a 57,3/72,9 tok/s em p4/gen 2 e 462,2/63,4 em
-p128/gen 16 (ver Fase 2, item 4).
+p128/gen 16 (ver Fase 2, item 4). Um ajuste posterior da atenção no decode
+(`attention_flash_wide`, 256 threads) soma +7–9% no decode medido A/B.
 
 ### Estado dos testes e do Qwen4
 
@@ -346,6 +347,21 @@ pendência.
    As duas metas batem com o plano residente ligado (antes: 62,1 e 0,97 no
    p128). O decode Vulkan fica 3,7× acima do CPU. O item 3 segue aberto:
    ganhos adicionais de fusão não são necessários para a meta.
+
+   *Atenção no decode (29/12/2026):* o perfil por despacho
+   (`LOBSTER_VULKAN_PROFILE=1`, p128/gen 16) mostrou `mat_group` 35%,
+   `attention_flash` 25% (35 despachos × ~100 µs), `mat_mul_q6_k` 9%,
+   `mat_mul_q4_k` 18%; `add` e `gelu_mul` somam 1%, então fusões de epílogo
+   não pagam. Com um token a atenção lança só `n_heads` = 8 groups de 64
+   threads e a GPU fica ociosa. Nova variante `attention_flash_wide.wgsl`
+   (256 threads, 2 acumuladores por thread, head_dim ≤ 512) usada quando
+   `batch == 1`; `LOBSTER_ATTN_WIDE=0` força a de 64 threads para A/B.
+   Atenção: ~100 → ~45 µs por despacho; total GPU do token 14,1 → 10,6 ms.
+   Decode intercalado (mediana de 5 pares, p128/gen 16): 67,6 vs 62,9 tok/s;
+   repetido com gen 64: 49,8 vs 45,6 tok/s (5 de 5 pares a favor). Paridade
+   opt-in mantida (top-1 igual, cosseno 0,9963–0,99998); teste novo
+   `attention_larga_head_dim_acima_de_256_e_varios_blocos` (head_dim 384,
+   seq 1100, dois blocos) em `tests/attention.rs`.
 
 ### Fase 3 — Qwen4 35B-A3B (híbrido)
 
