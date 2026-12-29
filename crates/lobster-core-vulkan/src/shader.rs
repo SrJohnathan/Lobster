@@ -30,11 +30,12 @@ pub(crate) enum ShaderKind {
     MatGroupMulti,
     RopePair,
     MatGroupMulti32,
+    KvScatter,
 }
 
 impl ShaderKind {
     /// Quantidade total de pipelines compilados na criação do backend.
-    pub(crate) const COUNT: usize = 22;
+    pub(crate) const COUNT: usize = 23;
 
     /// Quantidade de operandos por despacho (bindings 1..=8); o binding 0 é
     /// sempre o bloco de parâmetros.
@@ -67,6 +68,7 @@ impl ShaderKind {
         Self::MatGroupMulti,
         Self::RopePair,
         Self::MatGroupMulti32,
+        Self::KvScatter,
     ];
 
     /// Índice estável no array de pipelines e de módulos SPIR-V.
@@ -94,6 +96,7 @@ impl ShaderKind {
             Self::MatGroupMulti => 19,
             Self::RopePair => 20,
             Self::MatGroupMulti32 => 21,
+            Self::KvScatter => 22,
         }
     }
 
@@ -122,6 +125,7 @@ impl ShaderKind {
             Self::MatGroupMulti => "mat_group_multi",
             Self::RopePair => "rope_pair",
             Self::MatGroupMulti32 => "mat_group_multi32",
+            Self::KvScatter => "kv_scatter",
         }
     }
 
@@ -162,6 +166,9 @@ impl ShaderKind {
             }
             // Ambos os tensores são rotacionados no lugar (slots 0 e 1).
             Self::RopePair => (0b0011, 0b0011),
+            // Fontes K/V lidas (slots 0 e 2); destinos do cache escritos
+            // (slots 1 e 3).
+            Self::KvScatter => (0b0101, 0b1010),
         }
     }
 }

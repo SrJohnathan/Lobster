@@ -4,7 +4,7 @@ use ash::vk;
 use lobster_core_backend::{BackendError, DeviceTensorId};
 
 use crate::memory::exec_error;
-use crate::plan::{CopyRegion, VulkanPlan};
+use crate::plan::VulkanPlan;
 use crate::shader::ShaderKind;
 use crate::validate::{checked_count, expect_finite, to_u32};
 
@@ -61,31 +61,33 @@ pub(super) fn append_kv(
             detail: format!("position + count ({end}) excede a capacidade ({capacity})"),
         });
     }
-    let mut k_regions = Vec::with_capacity(count * n_kv);
-    let mut v_regions = Vec::with_capacity(count * n_kv);
-    for t in 0..count {
-        for head in 0..n_kv {
-            let src = ((t * n_kv + head) * head_dim * 4) as u64;
-            let dst = ((head * capacity + position + t) * head_dim * 4) as u64;
-            let size = (head_dim * 4) as u64;
-            k_regions.push(CopyRegion {
-                src_offset: src,
-                dst_offset: dst,
-                size,
-            });
-            v_regions.push(CopyRegion {
-                src_offset: src,
-                dst_offset: dst,
-                size,
-            });
-        }
-    }
+    // Um despacho de computação dispersa K e V do lote para o cache
+    // residente, no lugar de `count * n_kv` regiões de cópia por tensor:
+    // mantém a cadeia no estágio de computação e elimina centenas de
+    // regiões de `vkCmdCopyBuffer` por camada no prefill.
+    let rows = checked_count(OP, count, n_kv, "linhas de K/V")?;
+    let mut params = [0u32; 16];
+    params[0] = to_u32(OP, rows, "linhas de K/V")?;
+    params[1] = to_u32(OP, n_kv, "n_kv")?;
+    params[2] = to_u32(OP, head_dim, "head_dim")?;
+    params[3] = to_u32(OP, capacity, "capacity")?;
+    params[4] = to_u32(OP, position, "position")?;
     let k_buffer = plan.tensor(k, OP)?.buffer;
+    let k_size = plan.tensor(k, OP)?.size;
     let v_buffer = plan.tensor(v, OP)?.buffer;
+    let v_size = plan.tensor(v, OP)?.size;
     let keys_buffer = plan.tensor(keys, OP)?.buffer;
+    let keys_size = plan.tensor(keys, OP)?.size;
     let values_buffer = plan.tensor(values, OP)?.buffer;
-    plan.push_copy(OP, k_buffer, keys_buffer, k_regions)?;
-    plan.push_copy(OP, v_buffer, values_buffer, v_regions)
+    let values_size = plan.tensor(values, OP)?.size;
+    plan.push_dispatch(
+        OP,
+        ShaderKind::KvScatter,
+        [params[0], 1, 1],
+        params,
+        [k_buffer, keys_buffer, v_buffer, values_buffer],
+        [k_size, keys_size, v_size, values_size],
+    )
 }
 
 /// Aloca ou reutiliza o buffer de pontuações da atenção.

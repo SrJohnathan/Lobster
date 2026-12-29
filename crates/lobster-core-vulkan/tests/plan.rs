@@ -187,6 +187,104 @@ fn orcamento_explicito_limita_cache_e_nao_cresce() {
 }
 
 #[test]
+fn append_kv_dispersa_token_e_lote_para_o_cache() {
+    let Some(vulkan) = backend_or_skip() else {
+        return;
+    };
+    let (n_kv, capacity, head_dim) = (2usize, 8usize, 64usize);
+    let kv_shape = vec![n_kv, capacity, head_dim];
+    let mut plan = vulkan
+        .begin_device_plan()
+        .expect("plano")
+        .expect("vulkan oferece plano");
+    let (keys_id, values_id) = plan
+        .attach_kv_cache(
+            0xBEEF,
+            3,
+            &t32(&kv_shape, &values(0x11, n_kv * capacity * head_dim)),
+            &t32(&kv_shape, &values(0x22, n_kv * capacity * head_dim)),
+            2,
+        )
+        .expect("attach inicial");
+    // Lote de 3 tokens nas posições 2..5 (shape [batch, n_kv, head_dim]).
+    let batch = 3usize;
+    let k_src = t32(
+        &[batch, n_kv, head_dim],
+        &values(0x33, batch * n_kv * head_dim),
+    );
+    let v_src = t32(
+        &[batch, n_kv, head_dim],
+        &values(0x44, batch * n_kv * head_dim),
+    );
+    let k_id = plan
+        .alloc(Shape::new(vec![batch, n_kv, head_dim]), DType::F32)
+        .expect("alloc k");
+    plan.upload(k_id, &k_src).expect("upload k");
+    let v_id = plan
+        .alloc(Shape::new(vec![batch, n_kv, head_dim]), DType::F32)
+        .expect("alloc v");
+    plan.upload(v_id, &v_src).expect("upload v");
+    plan.append_kv(keys_id, values_id, k_id, v_id, 2, batch)
+        .expect("append em lote");
+    // Token único logo depois (posição 5, shape [n_kv, head_dim]).
+    let k_one = t32(&[n_kv, head_dim], &values(0x55, n_kv * head_dim));
+    let v_one = t32(&[n_kv, head_dim], &values(0x66, n_kv * head_dim));
+    let k1_id = plan
+        .alloc(Shape::new(vec![n_kv, head_dim]), DType::F32)
+        .expect("alloc k1");
+    plan.upload(k1_id, &k_one).expect("upload k1");
+    let v1_id = plan
+        .alloc(Shape::new(vec![n_kv, head_dim]), DType::F32)
+        .expect("alloc v1");
+    plan.upload(v1_id, &v_one).expect("upload v1");
+    plan.append_kv(keys_id, values_id, k1_id, v1_id, 5, 1)
+        .expect("append token");
+    plan.request_readback(keys_id).expect("readback keys");
+    plan.request_readback(values_id).expect("readback values");
+    plan.commit().expect("commit");
+
+    let mut keys_out = Tensor::zeros_f32(Shape::new(kv_shape.clone())).expect("saída");
+    let mut values_out = Tensor::zeros_f32(Shape::new(kv_shape.clone())).expect("saída");
+    plan.read_output(keys_id, &mut keys_out).expect("ler keys");
+    plan.read_output(values_id, &mut values_out)
+        .expect("ler values");
+    drop(plan);
+
+    let keys = keys_out.as_f32().expect("F32");
+    let cache_values = values_out.as_f32().expect("F32");
+    let k_values = k_src.as_f32().expect("F32");
+    let v_values = v_src.as_f32().expect("F32");
+    for t in 0..batch {
+        for head in 0..n_kv {
+            let src = ((t * n_kv + head) * head_dim)..((t * n_kv + head + 1) * head_dim);
+            let dst = ((head * capacity + 2 + t) * head_dim)
+                ..((head * capacity + 2 + t) * head_dim + head_dim);
+            assert_eq!(&keys[dst.clone()], &k_values[src.clone()]);
+            assert_eq!(&cache_values[dst], &v_values[src]);
+        }
+    }
+    for head in 0..n_kv {
+        let dst = ((head * capacity + 5) * head_dim)..((head * capacity + 5) * head_dim + head_dim);
+        assert_eq!(
+            &keys[dst],
+            &k_one.as_f32().expect("F32")[head * head_dim..(head + 1) * head_dim]
+        );
+    }
+    // Posições fora do intervalo escrito permanecem como o cache inicial
+    // (0..2 enviados no attach com valid_positions = 2).
+    let initial_keys = values(0x11, n_kv * capacity * head_dim);
+    for head in 0..n_kv {
+        for t in 0..2 {
+            let dst =
+                ((head * capacity + t) * head_dim)..((head * capacity + t) * head_dim + head_dim);
+            let src = (head * capacity * head_dim + t * head_dim)
+                ..(head * capacity * head_dim + (t + 1) * head_dim);
+            assert_eq!(&keys[dst], &initial_keys[src]);
+        }
+    }
+}
+
+#[test]
 fn attach_kv_cache_envia_uma_vez_e_reutiliza_buffers() {
     let Some(vulkan) = backend_or_skip() else {
         return;
