@@ -209,6 +209,16 @@ motivos estão nos gargalos 3 e 4 abaixo.
    estável; restam ocupação do kernel multi-token, overhead de host entre
    tokens e a estratégia para linhas estreitas (attn_k/v com 256 colunas
    usam 8 das 32 threads por workgroup).
+   *Tentativas medidas e rejeitadas (29/12/2026):* grupo de 8 tokens no
+   multi-token (`mat_group_multi8`, metade das leituras de peso) ficou
+   ~2,2× mais lento no prefill p128 (4405 µs vs ~1936 µs por despacho):
+   menos workgroups para esconder latência e maior pressão de registradores
+   por thread; removido, mantido o grupo de 4. Instrumentação temporária do
+   forward de token mostrou build do plano ~184 µs e readbacks ~149 µs por
+   token (staging persistentemente mapeado, sem custo relevante de
+   alocação); o tempo de parede é dominado pelo commit/GPU e pela variação
+   de clocks entre sessões. Descritores do commit agora são escritos sem
+   alocação por despacho (vetor em pilha em `plan/descriptor.rs`).
 5. **Orçamento de cache e pré-carga:** orçamento automático a partir dos
    pesos lineares (limitado por uma fração do heap `DEVICE_LOCAL`), com
    `LOBSTER_VULKAN_CACHE_MB` e flag no CLI para sobrepor; pré-carga de todos

@@ -56,15 +56,15 @@ pub(super) fn update_descriptors(
             .offset(0)
             .range(sizes[slot]);
     }
-    let writes: Vec<vk::WriteDescriptorSet<'_>> = (0..crate::shader::ShaderKind::BINDING_COUNT)
-        .map(|binding| {
+    // Sem alocação por despacho (179 por token no decode): vetor em pilha.
+    let writes: [vk::WriteDescriptorSet<'_>; crate::shader::ShaderKind::BINDING_COUNT] =
+        std::array::from_fn(|binding| {
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
                 .dst_binding(binding as u32)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(std::slice::from_ref(&descriptor_buffers[binding]))
-        })
-        .collect();
+        });
     // SAFETY: os descritores referenciam buffers do plano, todos vivos até o
     // commit; o conjunto acabou de ser alocado do pool do plano.
     unsafe { context.device.update_descriptor_sets(&writes, &[]) };

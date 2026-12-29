@@ -132,6 +132,95 @@ fn plano_grupo_lote_bate_com_cpu() {
 }
 
 #[test]
+fn plano_grupo_lote_maior_que_quatro_bate_com_cpu() {
+    // Lote 9 atravessa dois grupos de 4 tokens do shader multi (8 + 1 com
+    // padding): exercita grupo com tipos mistos, SwiGLU fundido e epílogo
+    // residual, incluindo a cauda do segundo grupo.
+    let Some(vulkan) = backend_or_skip() else {
+        return;
+    };
+    let reference = cpu();
+    let (rows, cols, batch) = (3, 256, 9);
+    let (q4_quant, q4_dense) = quant_matrix(DType::Q4_K, rows, cols, 0x19);
+    let (q6_quant, q6_dense) = quant_matrix(DType::Q6_K, 2, cols, 0x2A);
+    let gate_weight = t32(&[rows, cols], &values(0x3B, rows * cols));
+    let up_weight = t32(&[rows, cols], &values(0x4C, rows * cols));
+    let residual = t32(&[batch, rows], &values(0x5D, batch * rows));
+    let input = t32(&[batch, cols], &values(0x6E, batch * cols));
+
+    let cpu_mul = |weight: &Tensor| {
+        let mut out = Tensor::zeros_f32(Shape::new(vec![batch, rows])).expect("saída cpu");
+        reference.mat_mul(weight, &input, &mut out).expect("cpu");
+        out
+    };
+    let q4_expected = cpu_mul(&q4_dense);
+    let mut q6_expected = Tensor::zeros_f32(Shape::new(vec![batch, 2])).expect("saída cpu");
+    reference
+        .mat_mul(&q6_dense, &input, &mut q6_expected)
+        .expect("cpu");
+    let gate_cpu = cpu_mul(&gate_weight);
+    let up_cpu = cpu_mul(&up_weight);
+    let mut swiglu_expected = Tensor::zeros_f32(Shape::new(vec![batch, rows])).expect("swiglu cpu");
+    reference
+        .swiglu(&gate_cpu, &up_cpu, &mut swiglu_expected)
+        .expect("cpu swiglu");
+    let mut add_expected = q4_expected.clone();
+    reference
+        .add(&add_expected.clone(), &residual, &mut add_expected)
+        .expect("cpu add");
+
+    let mut plan = vulkan
+        .begin_device_plan()
+        .expect("plano")
+        .expect("vulkan oferece plano");
+    let alloc2 = |plan: &mut dyn DevicePlan, dims: &[usize]| {
+        plan.alloc(Shape::new(dims.to_vec()), DType::F32)
+            .expect("alloc")
+    };
+    let input_id = alloc2(&mut *plan, &[batch, cols]);
+    plan.upload(input_id, &input).expect("upload");
+    let residual_id = alloc2(&mut *plan, &[batch, rows]);
+    plan.upload(residual_id, &residual)
+        .expect("upload residual");
+    let out_q = alloc2(&mut *plan, &[batch, rows]);
+    let out_k = alloc2(&mut *plan, &[batch, 2]);
+    let out_swiglu = alloc2(&mut *plan, &[batch, rows]);
+    let out_add = alloc2(&mut *plan, &[batch, rows]);
+    plan.mat_mul_group(input_id, &mut [(&q4_quant, out_q), (&q6_quant, out_k)])
+        .expect("grupo 8 tokens");
+    plan.mat_mul_swiglu(&gate_weight, &up_weight, input_id, out_swiglu)
+        .expect("swiglu 8 tokens");
+    plan.mat_mul_add(&q4_quant, input_id, residual_id, out_add)
+        .expect("add 8 tokens");
+    for id in [out_q, out_k, out_swiglu, out_add] {
+        plan.request_readback(id).expect("readback");
+    }
+    plan.commit().expect("commit");
+    let actual = read_all(
+        &mut *plan,
+        &[out_q, out_k, out_swiglu, out_add],
+        &[&[batch, rows], &[batch, 2], &[batch, rows], &[batch, rows]],
+    );
+    drop(plan);
+    assert_close(
+        &actual[0],
+        q4_expected.as_f32().expect("F32"),
+        quant_tolerance(DType::Q4_K),
+    );
+    assert_close(
+        &actual[1],
+        q6_expected.as_f32().expect("F32"),
+        quant_tolerance(DType::Q6_K),
+    );
+    assert_close(&actual[2], swiglu_expected.as_f32().expect("F32"), 1e-4);
+    assert_close(
+        &actual[3],
+        add_expected.as_f32().expect("F32"),
+        quant_tolerance(DType::Q4_K),
+    );
+}
+
+#[test]
 fn plano_swiglu_fundido_bate_com_cpu() {
     let Some(vulkan) = backend_or_skip() else {
         return;
