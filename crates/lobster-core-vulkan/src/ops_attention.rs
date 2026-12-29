@@ -61,6 +61,26 @@ fn attention_core(
     let keys_bytes = dense_to_f32_bytes(keys);
     let values_bytes = dense_to_f32_bytes(values);
 
+    // Caminho principal: um despacho, softmax online e nenhum buffer de
+    // pontuações. O shader cobre head_dim até 512 (8 dimensões por thread);
+    // acima disso o caminho de dois passes continua como referência.
+    if head_dim <= 512 {
+        let out_count = checked_count(op, token_heads, head_dim, "saída")?;
+        let outputs = backend.execute(
+            op,
+            ShaderKind::AttentionFlash,
+            [token_heads_u32, 1, 1],
+            params,
+            [
+                Slot::Read(&query_bytes),
+                Slot::Read(&keys_bytes),
+                Slot::Read(&values_bytes),
+                Slot::Write(f32_bytes(op, out_count, "saída")?),
+            ],
+        )?;
+        write_dense_from_f32_bytes(output, &outputs[3]);
+        return Ok(());
+    }
     let score_count = checked_count(op, token_heads, max_len, "pontuações de atenção")?;
     let scores = backend.execute(
         op,

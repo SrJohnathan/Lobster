@@ -7,78 +7,37 @@ use lobster_core_backend::BackendError;
 
 use crate::device::Context;
 use crate::memory::{elapsed_ns, exec_error};
+use crate::plan::descriptor::{barrier, update_descriptors};
 use crate::plan::prepare::{prepare_params, prepare_readbacks, prepare_uploads};
 use crate::plan::{PlanCommand, VulkanPlan};
+use crate::profile;
 
-/// Emite uma barreira de memória entre estágios do command buffer.
-fn barrier(
+/// Aloca os conjuntos de descritores do commit, um por despacho.
+fn allocate_descriptor_sets(
     context: &Context,
-    src_stage: vk::PipelineStageFlags,
-    src_access: vk::AccessFlags,
-    dst_stage: vk::PipelineStageFlags,
-    dst_access: vk::AccessFlags,
-) {
-    let memory = vk::MemoryBarrier::default()
-        .src_access_mask(src_access)
-        .dst_access_mask(dst_access);
-    // SAFETY: o command buffer pertence ao contexto e está em gravação; a
-    // barreira usa apenas flags de estágio/acesso válidas.
+    dispatch_count: usize,
+) -> Result<Vec<vk::DescriptorSet>, BackendError> {
+    const OP: &str = "device_plan";
+    // SAFETY: o pool do plano foi drenado por commits anteriores (cada commit
+    // aguarda o fence) e o layout é compatível com o pipeline.
     unsafe {
-        context.device.cmd_pipeline_barrier(
-            context.plan_command_buffer,
-            src_stage,
-            dst_stage,
-            vk::DependencyFlags::empty(),
-            std::slice::from_ref(&memory),
-            &[],
-            &[],
-        );
+        context
+            .device
+            .reset_descriptor_pool(
+                context.plan_descriptor_pool,
+                vk::DescriptorPoolResetFlags::empty(),
+            )
+            .map_err(|err| exec_error(OP, format!("reset_descriptor_pool: {err:?}")))?;
+        let layouts = vec![context.descriptor_set_layout; dispatch_count];
+        context
+            .device
+            .allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(context.plan_descriptor_pool)
+                    .set_layouts(&layouts),
+            )
+            .map_err(|err| exec_error(OP, format!("allocate_descriptor_sets: {err:?}")))
     }
-}
-
-/// Atualiza um conjunto de descritores com os buffers de um despacho.
-fn update_descriptors(
-    context: &Context,
-    set: vk::DescriptorSet,
-    params_buffer: vk::Buffer,
-    params_offset: u64,
-    buffers: [vk::Buffer; 4],
-    sizes: [u64; 4],
-) {
-    let descriptor_buffers = [
-        vk::DescriptorBufferInfo::default()
-            .buffer(params_buffer)
-            .offset(params_offset)
-            .range(64),
-        vk::DescriptorBufferInfo::default()
-            .buffer(buffers[0])
-            .offset(0)
-            .range(sizes[0]),
-        vk::DescriptorBufferInfo::default()
-            .buffer(buffers[1])
-            .offset(0)
-            .range(sizes[1]),
-        vk::DescriptorBufferInfo::default()
-            .buffer(buffers[2])
-            .offset(0)
-            .range(sizes[2]),
-        vk::DescriptorBufferInfo::default()
-            .buffer(buffers[3])
-            .offset(0)
-            .range(sizes[3]),
-    ];
-    let writes: Vec<vk::WriteDescriptorSet<'_>> = (0..5usize)
-        .map(|binding| {
-            vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(binding as u32)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&descriptor_buffers[binding]))
-        })
-        .collect();
-    // SAFETY: os descritores referenciam buffers do plano, todos vivos até o
-    // commit; o conjunto acabou de ser alocado do pool do plano.
-    unsafe { context.device.update_descriptor_sets(&writes, &[]) };
 }
 
 /// Grava todas as operações do plano e executa uma única submissão.
@@ -101,32 +60,15 @@ pub(super) fn commit(plan: &mut VulkanPlan<'_>) -> Result<(), BackendError> {
         .map(|(index, _)| plan.stagings[*index].buffer);
     let upload_jobs = upload_staging.as_ref().map(|(_, jobs)| jobs);
     let readback_staging_buffer = readback_staging_index.map(|index| plan.stagings[index].buffer);
+    let prepare_end = Instant::now();
 
     let descriptor_sets = if dispatch_count > 0 {
-        let context = &plan.context;
-        // SAFETY: o pool do plano foi drenado por commits anteriores (cada
-        // commit aguarda o fence) e o layout é compatível com o pipeline.
-        unsafe {
-            context
-                .device
-                .reset_descriptor_pool(
-                    context.plan_descriptor_pool,
-                    vk::DescriptorPoolResetFlags::empty(),
-                )
-                .map_err(|err| exec_error(OP, format!("reset_descriptor_pool: {err:?}")))?;
-            let layouts = vec![context.descriptor_set_layout; dispatch_count];
-            context
-                .device
-                .allocate_descriptor_sets(
-                    &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(context.plan_descriptor_pool)
-                        .set_layouts(&layouts),
-                )
-                .map_err(|err| exec_error(OP, format!("allocate_descriptor_sets: {err:?}")))?
-        }
+        allocate_descriptor_sets(&plan.context, dispatch_count)?
     } else {
         Vec::new()
     };
+    let descriptor_end = Instant::now();
+    let mut dispatch_kinds: Vec<usize> = Vec::new();
 
     // SAFETY: o command buffer, o fence e o pool de descritores são exclusivos
     // do contexto (mutex); todos os buffers e stagings estão vivos até o fim do
@@ -147,6 +89,11 @@ pub(super) fn commit(plan: &mut VulkanPlan<'_>) -> Result<(), BackendError> {
                 &vk::CommandBufferBeginInfo::default(),
             )
             .map_err(|err| exec_error(OP, format!("begin_command_buffer: {err:?}")))?;
+        let profiling =
+            profile::enabled() && context.timestamp_valid_bits > 0 && dispatch_count > 0;
+        if profiling {
+            profile::reset_timestamps(context, profile::timestamp_queries(dispatch_count as u32));
+        }
 
         if let Some(staging) = upload_staging_buffer
             && let Some(jobs) = upload_jobs
@@ -198,12 +145,25 @@ pub(super) fn commit(plan: &mut VulkanPlan<'_>) -> Result<(), BackendError> {
                         std::slice::from_ref(&set),
                         &[],
                     );
+                    if profiling {
+                        dispatch_kinds.push(dispatch.shader.index());
+                        profile::write_timestamp(
+                            context,
+                            profile::timestamp_index(dispatch_index, false),
+                        );
+                    }
                     context.device.cmd_dispatch(
                         context.plan_command_buffer,
                         dispatch.groups[0],
                         dispatch.groups[1],
                         dispatch.groups[2],
                     );
+                    if profiling {
+                        profile::write_timestamp(
+                            context,
+                            profile::timestamp_index(dispatch_index, true),
+                        );
+                    }
                     dispatch_index += 1;
                 }
                 PlanCommand::Copy(copy) => {
@@ -256,6 +216,7 @@ pub(super) fn commit(plan: &mut VulkanPlan<'_>) -> Result<(), BackendError> {
             }
         }
 
+        let record_end = Instant::now();
         context
             .device
             .end_command_buffer(context.plan_command_buffer)
@@ -274,7 +235,31 @@ pub(super) fn commit(plan: &mut VulkanPlan<'_>) -> Result<(), BackendError> {
                 context.plan_fence,
             )
             .map_err(|err| exec_error(OP, format!("queue_submit: {err:?}")))?;
+        let submit_end = Instant::now();
         context.wait_fence(OP, context.plan_fence)?;
+        let wait_end = Instant::now();
+        if profiling {
+            profile::finish_gpu_profile(context, &dispatch_kinds, dispatch_count as u32);
+        }
+        if profile::enabled() {
+            let copies = plan
+                .commands
+                .iter()
+                .filter(|command| matches!(command, PlanCommand::Copy(_)))
+                .count();
+            profile::line(format_args!(
+                "plan dispatches={} copies={} readbacks={} prepare={:.1}us desc={:.1}us record={:.1}us submit={:.1}us wait={:.1}us total={:.1}us",
+                dispatch_count,
+                copies,
+                readback_jobs.len(),
+                profile::micros(commit_start, prepare_end),
+                profile::micros(prepare_end, descriptor_end),
+                profile::micros(descriptor_end, record_end),
+                profile::micros(record_end, submit_end),
+                profile::micros(submit_end, wait_end),
+                profile::micros(commit_start, wait_end),
+            ));
+        }
     }
 
     let elapsed = elapsed_ns(plan.started);

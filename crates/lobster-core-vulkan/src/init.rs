@@ -94,6 +94,15 @@ impl Context {
                     None,
                 )
                 .map_err(|err| device_error("create_plan_descriptor_pool", err))?;
+            self.plan_query_pool = self
+                .device
+                .create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(crate::plan::PLAN_MAX_DISPATCHES * 2),
+                    None,
+                )
+                .map_err(|err| device_error("create_query_pool", err))?;
             let sets = self
                 .device
                 .allocate_descriptor_sets(

@@ -22,6 +22,7 @@ pub(crate) struct Created {
 struct Selection {
     physical: vk::PhysicalDevice,
     queue_family: u32,
+    timestamp_valid_bits: u32,
     info: VulkanDeviceInfo,
 }
 
@@ -116,6 +117,9 @@ impl Context {
             copy_fence: vk::Fence::null(),
             plan_command_buffer: vk::CommandBuffer::null(),
             plan_fence: vk::Fence::null(),
+            plan_query_pool: vk::QueryPool::null(),
+            timestamp_period: limits.timestamp_period,
+            timestamp_valid_bits: selection.timestamp_valid_bits,
             descriptor_pool: vk::DescriptorPool::null(),
             plan_descriptor_pool: vk::DescriptorPool::null(),
             descriptor_set_layout: vk::DescriptorSetLayout::null(),
@@ -189,6 +193,7 @@ fn select_device(instance: &ash::Instance) -> Result<Selection, VulkanError> {
     Ok(Selection {
         physical,
         queue_family,
+        timestamp_valid_bits: families_timestamp_bits(instance, physical, queue_family),
         info: VulkanDeviceInfo {
             device_name,
             api_version: properties.api_version,
@@ -209,4 +214,18 @@ fn select_device(instance: &ash::Instance) -> Result<Selection, VulkanError> {
 
 pub(crate) fn device_error(context: &str, result: vk::Result) -> VulkanError {
     VulkanError::Device(format!("{context}: {result:?}"))
+}
+
+/// Bits válidos do contador de timestamps da família de filas escolhida.
+fn families_timestamp_bits(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    queue_family: u32,
+) -> u32 {
+    // SAFETY: `physical` pertence à instância e a família foi validada antes.
+    let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
+    families
+        .get(queue_family as usize)
+        .map(|props| props.timestamp_valid_bits)
+        .unwrap_or(0)
 }

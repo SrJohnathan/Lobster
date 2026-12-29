@@ -6,6 +6,7 @@
 //! fence.
 
 mod attention;
+mod descriptor;
 mod elementwise;
 mod kv;
 mod prepare;

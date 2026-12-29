@@ -30,6 +30,12 @@ pub(crate) struct Context {
     pub(crate) plan_command_buffer: vk::CommandBuffer,
     /// Fence associada a `plan_command_buffer`.
     pub(crate) plan_fence: vk::Fence,
+    /// Pool de consultas de timestamp usado pelo perfil do plano.
+    pub(crate) plan_query_pool: vk::QueryPool,
+    /// Nanossegundos por tick do contador de timestamps do dispositivo.
+    pub(crate) timestamp_period: f32,
+    /// Bits válidos do contador de timestamps na fila (0 = sem suporte).
+    pub(crate) timestamp_valid_bits: u32,
     pub(crate) descriptor_pool: vk::DescriptorPool,
     /// Pool de descritores reutilizado a cada plano (um conjunto por despacho).
     pub(crate) plan_descriptor_pool: vk::DescriptorPool,
@@ -122,6 +128,9 @@ impl Drop for Context {
             }
             if self.plan_fence.as_raw() != 0 {
                 self.device.destroy_fence(self.plan_fence, None);
+            }
+            if self.plan_query_pool.as_raw() != 0 {
+                self.device.destroy_query_pool(self.plan_query_pool, None);
             }
             if self.command_pool.as_raw() != 0 {
                 self.device.destroy_command_pool(self.command_pool, None);

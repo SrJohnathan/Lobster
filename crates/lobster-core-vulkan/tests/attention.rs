@@ -41,7 +41,7 @@ fn attention_gqa_e_softmax_bate_com_cpu() {
         ],
         1e-5,
     );
-    assert_metrics_after(&vulkan, 2);
+    assert_metrics_after(&vulkan, 1);
 }
 
 #[test]
@@ -153,5 +153,37 @@ fn attention_batch_causal_bate_com_cpu_e_com_individual() {
             1e-5,
         );
     }
-    assert_metrics_after(&vulkan, (2 + 2 * batch) as u64);
+    assert_metrics_after(&vulkan, (1 + batch) as u64);
+}
+
+#[test]
+fn attention_flash_head_dim_128_e_seq_longa_bate_com_cpu() {
+    let Some(vulkan) = backend_or_skip() else {
+        return;
+    };
+    let reference = cpu();
+    let (n_heads, n_kv, head_dim, capacity) = (4, 2, 128, 70);
+    let query = t32(&[n_heads, head_dim], &values(0x7101, n_heads * head_dim));
+    let keys = t32(
+        &[n_kv, capacity, head_dim],
+        &values(0x7102, n_kv * capacity * head_dim),
+    );
+    let values_t = t32(
+        &[n_kv, capacity, head_dim],
+        &values(0x7103, n_kv * capacity * head_dim),
+    );
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let mut expected = Tensor::zeros_f32(Shape::new(vec![n_heads, head_dim])).expect("saída");
+    reference
+        .attention(&query, &keys, &values_t, capacity, scale, &mut expected)
+        .expect("cpu");
+    let mut actual = Tensor::zeros_f32(Shape::new(vec![n_heads, head_dim])).expect("saída");
+    vulkan
+        .attention(&query, &keys, &values_t, capacity, scale, &mut actual)
+        .expect("vulkan");
+    assert_close(
+        actual.as_f32().expect("F32"),
+        expected.as_f32().expect("F32"),
+        1e-5,
+    );
 }

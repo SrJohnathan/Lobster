@@ -21,11 +21,16 @@ pub(crate) enum ShaderKind {
     AttentionOutput,
     MatMulQ4K,
     MatMulQ6K,
+    MatMulDenseMulti,
+    MatMulQuantMulti,
+    MatMulQ4KMulti,
+    MatMulQ6KMulti,
+    AttentionFlash,
 }
 
 impl ShaderKind {
     /// Quantidade total de pipelines compilados na criação do backend.
-    pub(crate) const COUNT: usize = 13;
+    pub(crate) const COUNT: usize = 18;
 
     /// Todas as variantes na ordem dos índices usados pelo cache de pipelines.
     pub(crate) const ALL: [Self; Self::COUNT] = [
@@ -42,6 +47,11 @@ impl ShaderKind {
         Self::AttentionOutput,
         Self::MatMulQ4K,
         Self::MatMulQ6K,
+        Self::MatMulDenseMulti,
+        Self::MatMulQuantMulti,
+        Self::MatMulQ4KMulti,
+        Self::MatMulQ6KMulti,
+        Self::AttentionFlash,
     ];
 
     /// Índice estável no array de pipelines e de módulos SPIR-V.
@@ -60,6 +70,11 @@ impl ShaderKind {
             Self::AttentionOutput => 10,
             Self::MatMulQ4K => 11,
             Self::MatMulQ6K => 12,
+            Self::MatMulDenseMulti => 13,
+            Self::MatMulQuantMulti => 14,
+            Self::MatMulQ4KMulti => 15,
+            Self::MatMulQ6KMulti => 16,
+            Self::AttentionFlash => 17,
         }
     }
 
@@ -79,6 +94,11 @@ impl ShaderKind {
             Self::AttentionOutput => "attention_output",
             Self::MatMulQ4K => "mat_mul_q4_k",
             Self::MatMulQ6K => "mat_mul_q6_k",
+            Self::MatMulDenseMulti => "mat_mul_dense_multi",
+            Self::MatMulQuantMulti => "mat_mul_quant_multi",
+            Self::MatMulQ4KMulti => "mat_mul_q4_k_multi",
+            Self::MatMulQ6KMulti => "mat_mul_q6_k_multi",
+            Self::AttentionFlash => "attention_flash",
         }
     }
 }

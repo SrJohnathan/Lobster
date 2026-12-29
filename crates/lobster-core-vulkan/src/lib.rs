@@ -36,6 +36,7 @@ mod ops_rope;
 mod pipeline;
 mod plan;
 mod preload;
+mod profile;
 mod shader;
 mod transfer;
 mod upload;

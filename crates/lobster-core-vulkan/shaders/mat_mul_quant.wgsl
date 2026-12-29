@@ -15,7 +15,7 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> input: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> output: array<f32>;
 
-var<workgroup> reduction: array<f32, 64>;
+var<workgroup> reduction: array<f32, 32>;
 
 fn read_u8(byte_index: u32) -> u32 {
     let word = weight[byte_index >> 2u];
@@ -205,10 +205,6 @@ fn chunk_q6_k(offset: u32, sub: u32, x4: u32) -> f32 {
 fn block_reduce(value: f32, tid: u32) -> f32 {
     reduction[tid] = value;
     workgroupBarrier();
-    if (tid < 32u) {
-        reduction[tid] = reduction[tid] + reduction[tid + 32u];
-    }
-    workgroupBarrier();
     if (tid < 16u) {
         reduction[tid] = reduction[tid] + reduction[tid + 16u];
     }
@@ -228,11 +224,10 @@ fn block_reduce(value: f32, tid: u32) -> f32 {
     if (tid < 1u) {
         reduction[tid] = reduction[tid] + reduction[tid + 1u];
     }
-    workgroupBarrier();
     return reduction[0];
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(32)
 fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -271,7 +266,7 @@ fn main(
             let sub = chunk & 7u;
             sum = sum + chunk_q6_k(row_offset + block * 210u, sub, x4);
         }
-        chunk = chunk + 64u;
+        chunk = chunk + 32u;
     }
     let total = block_reduce(sum, tid);
     if (tid == 0u) {

@@ -179,7 +179,12 @@ fn product(
     let rows_u32 = to_u32(op, rows, "linhas")?;
     let cols_u32 = to_u32(op, cols, "colunas")?;
     let batch_u32 = to_u32(op, batch, "lote")?;
-    let groups = [rows_u32, batch_u32, 1];
+    let multi = batch >= 2;
+    let groups = if multi {
+        [rows_u32, batch_u32.div_ceil(4), 1]
+    } else {
+        [rows_u32, batch_u32, 1]
+    };
     let mut params = [0u32; 16];
     let (weight_buffer, weight_size, shader) = if weight.dtype().is_quantized() {
         let matrix = QuantMatrix::new(weight, op)?;
@@ -194,10 +199,18 @@ fn product(
         params[4] = to_u32(op, matrix.row_bytes, "bytes por linha")?;
         params[5] = matrix.dtype.block_values() as u32;
         params[6] = matrix.dtype.block_bytes() as u32;
-        let shader = match matrix.dtype {
-            DType::Q4_K => ShaderKind::MatMulQ4K,
-            DType::Q6_K => ShaderKind::MatMulQ6K,
-            _ => ShaderKind::MatMulQuant,
+        let shader = if multi {
+            match matrix.dtype {
+                DType::Q4_K => ShaderKind::MatMulQ4KMulti,
+                DType::Q6_K => ShaderKind::MatMulQ6KMulti,
+                _ => ShaderKind::MatMulQuantMulti,
+            }
+        } else {
+            match matrix.dtype {
+                DType::Q4_K => ShaderKind::MatMulQ4K,
+                DType::Q6_K => ShaderKind::MatMulQ6K,
+                _ => ShaderKind::MatMulQuant,
+            }
         };
         let (buffer, size) = plan.context.resolve_weight(op, weight)?;
         (buffer, size, shader)
@@ -207,7 +220,12 @@ fn product(
         params[1] = cols_u32;
         params[2] = batch_u32;
         let (buffer, size) = plan.context.resolve_weight(op, weight)?;
-        (buffer, size, ShaderKind::MatMulDense)
+        let shader = if multi {
+            ShaderKind::MatMulDenseMulti
+        } else {
+            ShaderKind::MatMulDense
+        };
+        (buffer, size, shader)
     };
     let input_buffer = plan.tensor(input, op)?.buffer;
     let input_size = plan.tensor(input, op)?.size;

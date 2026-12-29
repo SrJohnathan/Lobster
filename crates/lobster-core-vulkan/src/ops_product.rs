@@ -83,7 +83,17 @@ fn dense_product(
     params[0] = rows_u32;
     params[1] = cols_u32;
     params[2] = batch_u32;
-    let groups = [rows_u32, batch_u32, 1];
+    // Lotes com mais de um token usam o kernel de 4 tokens por grupo, que
+    // reutiliza cada peso entre os tokens; o shader de um token continua no
+    // caminho de decode.
+    let (shader, groups) = if batch >= 2 {
+        (
+            ShaderKind::MatMulDenseMulti,
+            [rows_u32, batch_u32.div_ceil(4), 1],
+        )
+    } else {
+        (ShaderKind::MatMulDense, [rows_u32, batch_u32, 1])
+    };
     let output_len = f32_bytes(
         op,
         checked_count(op, rows, batch, "tamanho da saída")?,
@@ -91,7 +101,7 @@ fn dense_product(
     )?;
     let outputs = backend.execute(
         op,
-        ShaderKind::MatMulDense,
+        shader,
         groups,
         params,
         [
@@ -131,17 +141,27 @@ fn quantized_product(
     params[4] = row_bytes;
     params[5] = matrix.dtype.block_values() as u32;
     params[6] = matrix.dtype.block_bytes() as u32;
-    let groups = [rows_u32, batch_u32, 1];
+    let multi = batch >= 2;
+    let (shader, groups) = if multi {
+        let shader = match matrix.dtype {
+            DType::Q4_K => ShaderKind::MatMulQ4KMulti,
+            DType::Q6_K => ShaderKind::MatMulQ6KMulti,
+            _ => ShaderKind::MatMulQuantMulti,
+        };
+        (shader, [rows_u32, batch_u32.div_ceil(4), 1])
+    } else {
+        let shader = match matrix.dtype {
+            DType::Q4_K => ShaderKind::MatMulQ4K,
+            DType::Q6_K => ShaderKind::MatMulQ6K,
+            _ => ShaderKind::MatMulQuant,
+        };
+        (shader, [rows_u32, batch_u32, 1])
+    };
     let output_len = f32_bytes(
         op,
         checked_count(op, matrix.rows, batch, "tamanho da saída")?,
         "saída",
     )?;
-    let shader = match matrix.dtype {
-        DType::Q4_K => ShaderKind::MatMulQ4K,
-        DType::Q6_K => ShaderKind::MatMulQ6K,
-        _ => ShaderKind::MatMulQuant,
-    };
     let outputs = backend.execute(
         op,
         shader,

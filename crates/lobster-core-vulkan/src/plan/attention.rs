@@ -186,11 +186,9 @@ fn attention_impl(
     }
     expect_finite(op, "scale", scale)?;
     let token_heads = checked_count(op, batch, n_heads, "cabeças do lote")?;
-    let score_count = checked_count(op, token_heads, max_len, "pontuações de atenção")?;
     let token_heads_u32 = to_u32(op, token_heads, "cabeças do lote")?;
     let max_len_u32 = to_u32(op, max_len, "comprimento")?;
     let head_dim_u32 = to_u32(op, head_dim, "head_dim")?;
-    let (scores_buffer, scores_size) = ensure_scores(plan, op, score_count)?;
     let mut params = [0u32; 16];
     params[0] = to_u32(op, batch, "lote")?;
     params[1] = to_u32(op, n_heads, "n_heads")?;
@@ -208,6 +206,20 @@ fn attention_impl(
     let values_size = plan.tensor(values, op)?.size;
     let output_buffer = plan.tensor(output, op)?.buffer;
     let output_size = plan.tensor(output, op)?.size;
+    // Até head_dim 512 a atenção usa o shader de um passe (softmax online);
+    // acima disso mantém o caminho de dois passes como referência.
+    if head_dim <= 512 {
+        return plan.push_dispatch(
+            op,
+            ShaderKind::AttentionFlash,
+            [token_heads_u32, 1, 1],
+            params,
+            [query_buffer, keys_buffer, values_buffer, output_buffer],
+            [query_size, keys_size, values_size, output_size],
+        );
+    }
+    let score_count = checked_count(op, token_heads, max_len, "pontuações de atenção")?;
+    let (scores_buffer, scores_size) = ensure_scores(plan, op, score_count)?;
     let dummy = plan.context.dummy_buffer;
     plan.push_dispatch(
         op,
