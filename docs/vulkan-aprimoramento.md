@@ -218,6 +218,13 @@ motivos estão nos gargalos 3 e 4 abaixo.
    p128 ~353, decode ctx64 ~164, ctx128 ~176 tok/s — melhor sessão da série,
    ainda sem bater de forma estável as metas (p128 ≥ 370, decode ≥ 200).
    O `mat_group_multi` de 64 threads permanece como variante reserva.
+   *Barreiras por buffer no plano (29/12/2026), mantido:* o rastreador de
+   dependências de `plan/descriptor.rs` emite `VkBufferMemoryBarrier`
+   apenas para os buffers em conflito (RAW/WAR/WAW), mantendo a barreira
+   global só na primeira sincronização do commit (uploads) e antes dos
+   readbacks. Em A/B na mesma sessão, os gaps entre despachos do commit de
+   prefill caíram de ~55 ms para ~46 ms (o tempo ocupado varia com os
+   clocks, então o efeito de parede fica dentro da variância da régua).
    *Tentativas medidas e rejeitadas (29/12/2026):* dual-row no multi-token
    (2 linhas por workgroup nos modos grupo/add, entrada compartilhada)
    piorou o prefill em A/B na mesma sessão (~2086 vs ~1801 µs/despacho),
