@@ -453,6 +453,36 @@ pub trait DevicePlan {
         size_bytes: usize,
     ) -> Result<(), BackendError>;
 
+    /// Registra uma cópia de linhas com passo entre dois tensores do dispositivo.
+    ///
+    /// A linha `r` (`0..rows`) é lida de `source` em
+    /// `source_offset_bytes + r * source_stride_bytes` e gravada em `target`
+    /// em `target_offset_bytes + r * row_bytes`. Offsets, passos e tamanho de
+    /// linha precisam ser múltiplos de 4 e caber nos buffers. A implementação
+    /// padrão emite uma [`copy_region`](Self::copy_region) por linha.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_rows(
+        &mut self,
+        source: DeviceTensorId,
+        source_offset_bytes: usize,
+        source_stride_bytes: usize,
+        target: DeviceTensorId,
+        target_offset_bytes: usize,
+        row_bytes: usize,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        for row in 0..rows {
+            self.copy_region(
+                source,
+                source_offset_bytes + row * source_stride_bytes,
+                target,
+                target_offset_bytes + row * row_bytes,
+                row_bytes,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Marca um tensor para leitura pelo host após [`commit`](Self::commit).
     fn request_readback(&mut self, tensor: DeviceTensorId) -> Result<(), BackendError>;
 

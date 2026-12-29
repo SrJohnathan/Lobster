@@ -7,6 +7,7 @@
 //! copiar o cache.
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lobster_core_tensor::{Shape, Tensor};
 
@@ -15,6 +16,12 @@ use crate::kv_cache::{KvCacheDtype, read_tensor_valid, write_row};
 
 use super::model::TokenScratch;
 use super::{Gemma4Config, LayerConfig};
+
+/// Identificador único de cada cache, usado por backends residentes.
+///
+/// Começa acima dos identificadores do `KvCache` do Llama para que caches de
+/// modelos diferentes nunca colidam no mapa de buffers persistentes.
+static NEXT_GEMMA4_CACHE_ID: AtomicU64 = AtomicU64::new(1 << 32);
 
 /// Tensores de chave e valor de uma camada que produz KV.
 struct LayerCache {
@@ -34,6 +41,7 @@ pub struct Gemma4Cache {
     heads: (usize, usize),
     keys_dtype: KvCacheDtype,
     values_dtype: KvCacheDtype,
+    device_id: u64,
     scratch: Option<TokenScratch>,
 }
 
@@ -79,8 +87,39 @@ impl Gemma4Cache {
             heads: (config.summary.n_heads, config.summary.n_kv_heads),
             keys_dtype,
             values_dtype,
+            device_id: NEXT_GEMMA4_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             scratch: None,
         })
+    }
+
+    /// Identificador estável deste cache para backends residentes.
+    #[must_use]
+    pub fn device_id(&self) -> u64 {
+        self.device_id
+    }
+
+    /// Tensor de chaves da camada `source` como armazenado (quantizado ou F32).
+    ///
+    /// Para o attach de dispositivo: buffers existentes reutilizam sem ler o
+    /// host; na primeira criação o upload desquantiza para F32.
+    pub(crate) fn keys_storage(&self, source: usize) -> &Tensor {
+        &self
+            .layers
+            .get(source)
+            .and_then(Option::as_ref)
+            .expect("camada KV sem chaves")
+            .keys
+    }
+
+    /// Tensor de valores da camada `source` como armazenado; ver
+    /// [`keys_storage`](Self::keys_storage).
+    pub(crate) fn values_storage(&self, source: usize) -> &Tensor {
+        &self
+            .layers
+            .get(source)
+            .and_then(Option::as_ref)
+            .expect("camada KV sem valores")
+            .values
     }
 
     /// Quantidade de tokens processados.

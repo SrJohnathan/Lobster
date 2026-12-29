@@ -11,45 +11,51 @@ use crate::{
 
 use super::{Gemma4Cache, Gemma4Config, math, per_layer::TokenTable};
 
-mod batch;
-mod batch_scratch;
-mod forward;
-mod scratch;
+pub(super) mod batch;
+pub(super) mod batch_scratch;
+pub(super) mod forward;
+pub(super) mod norms;
+pub(super) mod scratch;
 
 pub(super) use scratch::{LinearWorkspace, TokenScratch};
 
-struct Layer {
-    norm: Vec<f32>,
-    q: Tensor,
-    k: Option<Tensor>,
-    v: Option<Tensor>,
-    q_norm: Vec<f32>,
-    k_norm: Option<Vec<f32>>,
-    attention_out: Tensor,
-    attention_post: Vec<f32>,
-    ffn_norm: Vec<f32>,
-    gate: Tensor,
-    up: Tensor,
-    down: Tensor,
-    ffn_post: Vec<f32>,
-    input_gate: Tensor,
-    projection: Tensor,
-    post_norm: Vec<f32>,
-    scale: f32,
+use norms::ModelNorms;
+
+
+pub struct Layer {
+    pub norm: Vec<f32>,
+    pub q: Tensor,
+    pub k: Option<Tensor>,
+    pub v: Option<Tensor>,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Option<Vec<f32>>,
+    pub attention_out: Tensor,
+    pub attention_post: Vec<f32>,
+    pub ffn_norm: Vec<f32>,
+    pub gate: Tensor,
+    pub up: Tensor,
+    pub down: Tensor,
+    pub ffn_post: Vec<f32>,
+    pub input_gate: Tensor,
+    pub projection: Tensor,
+    pub post_norm: Vec<f32>,
+    pub scale: f32,
 }
 
 /// Modelo Gemma 4 denso, com execução causal de referência.
 pub struct Gemma4Model {
-    config: Gemma4Config,
-    embedding: Tensor,
-    output: Option<Tensor>,
-    output_norm: Vec<f32>,
-    per_token: TokenTable,
-    per_projection: Tensor,
-    per_norm: Vec<f32>,
-    rope_local: Vec<f32>,
-    rope_global: Vec<f32>,
-    layers: Vec<Layer>,
+    pub(super) config: Gemma4Config,
+    pub(super) embedding: Tensor,
+    pub(super) output: Option<Tensor>,
+    pub(super) output_norm: Vec<f32>,
+    pub(super) per_token: TokenTable,
+    pub(super) per_projection: Tensor,
+    pub(super) per_norm: Vec<f32>,
+    pub(super) rope_local: Vec<f32>,
+    pub(super) rope_global: Vec<f32>,
+    pub(super) layers: Vec<Layer>,
+    /// Tensores das normas usados pelo plano residente.
+    pub(super) norms: ModelNorms,
     /// Tokens por lote de prefill (micro-lote físico, `-ub`); inicializado
     /// de `LOBSTER_PREFILL_CHUNK` ou do padrão, reconfigurável via setter.
     prefill_chunk: usize,
@@ -178,6 +184,8 @@ impl Gemma4Model {
                 scale,
             });
         }
+        let head_dims: Vec<usize> = config.layers.iter().map(|layer| layer.head_dim).collect();
+        let norms = ModelNorms::new(&layers, &head_dims, &output_norm, &per_norm)?;
         Ok(Self {
             config,
             embedding,
@@ -189,6 +197,7 @@ impl Gemma4Model {
             rope_local,
             rope_global,
             layers,
+            norms,
             prefill_chunk: batch::prefill_chunk(),
         })
     }

@@ -14,7 +14,7 @@ mod profile;
 mod simd;
 
 pub use cache::Gemma4Cache;
-pub use model::Gemma4Model;
+pub use model::{Gemma4Model, Layer};
 pub use profile::{enable as profile_enable, take as profile_take};
 
 /// Dimensões do Gemma 4 e configuração de atenção de cada bloco.

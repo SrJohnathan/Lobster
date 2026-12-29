@@ -267,12 +267,40 @@ motivos estão nos gargalos 3 e 4 abaixo.
 tok/s, ctx 128 ≥ 150 tok/s (hoje 117–120, 194–197, 129–131 e 102–103).
 Testes do workspace + `tinyllama_vulkan` verdes antes de abrir o portão.
 
+*Status do portão (29/12/2026):* `cargo test --release --workspace` verde e
+`tinyllama_vulkan` verde (paridade greedy e cache). Régua intercalada completa
+(`scripts/bench-vulkan-tinyllama.ps1 -Rounds 5`, TinyLlama Q8_0, mediana
+[min–max] em tok/s):
+
+| Caso | Vulkan prefill | Vulkan decode | CPU prefill | CPU decode |
+| --- | ---: | ---: | ---: | ---: |
+| p16 ctx 64 | 501,7 [410,3–541,1] | 134,3 [123,2–135,5] | 200,2 | 21,3 |
+| p128 ctx 256 | 552,0 [466,5–568,3] | 127,6 [102,0–128,6] | 289,1 | 21,5 |
+| p16 ctx 128 | 504,6 [497,6–534,6] | 132,6 [113,2–134,4] | 186,6 | 21,9 |
+
+Prefill: as duas metas batem com folga (p16 501,7 ≥ 250; p128 552,0 ≥ 370).
+Decode: ctx 64 (134,3) e ctx 128 (132,6) ficam abaixo das metas (200 e 150) e
+agora são estáveis entre si — a queda de ~20% de ctx 64 para ctx 128 do
+baseline sumiu (item 2). O decode continua dominado pelo GEMV (`mat_group`
+~32–45 µs/despacho) e pela variação de clocks da RX 7600; a meta de decode do
+item 4 permanece aberta e será retomada depois do portão do Gemma 4. O
+portão segue para a Fase 2 com o prefill aprovado e o decode registrado como
+pendência.
+
 ### Fase 2 — Gemma 4 E2B (portão para Qwen4)
 
 1. **Orçamento/pré-carga e KV persistente:** o que a Fase 1 entregou,
    aplicado aos ~1,2–1,5 GB de pesos lineares do Gemma 4, com KV por camada
    no dispositivo.
    *Aceite:* 100% de acerto, carga ≤ 2 s, sem reenvio de pesos no decode.
+   *Status (29/12/2026):* concluído. Teste opt-in
+   `gemma4_vulkan::cache_vulkan_tem_cem_por_cento_de_acerto_no_decode`
+   (`crates/lobster-llm-runtime/tests/gemma4_vulkan.rs`, GGUF real
+   `E:/gemma-4-E2B-it-Q4_K_M.gguf`): após `preload_weights` são 277 pesos
+   lineares únicos, 1.490.632.704 bytes no cache (2/3 do heap de 8 GB);
+   `hits=1668`, `misses=277` (inalterado depois de 6 tokens de decode),
+   `evictions=0`; carga (modelo + pré-carga) 1,71 s ≤ 2 s. O benchmark do
+   `bench` confirma `carga_s ≈ 1,78 s` e nenhum reenvio no decode.
 2. **Plano residente do Gemma 4** (`gemma4/device_forward.rs`, token e
    lote): embedding, lineares, QK-norm por cabeça (novo op/shader),
    RoPE do modelo (conferir variante e bases por camada), atenção flash com

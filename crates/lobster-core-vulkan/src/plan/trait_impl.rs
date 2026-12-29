@@ -320,6 +320,29 @@ impl DevicePlan for VulkanPlan<'_> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn copy_rows(
+        &mut self,
+        source: DeviceTensorId,
+        source_offset_bytes: usize,
+        source_stride_bytes: usize,
+        target: DeviceTensorId,
+        target_offset_bytes: usize,
+        row_bytes: usize,
+        rows: usize,
+    ) -> Result<(), BackendError> {
+        tensor::copy_rows(
+            self,
+            source,
+            source_offset_bytes,
+            source_stride_bytes,
+            target,
+            target_offset_bytes,
+            row_bytes,
+            rows,
+        )
+    }
+
     fn request_readback(&mut self, tensor_id: DeviceTensorId) -> Result<(), BackendError> {
         tensor::request_readback(self, tensor_id)
     }

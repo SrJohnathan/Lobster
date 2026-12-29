@@ -164,6 +164,76 @@ pub(super) fn copy_region(
     )
 }
 
+/// Registra uma cópia de linhas com passo entre dois tensores do plano.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn copy_rows(
+    plan: &mut VulkanPlan<'_>,
+    source: DeviceTensorId,
+    source_offset_bytes: usize,
+    source_stride_bytes: usize,
+    target: DeviceTensorId,
+    target_offset_bytes: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Result<(), BackendError> {
+    const OP: &str = "device_plan.copy_rows";
+    let invalid = || BackendError::InvalidParameter {
+        op: OP,
+        name: "row_bytes/offsets/stride",
+    };
+    if rows == 0
+        || row_bytes == 0
+        || row_bytes % 4 != 0
+        || source_offset_bytes % 4 != 0
+        || source_stride_bytes % 4 != 0
+        || target_offset_bytes % 4 != 0
+    {
+        return Err(invalid());
+    }
+    let source_tensor = plan.tensor(source, OP)?;
+    let target_tensor = plan.tensor(target, OP)?;
+    let last_row = (rows - 1)
+        .checked_mul(source_stride_bytes)
+        .and_then(|offset| offset.checked_add(row_bytes))
+        .and_then(|size| size.checked_add(source_offset_bytes))
+        .ok_or_else(|| exec_error(OP, "linhas de origem excedem usize".to_owned()))?;
+    let target_end = rows
+        .checked_mul(row_bytes)
+        .and_then(|size| size.checked_add(target_offset_bytes))
+        .ok_or_else(|| exec_error(OP, "linhas de destino excedem usize".to_owned()))?;
+    if last_row > source_tensor.size as usize || target_end > target_tensor.size as usize {
+        return Err(exec_error(OP, "cópia fora dos buffers do plano".to_owned()));
+    }
+    let total = rows
+        .checked_mul(row_bytes / 4)
+        .ok_or_else(|| exec_error(OP, "cópia excede usize".to_owned()))?;
+    let total_u32 = u32::try_from(total)
+        .map_err(|_| exec_error(OP, "cópia excede u32 elementos".to_owned()))?;
+    let mut params = [0u32; 16];
+    params[0] = u32::try_from(row_bytes / 4)
+        .map_err(|_| BackendError::InvalidParameter { op: OP, name: "row_bytes" })?;
+    params[1] = u32::try_from(rows)
+        .map_err(|_| BackendError::InvalidParameter { op: OP, name: "rows" })?;
+    params[2] = u32::try_from(source_stride_bytes / 4)
+        .map_err(|_| BackendError::InvalidParameter { op: OP, name: "stride" })?;
+    params[3] = u32::try_from(source_offset_bytes / 4)
+        .map_err(|_| BackendError::InvalidParameter { op: OP, name: "origem" })?;
+    params[4] = u32::try_from(target_offset_bytes / 4)
+        .map_err(|_| BackendError::InvalidParameter { op: OP, name: "destino" })?;
+    let source_buffer = source_tensor.buffer;
+    let source_size = source_tensor.size;
+    let target_buffer = target_tensor.buffer;
+    let target_size = target_tensor.size;
+    plan.push_dispatch(
+        OP,
+        crate::shader::ShaderKind::CopyRows,
+        [total_u32.div_ceil(64), 1, 1],
+        params,
+        [source_buffer, target_buffer, plan.context.dummy_buffer, plan.context.dummy_buffer],
+        [source_size, target_size, 4, 4],
+    )
+}
+
 /// Marca um tensor para leitura pelo host.
 pub(super) fn request_readback(
     plan: &mut VulkanPlan<'_>,
