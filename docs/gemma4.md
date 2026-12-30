@@ -15,10 +15,12 @@ cargo run --release -p lobster-cli -- chat E:\gemma-4-E2B-it-Q4_K_M.gguf --messa
 ## Imagem
 
 ```powershell
-$prompt = "<|turn>user`n<image>What color is the image?<turn|>`n<|turn>model`n"
-cargo run --release -p lobster-cli -- generate E:\gemma-4-E2B-it-Q4_K_M.gguf --prompt $prompt --mmproj E:\mmproj-F16-gemma.gguf --image foto.png --temp 0 --max 16 --context 512 --threads 4
+cargo run --release -p lobster-cli -- generate E:\gemma-4-E2B-it-Q4_K_M.gguf --prompt "<image>What color is the image?" --mmproj E:\mmproj-F16-gemma.gguf --image foto.png --temp 0 --max 16 --context 512 --threads 4
 ```
 
+O CLI envolve automaticamente o prompt multimodal do Gemma 4 no template de
+conversa (`<|turn>user ... <turn|>\n<|turn>model\n`) quando o texto ainda não
+traz as tags `<|turn>`/`<turn|>`; um prompt já formatado é usado como está.
 O marcador `<image>` é substituído pelo encoder visual e pelos delimitadores
 nativos do Gemma. JPEG e PNG são aceitos. O redimensionamento usa grade alinhada
 ao pooling 3×3 e orçamento visual de até 280 tokens. A capacidade do contexto
@@ -233,9 +235,9 @@ da máquina no momento da coleta; as duas medianas ficam muito abaixo da base.
 Validação com a imagem do vendor: descrições coerentes, como "The image shows
 a close-up of the Marvel's Iron Man suit" (CLI CPU), "Esta es una captura de
 pantalla de un video, probablemente un..." (servidor, espanhol) e "A imagem
-mostra um trailer de filme, com o personagem Iron Man (Tony Stark) em primeiro
-plano." (CLI, português curto). A observação antiga do prompt longo em
-português no CLI ("Responda em português. O que aparece na imagem?") retornou
-texto vazio no modo bruto do CLI; a inserção de tokens/embeddings é a mesma e
-o prompt curto funcionou. Fica como sensibilidade do modelo/prompt no modo
-bruto, sem defeito encontrado na montagem multimodal.
+mostra um **trailer oficial do filme \"Marvel's Iron Man\"**." (CLI, prompt
+"<image>Responda em português. O que aparece na imagem?"). O prompt longo em
+português antes retornava vazio no CLI bruto porque o texto chegava sem o
+template de conversa do Gemma 4; agora o CLI aplica o template automaticamente
+quando o prompt multimodal não traz as tags. A inserção de tokens e embeddings
+não mudou.

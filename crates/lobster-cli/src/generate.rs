@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use lobster_llm_gguf::GgufSet;
 use lobster_llm_runtime::{
-    BackendKind, GenerationConfig, KvCacheDtype, Runtime, SamplingParams, StopSequences,
-    VisionBackend,
+    BackendKind, ChatTemplate, GenerationConfig, KvCacheDtype, Runtime, SamplingParams,
+    StopSequences, VisionBackend,
 };
 use lobster_llm_tokenizer::Tokenizer;
 
@@ -195,7 +195,19 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         options.cache_type_v,
     )?;
 
-    let vision = crate::generate_vision::VisionPrompt::prepare(options, &tokenizer)?;
+    let vision_prompt = if options.mmproj.is_some() {
+        let eos_text = tokenizer
+            .eos_token_id()
+            .and_then(|id| tokenizer.token_text(id))
+            .unwrap_or("")
+            .to_owned();
+        let template = ChatTemplate::from_gguf(set.primary(), &eos_text).ok();
+        crate::generate_vision::wrap_prompt(template.as_ref(), &options.prompt)?
+    } else {
+        options.prompt.clone()
+    };
+    let vision =
+        crate::generate_vision::VisionPrompt::prepare(options, &vision_prompt, &tokenizer)?;
     let prompt_ids = if let Some(vision) = &vision {
         vision.text_tokens()
     } else {
