@@ -108,6 +108,50 @@ fn servidor_autentica_e_responde_chat() {
     assert!(chat.starts_with("HTTP/1.1 200"), "{chat}");
     assert!(chat.contains("\"choices\""), "{chat}");
     assert!(chat.contains("\"logprobs\":{\"content\":["), "{chat}");
+
+    let stream_body = r#"{"messages":[{"role":"user","content":"Hi"}],"max_tokens":2,"temperature":0,"stream":true}"#;
+    let sse = request(
+        port,
+        "POST",
+        "/v1/chat/completions",
+        Some("Bearer segredo"),
+        stream_body,
+    );
+    assert!(sse.starts_with("HTTP/1.1 200"), "{sse}");
+    assert!(sse.contains("text/event-stream"), "{sse}");
+    assert!(sse.contains("\"timings\":{"), "{sse}");
+    assert!(sse.contains("\"prompt_n\":"), "{sse}");
+    assert!(sse.contains("\"prompt_per_second\":"), "{sse}");
+    assert!(sse.contains("\"predicted_n\":"), "{sse}");
+    assert!(sse.contains("\"predicted_per_second\":"), "{sse}");
+    assert!(sse.contains("data: [DONE]"), "{sse}");
+
+    let completion_body = r#"{"prompt":"Hi","max_tokens":2,"temperature":0,"stream":true}"#;
+    let sse_completion = request(
+        port,
+        "POST",
+        "/v1/completions",
+        Some("Bearer segredo"),
+        completion_body,
+    );
+    assert!(
+        sse_completion.starts_with("HTTP/1.1 200"),
+        "{sse_completion}"
+    );
+    assert!(
+        sse_completion.contains("text/event-stream"),
+        "{sse_completion}"
+    );
+    assert!(sse_completion.contains("\"timings\":{"), "{sse_completion}");
+    assert!(
+        sse_completion.contains("\"prompt_per_second\":"),
+        "{sse_completion}"
+    );
+    assert!(
+        sse_completion.contains("\"predicted_per_second\":"),
+        "{sse_completion}"
+    );
+    assert!(sse_completion.contains("data: [DONE]"), "{sse_completion}");
 }
 
 #[test]

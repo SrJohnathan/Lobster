@@ -3,7 +3,7 @@
 use std::net::TcpStream;
 use std::sync::atomic::Ordering;
 
-use lobster_llm_runtime::{GenerationConfig, SampledToken, StopSequences};
+use lobster_llm_runtime::{GenerationConfig, GenerationTimer, SampledToken, StopSequences};
 use serde_json::json;
 
 use crate::api;
@@ -28,6 +28,7 @@ pub(crate) fn handle(
         .runtime
         .new_session(state.context)
         .map_err(|err| ApiError::Internal(err.to_string()))?;
+    let timer = GenerationTimer::start();
     let (prompt_ids, prompt_tokens, has_image) = crate::chat_vision::prepare_prompt(
         state,
         &rendered,
@@ -66,9 +67,11 @@ pub(crate) fn handle(
             &model,
             created,
             request.max_tokens,
+            prompt_tokens,
             thinking_open,
             request.logprobs,
             request.top_logprobs,
+            timer,
             stream,
         );
     }
@@ -237,9 +240,11 @@ fn stream_chat(
     model: &str,
     created: u64,
     max_tokens: usize,
+    prompt_tokens: usize,
     thinking_open: bool,
     logprobs: bool,
     top_logprobs: usize,
+    mut timer: GenerationTimer,
     stream: &mut TcpStream,
 ) -> Result<(), ApiError> {
     use crate::chat_output::ThinkStream;
@@ -260,6 +265,7 @@ fn stream_chat(
     let mut stopped = false;
     let mut write_failed = false;
     let mut process = |token: u32, sampled: Option<&SampledToken>| -> bool {
+        timer.on_token();
         generated.push(token);
         last_text = state.tokenizer.decode(&generated).unwrap_or_default();
         let (delta, hit) = stops.process(&last_text);
@@ -343,9 +349,11 @@ fn stream_chat(
     } else {
         params::finish_reason(generated.len(), max_tokens)
     };
+    let timings = timer.finish(prompt_tokens, generated.len());
     let last = json!({
         "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]
+        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+        "timings": crate::timings::timings_json(&timings)
     });
     let _ = http::write_sse_data(stream, &last);
     let _ = http::write_sse_done(stream);

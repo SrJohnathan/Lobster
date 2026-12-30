@@ -17,6 +17,7 @@ mod rng;
 mod runtime;
 mod sampling;
 mod stop;
+mod timings;
 mod vision;
 
 pub use backend::BackendKind;
@@ -30,4 +31,5 @@ pub use lobster_llm_vision::{Gemma4Vision, LlavaVision};
 pub use runtime::{Runtime, Session};
 pub use sampling::{GenerationConfig, SampledToken, Sampler, SamplingParams};
 pub use stop::StopSequences;
+pub use timings::{GenerationTimer, GenerationTimings};
 pub use vision::{VISION_MARKER, VisionBackend, VisionImage, VisionProjector, VisionPrompt};

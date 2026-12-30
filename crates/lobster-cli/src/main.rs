@@ -10,6 +10,7 @@ mod chat;
 mod generate;
 mod generate_vision;
 mod inspect;
+mod metrics;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

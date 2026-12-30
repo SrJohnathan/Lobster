@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use lobster_llm_gguf::GgufSet;
 use lobster_llm_runtime::{
-    BackendKind, ChatMessage, ChatRenderOptions, ChatTemplate, GenerationConfig, KvCacheDtype,
-    ReasoningEffort, Runtime, SamplingParams, Session, StopSequences,
+    BackendKind, ChatMessage, ChatRenderOptions, ChatTemplate, GenerationConfig, GenerationTimer,
+    KvCacheDtype, ReasoningEffort, Runtime, SamplingParams, Session, StopSequences,
 };
 use lobster_llm_tokenizer::Tokenizer;
 
@@ -240,7 +240,9 @@ fn run_turn(
     let mut last_text = String::new();
     let mut assistant_text = String::new();
     let mut stops = StopSequences::new(options.stop.clone()).map_err(|err| err.to_string())?;
+    let mut timer = GenerationTimer::start();
     let result = runtime.generate(session, &prompt_ids, &config, |token| {
+        timer.on_token();
         generated.push(token);
         last_text = tokenizer.decode(&generated).unwrap_or_default();
         let (delta, hit) = stops.process(&last_text);
@@ -260,6 +262,10 @@ fn run_turn(
         }
     }
     let _ = writeln!(out);
+    if result.is_ok() {
+        let timings = timer.finish(prompt_ids.len(), generated.len());
+        eprintln!("{}", crate::metrics::line(&timings));
+    }
     match result {
         Ok(_) => {
             if !assistant_text.is_empty() {

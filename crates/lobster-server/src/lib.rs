@@ -15,5 +15,6 @@ mod completions;
 mod http;
 mod params;
 mod server;
+mod timings;
 
 pub use server::{ServerConfig, ServerError, serve};

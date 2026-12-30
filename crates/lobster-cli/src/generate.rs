@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use lobster_llm_gguf::GgufSet;
 use lobster_llm_runtime::{
-    BackendKind, ChatTemplate, GenerationConfig, KvCacheDtype, Runtime, SamplingParams,
-    StopSequences, VisionBackend,
+    BackendKind, ChatTemplate, GenerationConfig, GenerationTimer, KvCacheDtype, Runtime,
+    SamplingParams, StopSequences, VisionBackend,
 };
 use lobster_llm_tokenizer::Tokenizer;
 
@@ -227,6 +227,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         .checked_add(image_tokens)
         .and_then(|n| n.checked_add(options.max_tokens))
         .ok_or_else(|| "prompt + max excede o limite representável".to_owned())?;
+    let prompt_tokens = prompt_ids.len() + image_tokens;
     if needed > options.context {
         return Err(format!(
             "contexto insuficiente: prompt tem {} tokens e max={} (use --context pelo menos {needed})",
@@ -238,6 +239,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     let mut session = runtime
         .new_session(options.context)
         .map_err(|err| err.to_string())?;
+    let mut timer = GenerationTimer::start();
     if let Some(vision) = &vision {
         vision.prefill(&runtime, &mut session)?;
     }
@@ -253,6 +255,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     let mut last_text = String::new();
     let mut stops = StopSequences::new(options.stop.clone()).map_err(|err| err.to_string())?;
     let mut on_token = |token| {
+        timer.on_token();
         generated.push(token);
         last_text = tokenizer.decode(&generated).unwrap_or_default();
         let (delta, hit) = stops.process(&last_text);
@@ -274,6 +277,8 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         let _ = out.flush();
     }
     writeln!(out).map_err(|err| err.to_string())?;
+    let timings = timer.finish(prompt_tokens, generated.len());
+    eprintln!("{}", crate::metrics::line(&timings));
     Ok(())
 }
 
