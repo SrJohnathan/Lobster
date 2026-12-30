@@ -152,6 +152,16 @@ impl LlavaVision {
             .to_rgb8();
         self.encode_rgb(backend, image.width(), image.height(), image.as_raw())
     }
+
+    /// Decodifica JPEG ou PNG em memória e produz embeddings visuais.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de decodificação ou de execução do backend.
+    pub fn encode_bytes(&self, backend: &dyn Backend, bytes: &[u8]) -> Result<Tensor, VisionError> {
+        let image = image::load_from_memory(bytes)?.to_rgb8();
+        self.encode_rgb(backend, image.width(), image.height(), image.as_raw())
+    }
 }
 
 /// Soma duas ativações de mesmo formato.

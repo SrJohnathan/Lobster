@@ -467,3 +467,18 @@ dos portões acima, mas sem elas o Lobster não reproduzia essa configuração.
   tem medição própria antes de seguir.
 - **Gemma 4:** KV compartilhado, RoPE por camada, PLE e softcap são os
   pontos delicados de paridade; validar contra CPU antes de otimizar.
+
+## Encoder visual F16 transitório (30/12/2026)
+
+O backend Vulkan recebeu o método `mat_mul_transient` no trait `Backend`: ele
+sobe o peso denso F16 cru e decodifica no shader (`mat_mul_dense_f16` e
+`mat_mul_dense_f16_multi`, 4 linhas × 8 tokens por grupo), mantendo o caminho
+F32 para pesos F32. Diferente de `mat_mul`, usa buffer temporário em vez do
+cache LRU: nenhum peso do encoder entra no cache, não há `evictions` do modelo
+de texto e a VRAM volta após cada operação.
+
+Medição do encoder no Vulkan (mesma régua de `scripts/bench-vision-gemma4.ps1`,
+3 rodadas): antes 168,4 s de perfil (spec ~120 s total); depois mediana 10,16 s
+[10,04–37,05] por imagem, com pico de RAM de 2.401 MB. O maior peso F16
+transitório é 4,7 MB; a lista completa de cache/misses continua zerada no
+teste `f16_transient`.

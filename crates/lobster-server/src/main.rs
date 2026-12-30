@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use lobster_llm_runtime::{BackendKind, KvCacheDtype};
+use lobster_llm_runtime::{BackendKind, KvCacheDtype, VisionBackend};
 use lobster_server::{ServerConfig, serve};
 
 const HELP: &str = "\
@@ -14,6 +14,7 @@ Uso:
                  [--backend cpu|vulkan|wgpu] [--context N] [--model NOME]
                  [--api-key CHAVE] [--max-concurrency N]
                  [--batch N] [--ubatch N] [--cache-type-k T] [--cache-type-v T]
+                 [--mmproj ARQ.mmproj] [--vision-backend cpu|gpu]
 
 Opções:
   -h, --help           Exibe esta ajuda
@@ -29,7 +30,9 @@ Opções:
   --batch N            Lote lógico de prefill (-b); padrão do modelo
   --ubatch N           Micro-lote físico de prefill (-ub); padrão do modelo
   --cache-type-k T     Tipo do KV de chaves: f32 (padrão), q8_0 ou q4_0
-  --cache-type-v T     Tipo do KV de valores: f32 (padrão), q8_0 ou q4_0";
+  --cache-type-v T     Tipo do KV de valores: f32 (padrão), q8_0 ou q4_0
+  --mmproj ARQ          Caminho do mmproj; ativa imagens no chat
+  --vision-backend B   Backend do encoder visual: cpu ou gpu (padrão: segue --backend)";
 
 fn parse_usize(flag: &str, value: Option<&String>) -> Result<usize, String> {
     let value = value.ok_or_else(|| format!("{flag} exige um valor inteiro"))?;
@@ -101,6 +104,20 @@ fn parse_args(args: &[String]) -> Result<ServerConfig, String> {
             "--ubatch" => config.ubatch = Some(parse_usize(flag, value)?),
             "--cache-type-k" => config.cache_type_k = Some(parse_kv_dtype(flag, value)?),
             "--cache-type-v" => config.cache_type_v = Some(parse_kv_dtype(flag, value)?),
+            "--mmproj" => {
+                config.mmproj = Some(PathBuf::from(
+                    value
+                        .cloned()
+                        .ok_or_else(|| "--mmproj exige um caminho".to_owned())?,
+                ));
+            }
+            "--vision-backend" => {
+                let raw = value.ok_or_else(|| "--vision-backend exige cpu ou gpu".to_owned())?;
+                config.vision_backend = Some(
+                    raw.parse::<VisionBackend>()
+                        .map_err(|err| format!("valor inválido para {flag}: {err}"))?,
+                );
+            }
             other => return Err(format!("opção desconhecida: {other}")),
         }
         index += 2;

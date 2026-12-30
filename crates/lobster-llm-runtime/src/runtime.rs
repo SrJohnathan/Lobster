@@ -5,15 +5,16 @@ use std::path::Path;
 use lobster_core_backend::Backend;
 use lobster_core_tensor::{Shape, Tensor};
 use lobster_llm_gguf::{GgufFile, GgufSet};
-use lobster_llm_models::{Architecture, KvCacheDtype, LlamaConfig, ModelError};
-use lobster_llm_vision::{Gemma4Vision, LlavaVision};
+use lobster_llm_models::{KvCacheDtype, LlamaConfig, ModelError};
 
 use crate::backend::{BackendKind, create_backend};
 use crate::error::RuntimeError;
 use crate::model_dispatch::{Cache, Model};
 use crate::sampling::{GenerationConfig, SampledToken, Sampler};
+use crate::vision::VisionBackend;
 
 mod speculative;
+mod vision_runtime;
 
 /// Motor de inferência para um modelo carregado e o backend escolhido.
 ///
@@ -27,6 +28,10 @@ pub struct Runtime {
     backend_kind: BackendKind,
     /// Threads configuradas; o backend CPU usa no pool e o encoder visual no host.
     threads: usize,
+    /// Backend escolhido para o encoder visual.
+    vision_backend: VisionBackend,
+    /// Backend Vulkan próprio do encoder quando o texto roda no CPU.
+    vision_gpu: Option<Box<dyn Backend>>,
     /// Lote lógico configurado (`-b`); o chunk físico efetivo mora no modelo.
     batch_logical: Option<usize>,
     /// Tipos de armazenamento do KV das sessões criadas a partir daqui.
@@ -225,6 +230,8 @@ impl Runtime {
             backend: selected,
             backend_kind: backend,
             threads,
+            vision_backend: VisionBackend::Auto,
+            vision_gpu: None,
             batch_logical: None,
             kv_keys_dtype: KvCacheDtype::F32,
             kv_values_dtype: KvCacheDtype::F32,
@@ -241,6 +248,30 @@ impl Runtime {
     #[must_use]
     pub fn backend_kind(&self) -> BackendKind {
         self.backend_kind
+    }
+
+    /// Define o backend usado pelo encoder visual.
+    ///
+    /// `VisionBackend::Gpu` com o texto no CPU cria um backend Vulkan próprio
+    /// para o encoder. Se a GPU não estiver disponível, o encoder segue no CPU
+    /// e um aviso é impresso no stderr; a requisição não falha.
+    pub fn set_vision_backend(&mut self, choice: VisionBackend) {
+        self.vision_backend = choice;
+        self.vision_gpu = None;
+        if choice == VisionBackend::Gpu && self.backend_kind == BackendKind::Cpu {
+            match create_backend(BackendKind::Vulkan, self.threads, None) {
+                Ok(backend) => self.vision_gpu = Some(backend),
+                Err(err) => {
+                    eprintln!("aviso: encoder visual sem GPU ({err}); usando CPU")
+                }
+            }
+        }
+    }
+
+    /// Backend escolhido para o encoder visual.
+    #[must_use]
+    pub fn vision_backend(&self) -> VisionBackend {
+        self.vision_backend
     }
 
     /// Tokens por chunk de prefill (micro-lote físico, `-ub`) em vigor.
@@ -371,67 +402,6 @@ impl Runtime {
         Ok(())
     }
 
-    /// Codifica uma imagem local e insere seus embeddings na sessão.
-    ///
-    /// O chamador deve inserir os tokens de texto anteriores e posteriores
-    /// à imagem conforme o template do modelo.
-    ///
-    /// # Errors
-    ///
-    /// Retorna erro de imagem, encoder, dimensão ou capacidade do cache.
-    pub fn forward_image(
-        &self,
-        session: &mut Session,
-        vision: &LlavaVision,
-        path: impl AsRef<Path>,
-    ) -> Result<(), RuntimeError> {
-        if vision.output_width() != self.model.config().n_embd {
-            return Err(ModelError::InvalidConfig(
-                "projetor visual incompatível com o modelo de linguagem",
-            )
-            .into());
-        }
-        if session
-            .len()
-            .checked_add(vision.image_tokens())
-            .is_none_or(|n| n > session.capacity())
-        {
-            return Err(ModelError::ContextLengthExceeded {
-                capacity: session.capacity(),
-            }
-            .into());
-        }
-        let embeddings = vision.encode_file(self.backend.as_ref(), path)?;
-        self.forward_embeddings(session, &embeddings)
-    }
-
-    /// Codifica uma imagem com o projetor Gemma 4 e avança a sessão.
-    ///
-    /// Retorna erro para dimensões incompatíveis ou falha no encoder.
-    pub fn forward_gemma4_image(
-        &self,
-        session: &mut Session,
-        vision: &Gemma4Vision,
-        path: impl AsRef<Path>,
-    ) -> Result<(), RuntimeError> {
-        if self.config().architecture != Architecture::Gemma4 {
-            return Err(ModelError::InvalidConfig("projetor Gemma 4 exige modelo Gemma 4").into());
-        }
-        if vision.output_width() != self.config().n_embd {
-            return Err(ModelError::InvalidConfig("projetor visual incompatível").into());
-        }
-        let tokens = vision.image_tokens(&path)?;
-        if tokens > session.capacity() - session.len() {
-            return Err(ModelError::ContextLengthExceeded {
-                capacity: session.capacity(),
-            }
-            .into());
-        }
-        let embeddings =
-            vision.encode_file_with_threads(self.backend.as_ref(), path, self.threads)?;
-        self.forward_embeddings(session, &embeddings)
-    }
-
     /// Processa os tokens e retorna o token mais provável em seguida (greedy).
     ///
     /// Empates são resolvidos pelo menor índice de token; valores `NaN` são
@@ -532,6 +502,39 @@ impl Runtime {
         }
         let sampler = Sampler::new(config.sampling.clone())?;
         self.sample_prefilled(session, context, config, sampler, on_token)
+    }
+
+    /// Gera tokens com logprobs continuando uma sessão já preenchida.
+    ///
+    /// Usado após [`Self::prefill_vision`]; `context` são os tokens de texto
+    /// usados nas penalidades de amostragem.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro se a sessão estiver vazia ou a amostragem falhar.
+    pub fn generate_prefilled_with_logprobs<F>(
+        &self,
+        session: &mut Session,
+        context: &[u32],
+        config: &GenerationConfig,
+        top_logprobs: usize,
+        on_token: F,
+    ) -> Result<Vec<u32>, RuntimeError>
+    where
+        F: FnMut(&SampledToken) -> bool,
+    {
+        if session.is_empty() {
+            return Err(ModelError::EmptyPrompt.into());
+        }
+        let sampler = Sampler::new(config.sampling.clone())?;
+        self.sample_prefilled_with_logprobs(
+            session,
+            context,
+            config,
+            sampler,
+            top_logprobs,
+            on_token,
+        )
     }
 
     /// Gera tokens devolvendo, para cada um, logprob e os principais candidatos.

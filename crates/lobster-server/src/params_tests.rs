@@ -138,6 +138,53 @@ fn padroes_e_erros_de_chat() {
 }
 
 #[test]
+fn valida_conteudo_multimodal_com_data_url() {
+    let request = parse_chat_request(&json!({
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Descreva "},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            {"type": "text", "text": "a imagem."}
+        ]}]
+    }))
+    .expect("chat multimodal");
+    assert_eq!(request.messages[0].content, "Descreva <image>a imagem.");
+    assert_eq!(request.image.as_deref(), Some(&b"\x89PNG\r\n\x1a\n"[..]));
+
+    let errors = [
+        json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://exemplo.com/a.png"}}
+        ]}]}),
+        json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/gif;base64,iVBORw0KGgo="}}
+        ]}]}),
+        json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+        ]}]}),
+        json!({"messages": [
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+            ]}
+        ]}),
+        json!({"messages": [{"role": "user", "content": [
+            {"type": "audio", "audio": "x"}
+        ]}]}),
+        json!({"messages": [{"role": "assistant", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+        ]}]}),
+    ];
+    for item in errors {
+        assert!(
+            matches!(parse_chat_request(&item), Err(ApiError::BadRequest(_))),
+            "deveria rejeitar {item}"
+        );
+    }
+}
+
+#[test]
 fn valida_requisicao_de_completion() {
     let value = json!({"prompt": "Olá", "max_tokens": 5, "temperature": 0});
     let request = parse_completion_request(&value).expect("válida");

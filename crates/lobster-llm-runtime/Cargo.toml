@@ -16,10 +16,10 @@ lobster-core-vulkan.workspace = true
 lobster-core-wgpu.workspace = true
 lobster-llm-gguf.workspace = true
 lobster-llm-models.workspace = true
+lobster-llm-tokenizer.workspace = true
 lobster-llm-vision.workspace = true
 minijinja.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-lobster-llm-tokenizer.workspace = true
 tempfile = "3"

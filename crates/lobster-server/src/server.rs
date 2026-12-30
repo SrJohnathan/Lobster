@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 
 use lobster_llm_gguf::{GgufError, GgufSet};
-use lobster_llm_runtime::{BackendKind, ChatTemplate, KvCacheDtype, Runtime, RuntimeError};
+use lobster_llm_runtime::{
+    BackendKind, ChatTemplate, KvCacheDtype, Runtime, RuntimeError, VisionBackend, VisionProjector,
+};
 use lobster_llm_tokenizer::{Tokenizer, TokenizerError};
 use serde_json::json;
 
@@ -46,6 +48,10 @@ pub struct ServerConfig {
     pub cache_type_k: Option<KvCacheDtype>,
     /// Tipo de armazenamento dos valores do KV cache.
     pub cache_type_v: Option<KvCacheDtype>,
+    /// Caminho do mmproj; quando presente habilita imagens no chat.
+    pub mmproj: Option<PathBuf>,
+    /// Backend do encoder visual (`None` = segue o backend do runtime).
+    pub vision_backend: Option<VisionBackend>,
 }
 
 impl ServerConfig {
@@ -69,6 +75,8 @@ impl ServerConfig {
             ubatch: None,
             cache_type_k: None,
             cache_type_v: None,
+            mmproj: None,
+            vision_backend: None,
         }
     }
 }
@@ -129,6 +137,7 @@ impl From<TokenizerError> for ServerError {
 pub(crate) struct ServerState {
     pub(crate) runtime: Runtime,
     pub(crate) tokenizer: Tokenizer,
+    pub(crate) vision: Option<VisionProjector>,
     pub(crate) template: ChatTemplate,
     pub(crate) model_name: String,
     pub(crate) context: usize,
@@ -180,6 +189,13 @@ pub fn serve(config: ServerConfig) -> Result<(), ServerError> {
             .set_kv_cache_dtypes(config.cache_type_k, config.cache_type_v)
             .map_err(ServerError::Runtime)?;
     }
+    let vision = match &config.mmproj {
+        Some(path) => Some(VisionProjector::open(path)?),
+        None => None,
+    };
+    if let Some(choice) = config.vision_backend {
+        runtime.set_vision_backend(choice);
+    }
     let eos_text = tokenizer
         .eos_token_id()
         .and_then(|id| tokenizer.token_text(id))
@@ -197,6 +213,7 @@ pub fn serve(config: ServerConfig) -> Result<(), ServerError> {
     let state = Arc::new(ServerState {
         runtime,
         tokenizer,
+        vision,
         template,
         model_name,
         context: config.context,

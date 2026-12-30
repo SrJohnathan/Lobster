@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use lobster_llm_gguf::GgufSet;
 use lobster_llm_runtime::{
     BackendKind, GenerationConfig, KvCacheDtype, Runtime, SamplingParams, StopSequences,
+    VisionBackend,
 };
 use lobster_llm_tokenizer::Tokenizer;
 
@@ -30,6 +31,8 @@ pub struct GenerateOptions {
     pub threads: usize,
     /// Backend concreto (CPU por padrão).
     pub backend: BackendKind,
+    /// Backend fixo do encoder visual (`None` segue o backend de texto).
+    pub vision_backend: Option<VisionBackend>,
     /// Orçamento fixo do cache de pesos Vulkan em bytes (`None` = automático).
     pub vulkan_cache_bytes: Option<u64>,
     /// Lote lógico de prefill (`-b`); `None` = padrão do modelo.
@@ -60,6 +63,7 @@ impl GenerateOptions {
             context: 512,
             threads,
             backend: BackendKind::Cpu,
+            vision_backend: None,
             vulkan_cache_bytes: None,
             batch: None,
             ubatch: None,
@@ -100,7 +104,7 @@ impl GenerateOptions {
 /// Retorna mensagem de uso ou validação para argumentos inválidos.
 pub fn parse(args: &[String]) -> Result<GenerateOptions, String> {
     let Some(first) = args.first() else {
-        return Err("uso: lobster generate <arquivo.gguf> --prompt TEXTO [--max N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu] [--vulkan-cache-mb N] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed N]".to_owned());
+        return Err("uso: lobster generate <arquivo.gguf> --prompt TEXTO [--max N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu] [--vision-backend cpu|gpu] [--vulkan-cache-mb N] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed N]".to_owned());
     };
     if first.starts_with('-') {
         return Err("informe o arquivo GGUF antes das opções".to_owned());
@@ -132,6 +136,14 @@ pub fn parse(args: &[String]) -> Result<GenerateOptions, String> {
             "--context" => options.context = args::parse_usize(flag, value)?,
             "--threads" | "-t" => options.threads = args::parse_usize(flag, value)?,
             "--backend" => options.backend = args::parse_backend(flag, value)?,
+            "--vision-backend" => {
+                let value = value.ok_or("--vision-backend exige cpu ou gpu")?;
+                options.vision_backend = Some(
+                    value
+                        .parse::<VisionBackend>()
+                        .map_err(|err| format!("valor inválido para {flag}: {err}"))?,
+                );
+            }
             "--vulkan-cache-mb" => {
                 options.vulkan_cache_bytes = args::parse_vulkan_cache_mb(flag, value)?
             }
@@ -172,6 +184,9 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         options.vulkan_cache_bytes,
     )
     .map_err(|err| err.to_string())?;
+    if let Some(choice) = options.vision_backend {
+        runtime.set_vision_backend(choice);
+    }
     args::apply_batch_and_kv(
         &mut runtime,
         options.batch,

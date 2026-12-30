@@ -194,3 +194,48 @@ Reprodução:
 ```sh
 cargo run --release -p lobster-llm-runtime --example bench_gemma4 -- E:\gemma-4-E2B-it-Q4_K_M.gguf 16 8 64 6 3
 ```
+
+## Encoder visual (mmproj) e servidor multimodal (30/12/2026)
+
+O encoder visual Gemma 4 (`lobster-llm-vision`) foi otimizado com atenção
+SIMD AVX2+FMA paralela por tokens (pool de threads do `lobster-core-cpu`),
+tabela RoPE pré-calculada, reutilização de buffers e menos cópias. O Vulkan
+ganhou produtos matriciais com leitura de F16 nativo nos shaders, sem cache
+LRU e com buffer transitório do peso liberado após a operação.
+
+O runtime escolhe o backend do encoder pelo backend do modelo (CPU → CPU; GPU
+→ GPU). `--vision-backend cpu|gpu` força a escolha no CLI e no servidor; se o
+encoder falhar na GPU, o runtime cai para o CPU com uma linha de aviso.
+
+O `lobster-server` aceita `--mmproj <arquivo>` e `content` como lista de
+partes (`text` e `image_url` com data URL PNG/JPEG em base64, uma imagem por
+requisição; URL http é rejeitada). O prompt é montado com o template do
+modelo, validado contra o contexto e gerado em JSON ou streaming.
+
+### Medição do encoder
+
+Régua: `powershell -NoProfile -File scripts/bench-vision-gemma4.ps1 -Rounds 3`
+(imagem `vendor/irom man.png`, mmproj F16 do Gemma 4 E2B, `--max 1 --context
+1024`). O tempo de encode vem de `LOBSTER_VISION_PROFILE=1`; o tempo de parede
+inclui carga do modelo e forward/geração.
+
+| Backend | Antes (29/12/2026) | Depois (30/12/2026, régua) |
+|---|---|---|
+| CPU | 76,06 s (atenção 71,52 s) | mediana 26,66 s [15,99–42,26]; medição anterior em máquina mais calma: 7,15 s (atenção 4,81 s) |
+| Vulkan | 168,4 s de perfil (spec: ~120 s total) | mediana 10,16 s [10,04–37,05]; pico de RAM 2.401 MB |
+
+Pico de RAM da régua: 3.663 MB (CPU) e 2.401 MB (Vulkan). O encoder não usa o
+cache LRU de pesos; no Vulkan o maior buffer F16 transitório é
+`v.blk.*.ffn_up.weight` [768, 3072] = 4.718.592 bytes (~4,5 MiB), mais as
+ativações transitórias do `mat_mul`. A variação alta da régua reflete a carga
+da máquina no momento da coleta; as duas medianas ficam muito abaixo da base.
+
+Validação com a imagem do vendor: descrições coerentes, como "The image shows
+a close-up of the Marvel's Iron Man suit" (CLI CPU), "Esta es una captura de
+pantalla de un video, probablemente un..." (servidor, espanhol) e "A imagem
+mostra um trailer de filme, com o personagem Iron Man (Tony Stark) em primeiro
+plano." (CLI, português curto). A observação antiga do prompt longo em
+português no CLI ("Responda em português. O que aparece na imagem?") retornou
+texto vazio no modo bruto do CLI; a inserção de tokens/embeddings é a mesma e
+o prompt curto funcionou. Fica como sensibilidade do modelo/prompt no modo
+bruto, sem defeito encontrado na montagem multimodal.

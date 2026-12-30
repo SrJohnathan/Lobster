@@ -64,7 +64,16 @@ fn parse_tool_calls(item: &Value, index: usize) -> Result<Vec<ToolCall>, ApiErro
 }
 
 /// Converte um elemento de `messages` em [`ChatMessage`].
-pub(crate) fn parse_message(item: &Value, index: usize) -> Result<ChatMessage, ApiError> {
+///
+/// `content` pode ser string ou array de partes (`text` e `image_url` com data
+/// URL base64 PNG/JPEG). Uma parte de imagem vira o marcador `<image>` no
+/// texto e seus bytes são gravados em `image`; só uma imagem por requisição é
+/// aceita.
+pub(crate) fn parse_message(
+    item: &Value,
+    index: usize,
+    image: &mut Option<Vec<u8>>,
+) -> Result<ChatMessage, ApiError> {
     let role = item
         .get("role")
         .and_then(Value::as_str)
@@ -82,11 +91,12 @@ pub(crate) fn parse_message(item: &Value, index: usize) -> Result<ChatMessage, A
     };
     let content = match item.get("content") {
         Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parse_content_parts(parts, index, role, image)?,
         None | Some(Value::Null) if role == Role::Assistant => String::new(),
         None | Some(Value::Null) if role == Role::Tool => String::new(),
         _ => {
             return Err(ApiError::BadRequest(format!(
-                "messages[{index}].content precisa ser string"
+                "messages[{index}].content precisa ser string ou array de partes"
             )));
         }
     };
@@ -111,6 +121,90 @@ pub(crate) fn parse_message(item: &Value, index: usize) -> Result<ChatMessage, A
         message = message.with_tool_call_id(id);
     }
     Ok(message)
+}
+
+// Converte as partes de `content` em texto, inserindo `<image>` na imagem.
+fn parse_content_parts(
+    parts: &[Value],
+    index: usize,
+    role: Role,
+    image: &mut Option<Vec<u8>>,
+) -> Result<String, ApiError> {
+    let mut text = String::new();
+    for (part_index, part) in parts.iter().enumerate() {
+        let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "text" => {
+                let piece = part.get("text").and_then(Value::as_str).ok_or_else(|| {
+                    ApiError::BadRequest(format!(
+                        "messages[{index}].content[{part_index}].text ausente"
+                    ))
+                })?;
+                text.push_str(piece);
+            }
+            "image_url" => {
+                if role != Role::User {
+                    return Err(ApiError::BadRequest(format!(
+                        "messages[{index}]: imagem permitida apenas em mensagem do usuário"
+                    )));
+                }
+                if image.is_some() {
+                    return Err(ApiError::BadRequest(
+                        "apenas uma imagem por requisição".to_owned(),
+                    ));
+                }
+                let url = part
+                    .get("image_url")
+                    .and_then(|value| value.get("url").or(Some(value)))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ApiError::BadRequest(format!(
+                            "messages[{index}].content[{part_index}].image_url.url ausente"
+                        ))
+                    })?;
+                *image = Some(decode_image_url(url)?);
+                text.push_str(lobster_llm_runtime::VISION_MARKER);
+            }
+            other => {
+                return Err(ApiError::BadRequest(format!(
+                    "messages[{index}].content[{part_index}]: tipo de parte não suportado: {other}"
+                )));
+            }
+        }
+    }
+    Ok(text)
+}
+
+// Valida uma data URL `data:image/png|jpeg;base64,...` e decodifica os bytes.
+fn decode_image_url(url: &str) -> Result<Vec<u8>, ApiError> {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Err(ApiError::BadRequest(
+            "URL http de imagem não é suportada; use data URL base64".to_owned(),
+        ));
+    }
+    let Some(rest) = url.strip_prefix("data:") else {
+        return Err(ApiError::BadRequest(
+            "image_url precisa ser data URL base64 (data:image/png|jpeg;base64,...)".to_owned(),
+        ));
+    };
+    let Some((meta, payload)) = rest.split_once(',') else {
+        return Err(ApiError::BadRequest(
+            "data URL de imagem sem vírgula separadora".to_owned(),
+        ));
+    };
+    let mime = meta.split(';').next().unwrap_or("").to_ascii_lowercase();
+    let is_base64 = meta
+        .split(';')
+        .skip(1)
+        .any(|part| part.eq_ignore_ascii_case("base64"));
+    if !matches!(mime.as_str(), "image/png" | "image/jpeg") || !is_base64 {
+        return Err(ApiError::BadRequest(
+            "data URL de imagem exige PNG ou JPEG em base64".to_owned(),
+        ));
+    }
+    let bytes = crate::base64::decode(payload)
+        .map_err(|err| ApiError::BadRequest(format!("data URL de imagem inválida: {err}")))?;
+    Ok(bytes)
 }
 
 // Lê a lista de tools no formato OpenAI.

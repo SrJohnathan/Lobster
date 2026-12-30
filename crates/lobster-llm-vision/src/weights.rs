@@ -101,7 +101,7 @@ impl Linear {
         let rows = input.shape().dims()[0];
         let width = self.weight.shape().dims()[0];
         let mut output = Tensor::zeros_f32(Shape::new(vec![rows, width]))?;
-        backend.mat_mul(&self.weight, input, &mut output)?;
+        backend.mat_mul_transient(&self.weight, input, &mut output)?;
         if let Some(bias) = &self.bias {
             let values = output
                 .as_f32_mut()

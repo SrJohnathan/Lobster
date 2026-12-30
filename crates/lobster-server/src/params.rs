@@ -26,6 +26,8 @@ impl From<io::Error> for ApiError {
 /// Requisição validada de `/v1/chat/completions`.
 pub(crate) struct ChatRequest {
     pub(crate) messages: Vec<ChatMessage>,
+    /// Bytes da imagem (JPEG/PNG) quando o conteúdo traz uma parte `image_url`.
+    pub(crate) image: Option<Vec<u8>>,
     pub(crate) max_tokens: usize,
     pub(crate) stream: bool,
     pub(crate) sampling: SamplingParams,
@@ -58,12 +60,14 @@ pub(crate) fn parse_chat_request(value: &Value) -> Result<ChatRequest, ApiError>
         ));
     }
     let mut messages = Vec::with_capacity(array.len());
+    let mut image = None;
     for (index, item) in array.iter().enumerate() {
-        messages.push(crate::chat_tools::parse_message(item, index)?);
+        messages.push(crate::chat_tools::parse_message(item, index, &mut image)?);
     }
     let (logprobs, top_logprobs) = parse_logprobs(value, false)?;
     Ok(ChatRequest {
         messages,
+        image,
         max_tokens: parse_max_tokens(value)?,
         stream: parse_stream(value),
         sampling: parse_sampling(value)?,

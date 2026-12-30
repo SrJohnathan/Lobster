@@ -24,20 +24,17 @@ pub(crate) fn handle(
         .template
         .render_with_options(&request.messages, true, &request.render)
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    let prompt_ids = state
-        .tokenizer
-        .encode(&rendered, true)
-        .map_err(|err| ApiError::Internal(err.to_string()))?;
-    if prompt_ids.is_empty() {
-        return Err(ApiError::BadRequest(
-            "o prompt não produziu tokens".to_owned(),
-        ));
-    }
-    params::check_context(prompt_ids.len(), request.max_tokens, state.context)?;
     let mut session = state
         .runtime
         .new_session(state.context)
         .map_err(|err| ApiError::Internal(err.to_string()))?;
+    let (prompt_ids, prompt_tokens, has_image) = crate::chat_vision::prepare_prompt(
+        state,
+        &rendered,
+        request.image,
+        request.max_tokens,
+        &mut session,
+    )?;
     let config = GenerationConfig {
         max_new_tokens: request.max_tokens,
         sampling: request.sampling.clone(),
@@ -62,6 +59,7 @@ pub(crate) fn handle(
             state,
             &mut session,
             &prompt_ids,
+            has_image,
             &config,
             &mut stops,
             &id,
@@ -78,30 +76,35 @@ pub(crate) fn handle(
     let mut generated = Vec::new();
     let mut sampled_tokens = Vec::new();
     if request.logprobs {
-        state
-            .runtime
-            .generate_with_logprobs(
-                &mut session,
-                &prompt_ids,
-                &config,
-                request.top_logprobs,
-                |sampled| {
-                    generated.push(sampled.token);
-                    sampled_tokens.push(sampled.clone());
-                    let text = state.tokenizer.decode(&generated).unwrap_or_default();
-                    stops.find(&text).is_none()
-                },
-            )
-            .map_err(|err| ApiError::Internal(err.to_string()))?;
+        crate::chat_vision::run_generate_with_logprobs(
+            state,
+            &mut session,
+            &prompt_ids,
+            has_image,
+            &config,
+            request.top_logprobs,
+            |sampled| {
+                generated.push(sampled.token);
+                sampled_tokens.push(sampled.clone());
+                let text = state.tokenizer.decode(&generated).unwrap_or_default();
+                stops.find(&text).is_none()
+            },
+        )
+        .map_err(|err| ApiError::Internal(err.to_string()))?;
     } else {
-        state
-            .runtime
-            .generate(&mut session, &prompt_ids, &config, |token| {
+        crate::chat_vision::run_generate(
+            state,
+            &mut session,
+            &prompt_ids,
+            has_image,
+            &config,
+            |token| {
                 generated.push(token);
                 let text = state.tokenizer.decode(&generated).unwrap_or_default();
                 stops.find(&text).is_none()
-            })
-            .map_err(|err| ApiError::Internal(err.to_string()))?;
+            },
+        )
+        .map_err(|err| ApiError::Internal(err.to_string()))?;
     }
     let logprobs = if request.logprobs {
         json!({"content": chat_logprobs(state, &sampled_tokens)})
@@ -146,9 +149,9 @@ pub(crate) fn handle(
             "finish_reason": finish,
         }],
         "usage": {
-            "prompt_tokens": prompt_ids.len(),
+            "prompt_tokens": prompt_tokens,
             "completion_tokens": generated.len(),
-            "total_tokens": prompt_ids.len() + generated.len(),
+            "total_tokens": prompt_tokens + generated.len(),
         }
     });
     http::write_json(stream, 200, &response)?;
@@ -227,6 +230,7 @@ fn stream_chat(
     state: &ServerState,
     session: &mut lobster_llm_runtime::Session,
     prompt_ids: &[u32],
+    prefilled: bool,
     config: &GenerationConfig,
     stops: &mut StopSequences,
     id: &str,
@@ -282,15 +286,19 @@ fn stream_chat(
         true
     };
     let result = if logprobs {
-        state
-            .runtime
-            .generate_with_logprobs(session, prompt_ids, config, top_logprobs, |sampled| {
-                process(sampled.token, Some(sampled))
-            })
+        crate::chat_vision::run_generate_with_logprobs(
+            state,
+            session,
+            prompt_ids,
+            prefilled,
+            config,
+            top_logprobs,
+            |sampled| process(sampled.token, Some(sampled)),
+        )
     } else {
-        state
-            .runtime
-            .generate(session, prompt_ids, config, |token| process(token, None))
+        crate::chat_vision::run_generate(state, session, prompt_ids, prefilled, config, |token| {
+            process(token, None)
+        })
     };
     drop(process);
     if write_failed {

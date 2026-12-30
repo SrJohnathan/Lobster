@@ -129,6 +129,20 @@ impl Gemma4Vision {
         let (w, h) = image::ImageReader::open(path)
             .map_err(image::ImageError::IoError)?
             .into_dimensions()?;
+        self.tokens_for_size(w, h)
+    }
+
+    /// Calcula as posições ocupadas por uma imagem JPEG/PNG em memória.
+    pub fn image_tokens_bytes(&self, bytes: &[u8]) -> Result<usize, VisionError> {
+        let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(image::ImageError::IoError)?
+            .into_dimensions()?;
+        self.tokens_for_size(w, h)
+    }
+
+    // Converte dimensões originais no número de tokens após o redimensionamento.
+    fn tokens_for_size(&self, w: u32, h: u32) -> Result<usize, VisionError> {
         let (w, h) = input::target_size(w, h, self.config.patch * self.config.merge)?;
         Ok(
             (w as usize / self.config.patch) * (h as usize / self.config.patch)
@@ -168,6 +182,42 @@ impl Gemma4Vision {
             .map_err(image::ImageError::IoError)?
             .decode()?
             .to_rgb8();
+        self.encode_decoded(backend, image, threads)
+    }
+
+    /// Codifica uma imagem JPEG ou PNG em memória em embeddings.
+    ///
+    /// Usa o caminho de referência em 1 thread no host.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de imagem, de encoder ou de dimensões incompatíveis.
+    pub fn encode_bytes(&self, backend: &dyn Backend, bytes: &[u8]) -> Result<Tensor, VisionError> {
+        self.encode_bytes_with_threads(backend, bytes, 1)
+    }
+
+    /// Codifica uma imagem em memória usando `threads` trabalhadores no host.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de imagem, pool de threads, encoder ou dimensões inválidas.
+    pub fn encode_bytes_with_threads(
+        &self,
+        backend: &dyn Backend,
+        bytes: &[u8],
+        threads: usize,
+    ) -> Result<Tensor, VisionError> {
+        let image = image::load_from_memory(bytes)?.to_rgb8();
+        self.encode_decoded(backend, image, threads)
+    }
+
+    // Aplica patches e executa o encoder sobre a imagem já decodificada.
+    fn encode_decoded(
+        &self,
+        backend: &dyn Backend,
+        image: image::RgbImage,
+        threads: usize,
+    ) -> Result<Tensor, VisionError> {
         let (patches, grid_w, grid_h) = input::patches(&self.config, &image)?;
         let pool = if threads > 1 {
             Some(ThreadPool::new(threads)?)
