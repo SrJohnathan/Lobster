@@ -1,133 +1,283 @@
 # Lobster
 
-Motor independente de inferência de modelos GGUF e computação tensorial,
-desenvolvido em Rust. O projeto está em **alpha (0.1.0)** e prioriza a execução
-em CPU, a quantização e a separação entre operações tensoriais e modelos.
+**Lobster** is a pure-Rust inference engine and tensor workspace for GGUF
+models. It runs models on the CPU by default, optionally on Vulkan or WGPU, and
+does not compile or link C/C++ into the engine. llama.cpp and ggml are used
+only as references for formats and algorithms; Lobster is not a wrapper around
+them.
 
-O Lobster usa o llama.cpp e o ggml como referências para formatos e algoritmos.
-Sua arquitetura é própria e o runtime não depende desses projetos. A meta é
-oferecer um motor Rust para Windows, Linux e Android, com backends opcionais
-de GPU. A validação de cada plataforma ainda está em andamento.
+[Português (Brasil)](README_PTBR.md)
 
-## Recursos
+> Status: alpha (`0.1.0`). Scope is inference, not training. The workspace
+> crates use `publish = false` and are consumed as source or path dependencies.
 
-- Leitura de GGUF por mmap e tokenização SentencePiece/BPE.
-- Inferência Llama e Qwen2, com suporte ao Gemma 4 E2B denso (prefill em lote, atenção e GELU/RoPE vetorizados no CPU).
-- Qwen4 35B-A3B (`qwen4exp`): MoE, multi-shard, hyper-connections, delta net, QSA e PLE, em CPU. O prefill é sequencial e o decode é escalar, então o desempenho fica abaixo do llama.cpp; veja os números em [docs/qwen4-moe.md](docs/qwen4-moe.md).
-- Geração de texto, chat, amostragem e streaming.
-- Entrada visual inicial para Gemma 4 E2B e LLaVA 1.5 com mmproj compatível.
-- CPU com caminhos escalares e SIMD (AVX2/FMA/F16C e AVX-VNNI quando disponível): Q8_0 inteiro com repack 8×8 e GEMM de 4 tokens, K-quants com Q8_K e repack 8×8 (Q4_K/Q6_K) no prefill, atenção com janela (AVX2 + paralela por cabeças), SwiGLU/GELU/RoPE vetorizados, `mat_vec` denso AVX2 e pool próprio.
-- Backends opcionais Vulkan e WGPU, CLI e servidor HTTP compatível com a API OpenAI.
+## Features
 
-Os formatos, arquiteturas e backends têm níveis diferentes de validação.
-Consulte [Gemma 4](docs/gemma4.md), [LLaVA](docs/llava.md) e
-[FASES.md](FASES.md) para limites e resultados.
+- **GGUF loading:** mmap reader for single files and multi-shard sets, with
+  metadata and tensor access.
+- **Tokenizers:** SentencePiece and BPE GPT-2 built from GGUF metadata.
+- **Models:** Llama, Qwen2, Gemma 4 E2B (dense) and Qwen4 35B-A3B
+  (`qwen4exp`, experimental).
+- **Weights:** F32, F16 and quantized formats Q8_0, Q4_0, Q4_K, Q5_K, Q6_K,
+  IQ4_NL and IQ4_XS. Inference kernels consume Q8_0, Q4_0, Q4_K and Q6_K
+  blocks directly; Q5_K is used for the Gemma 4 PLE table.
+- **Sampling:** greedy (temperature 0), temperature, top-k, top-p, min-p,
+  repetition/frequency/presence penalties, deterministic seed, stop sequences
+  and per-token logprobs.
+- **Chat templates:** RoleTags, ChatML, Gemma 4, Qwen4 and arbitrary Jinja
+  templates through `minijinja`.
+- **Vision:** Gemma 4 E2B and LLaVA 1.5 with a compatible `mmproj` file
+  (JPEG/PNG). The visual encoder can run on CPU or GPU and falls back to CPU
+  with a warning when the GPU fails.
+- **CPU kernels:** scalar reference plus AVX2/FMA/F16C and AVX-VNNI paths when
+  available, including 8×8 repacking for prefill and a thread pool.
+- **GPU backends:** Vulkan 1.0 via `ash` with WGSL shaders translated to
+  SPIR-V at build time, and WGPU (`wgpu 27`).
+- **CLI and server:** `lobster` (`inspect`, `bench`, `generate`, `chat`) and
+  `lobster-server` (OpenAI-compatible HTTP API with SSE streaming).
 
-## Documentação
+## Build
 
-- [Plano do projeto](Plano%20Lobster%20-%20motor%20de%20infer%C3%AAncia%20GGUF%20em%20Rust%20puro.md)
-- [Fases](FASES.md) e [recursos futuros](FUTURO.md)
-- [Desempenho em CPU](docs/roadmap-desempenho-cpu.md)
-- [Plano de aprimoramento do Vulkan](docs/vulkan-aprimoramento.md)
-- [Diagnóstico e resolução do Q8_0 em CPU](docs/q8-llama-gap.md)
-- [Teste de afinidade no i5-13400F](docs/benchmark-afinidade-cpu.md)
-- [Regras de contribuição](AGENTS.md)
-
-## Estrutura do workspace
-
-| Crate | Responsabilidade |
-| --- | --- |
-| `crates/lobster-core-quant` | Blocos quantizados Q8_0/Q4_0/Q4_K/Q6_K, dequantização e quantizadores de referência |
-| `crates/lobster-core-tensor` | Tensor contíguo F32/F16 e quantizado, `Shape`, `F16` e erros |
-| `crates/lobster-core-backend` | Contrato neutro de backend e execução de operações |
-| `crates/lobster-core-cpu` | Backend CPU escalar, kernels AVX2/FMA (Q8_0, Q4_0, Q4_K/Q6_K × Q8_K), atenção/SwiGLU vetorizados e pool próprio `SpinPool` |
-| `crates/lobster-core-vulkan` | Backend GPU Vulkan 1.0 via `ash`, com shaders WGSL traduzidos para SPIR-V em tempo de build |
-| `crates/lobster-core-wgpu` | Backend GPU WGPU (`wgpu 27`, Vulkan/DX12), com WGSL compilado pelo próprio WGPU |
-| `crates/lobster-llm-gguf` | Leitura GGUF: cabeçalho, metadados, índices e mmap |
-| `crates/lobster-llm-tokenizer` | Tokenizers SentencePiece e BPE GPT-2 a partir dos metadados GGUF |
-| `crates/lobster-llm-models` | Configuração, pesos, KV cache e forward Llama/Qwen2/Gemma 4/Qwen4 |
-| `crates/lobster-llm-vision` | Encoders visuais e projeção de embeddings |
-| `crates/lobster-llm-runtime` | Carregamento, seleção de backend (CPU padrão, Vulkan/WGPU opcionais), sessões, amostragem, templates de conversa e geração com streaming/cancelamento |
-| `crates/lobster-server` | Servidor HTTP local com API OpenAI-compatible (chat/completions, SSE streaming) |
-| `crates/lobster-cli` | CLI `lobster` (`inspect`, `bench`, `generate`, `chat`) |
-
-Crate planejado para fase seguinte (`lobster-ffi`) será criado quando houver
-necessidade concreta.
-
-## Estado do projeto
-
-O workspace está em desenvolvimento ativo. O caminho CPU é a referência
-obrigatória. A paridade numérica e o desempenho são verificados por formato,
-modelo e backend. A comparação com llama.cpp depende da configuração e do
-hardware utilizados.
-
-Em `x86_64` com AVX2/FMA, pesos Q8_0 usam por padrão o produto inteiro
-(ativações quantizadas em Q8_0, como o llama.cpp). Q4_K, Q6_K e Q8_0 têm
-repack 8×8 preparado na carga e GEMM de 4 tokens no prefill, com AVX-VNNI
-quando disponível: Q4_K e Q8_0 mantêm o tamanho original do peso; o Q6_K
-repackado é expandido (~30,5% maior) e usado só no prefill — no decode um
-token, o Q6_K bruto é mais barato em banda e permanece no kernel AVX2. Os
-três repacks compartilham um orçamento único (padrão: metade da RAM
-disponível; a carga guarda estado, bytes usados, limite e motivo em
-`repack_stats()` e só imprime no stderr com `LOBSTER_REPACK_LOG=1`; modelos
-grandes ficam sem repack automaticamente). O Q8_0 inteiro difere ~1,4% nos
-logits do caminho F32 exato. Para voltar o Q8_0 ao caminho F32 use
-`LOBSTER_Q8_0_INTEGER=0`; para desligar todos os repacks use
-`LOBSTER_REPACK=0` (ou `LOBSTER_REPACK_MAX_MB=0`); para desligar só um deles
-use `LOBSTER_Q8_0_REPACK=0` ou `LOBSTER_Q6_K_REPACK=0`; para ajustar o
-orçamento use `LOBSTER_REPACK_MAX_MB=<MiB>`; para desligar VNNI use
-`LOBSTER_Q8_0_VNNI=0`, `LOBSTER_Q4_K_VNNI=0` ou `LOBSTER_Q6_K_VNNI=0`.
-O fallback permanece ativo em CPUs sem AVX2.
-Detalhes e medições (com llama.cpp compilado com AVX-VNNI) em
-[docs/q8-llama-gap.md](docs/q8-llama-gap.md),
-[docs/q8-0-integer.md](docs/q8-0-integer.md) e
-[docs/gemma4.md](docs/gemma4.md).
-
-O kernel Q6_K bruto (decode) mantém um experimento AVX-VNNI desativado por
-padrão porque o microbenchmark local favoreceu AVX2; para experimentá-lo,
-defina `LOBSTER_CPU_VNNI=1` antes de iniciar o processo.
-
-## Uso rápido
+Requirements: Rust 1.85 or newer (edition 2024) and Cargo. CPU inference has no
+extra system requirement. A model is not included; use any supported GGUF file.
 
 ```sh
-cargo run -p lobster-cli -- inspect caminho/para/modelo.gguf
-cargo run --release -p lobster-cli -- bench caminho/para/modelo.gguf --prompt 16 --gen 8 --context 64 --threads 4
-cargo run --release -p lobster-cli -- bench caminho/para/modelo.gguf --prompt 16 --gen 8 --context 64 --backend vulkan
-cargo run --release -p lobster-cli -- generate caminho/para/modelo.gguf --prompt "The capital of France is" --max 16 --backend wgpu --temp 0
-cargo run --release -p lobster-cli -- generate caminho/para/modelo.gguf --prompt "The capital of France is" --max 16 --threads 4 --temp 0
-cargo run --release -p lobster-cli -- generate caminho/para/modelo.gguf --prompt "The capital of France is" --max 32 --threads 4 --temp 0.8 --top-k 40 --top-p 0.95 --seed 42
-cargo run --release -p lobster-cli -- chat caminho/para/modelo.gguf --system "You are a helpful assistant" --message "What is the capital of France?" --max 24 --threads 4 --temp 0
-cargo run --release -p lobster-cli -- chat caminho/para/modelo.gguf --max 32 --threads 4 --temp 0.8 --seed 42
-cargo run --release -p lobster-server -- caminho/para/modelo.gguf --port 8080 --threads 4 --context 1024 --model meu-modelo --backend cpu
-# Opcional: --api-key CHAVE (Authorization: Bearer) e --max-concurrency N
-# POST http://127.0.0.1:8080/v1/chat/completions (JSON ou stream SSE) e /v1/completions
+cargo build --release
+./target/release/lobster --help
+./target/release/lobster-server --help
 ```
 
-## Código de referência (estudo)
+On Windows the binaries are `target\release\lobster.exe` and
+`target\release\lobster-server.exe`.
 
-`vendor/ggml` é um clone raso do [ggml](https://github.com/ggml-org/ggml)
-(commit `1b7fc2e`, versão 1.3.0) e `vendor/llama.cpp` um clone raso do
-[llama.cpp](https://github.com/ggml-org/llama.cpp) (commit `0fd7adf8e96a15903f4d77e452b23c9eddfe1151`),
-usados apenas para estudo de formatos, algoritmos e otimizações. Não são
-dependências do Lobster, não são compilados pelo workspace e estão ignorados
-pelo Git. Qualquer trecho portado deve preservar os avisos da licença MIT do
-projeto original (as fixtures do tokenizer em `tests/fixtures/` já incluem
-`LICENSE-llama.cpp` e origem documentada).
+## Use as a library
 
-## Comandos
+The crates are workspace-local, so add them as path dependencies (for example,
+`lobster-llm-runtime = { path = "../Lobster/crates/lobster-llm-runtime" }`).
+
+Minimal generation with `lobster-llm-runtime`:
+
+```rust
+use lobster_llm_gguf::GgufFile;
+use lobster_llm_runtime::{GenerationConfig, Runtime};
+use lobster_llm_tokenizer::Tokenizer;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let path = "modelo.gguf";
+    let gguf = GgufFile::open(path)?;
+    let tokenizer = Tokenizer::from_gguf(&gguf)?;
+    let runtime = Runtime::open(path)?;
+
+    let prompt = tokenizer.encode("The capital of France is", true)?;
+    let mut session = runtime.new_session(256)?;
+    let config = GenerationConfig::greedy(16, tokenizer.eos_token_id());
+    let tokens = runtime.generate(&mut session, &prompt, &config, |_token| true)?;
+    println!("{}", tokenizer.decode(&tokens)?);
+    Ok(())
+}
+```
+
+Main entry points:
+
+- `Runtime::open`, `Runtime::open_with_backend`,
+  `Runtime::open_with_threads`.
+- `Runtime::new_session`, `Runtime::forward`,
+  `Runtime::generate`, `Runtime::generate_prefilled`.
+- `SamplingParams`, `GenerationConfig`, `StopSequences`,
+  `GenerationTimings`.
+- `Runtime::set_vision_backend`, `VisionImage`, `VisionProjector`,
+  `VisionPrompt` for multimodal prompts.
+
+## CLI
+
+Examples assume `lobster` is on `PATH` (or use `./target/release/lobster`).
+Run `lobster --help` for all options.
+
+```sh
+# Inspect metadata and tensors
+lobster inspect modelo.gguf
+
+# Benchmark load, prefill and decode
+lobster bench modelo.gguf --prompt 32 --gen 16 --context 256 --threads 4
+lobster bench modelo.gguf --prompt 32 --gen 16 --context 256 --backend vulkan
+
+# Generate text (streamed to stdout)
+lobster generate modelo.gguf --prompt "The capital of France is" --max 32 --temp 0.8 --top-k 40 --top-p 0.95 --seed 42
+
+# Chat with the model template (one-shot or interactive)
+lobster chat modelo.gguf --message "What is the capital of France?" --max 24 --temp 0
+lobster chat modelo.gguf --system "You are a helpful assistant" --max 32 --threads 4
+
+# Multimodal generation (Gemma 4 or LLaVA 1.5)
+lobster generate modelo.gguf --prompt "<image>What is in the image?" \
+  --mmproj mmproj.gguf --image foto.png --max 32 --context 1024 --threads 4
+```
+
+Common flags:
+
+- `--backend cpu|vulkan|wgpu` (default `cpu`).
+- `--threads N`, `--context N`, `--max N`.
+- `--batch N`, `--ubatch N`, `--cache-type-k f32|q8_0|q4_0`,
+  `--cache-type-v f32|q8_0|q4_0`, `--vulkan-cache-mb N`.
+- Sampling: `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`,
+  `--frequency-penalty`, `--presence-penalty`, `--repeat-last-n`, `--seed`,
+  `--stop`.
+- Vision: `--mmproj`, `--image`, `--vision-backend cpu|gpu`.
+
+`generate` and `chat` print the generated text to stdout. At the end of each
+response they print a short metrics line to stderr:
+
+```text
+prompt: 16 tok (223.24 tok/s) | decode: 2 tok (17.70 tok/s)
+```
+
+`bench` prints load, prefill and decode times and rates
+(`prefill_tok_s`, `decode_tok_s`). In interactive chat, use `/reset` to clear
+history and `/exit` or `/quit` to leave.
+
+## HTTP server
+
+`lobster-server` serves an OpenAI-compatible API for one loaded model.
+
+```sh
+lobster-server modelo.gguf --host 127.0.0.1 --port 8080 --threads 4 \
+  --context 1024 --model lobster
+```
+
+Useful options:
+
+- `--api-key CHAVE`: require `Authorization: Bearer CHAVE` on `/v1/*`.
+- `--max-concurrency N`: limit simultaneous generations (`0` = unlimited).
+- `--backend cpu|vulkan|wgpu`, `--threads N`, `--context N`,
+  `--batch N`, `--ubatch N`, `--cache-type-k T`, `--cache-type-v T`.
+- `--mmproj ARQ.mmproj` and `--vision-backend cpu|gpu` to enable images.
+
+Routes:
+
+- `GET /health` → `{"status":"ok"}`.
+- `GET /v1/models` → loaded model name.
+- `POST /v1/chat/completions` → chat completions (JSON or SSE with `"stream": true`).
+- `POST /v1/completions` → text completions (JSON or SSE with `"stream": true`).
+
+Supported request fields include `messages`/`prompt`, `model`, `max_tokens`
+(or `max_completion_tokens`), `temperature`, `top_p`, `top_k`, `min_p`,
+`repeat_penalty` (or `repetition_penalty`), `frequency_penalty`,
+`presence_penalty`, `seed`, `stop`, `logprobs`/`top_logprobs` and `stream`.
+Chat `content` may be a string or an array of parts (`text` and `image_url`
+with a base64 PNG/JPEG data URL; one image per request, requires `--mmproj`).
+
+Example:
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"lobster","messages":[{"role":"user","content":"Diga oi"}],"max_tokens":32,"temperature":0}'
+```
+
+Non-streaming responses include token counts in `usage`. Streaming responses
+send `chat.completion.chunk` (or `text_completion`) events and end with
+`data: [DONE]`. The final chunk before `[DONE]` carries a `timings` object:
+
+```json
+{
+  "timings": {
+    "prompt_n": 8,
+    "prompt_ms": 74.2,
+    "prompt_per_second": 107.8,
+    "predicted_n": 5,
+    "predicted_ms": 214.5,
+    "predicted_per_second": 18.6
+  }
+}
+```
+
+`prompt_ms` is the time until the first token is ready (including visual
+encoding and prefill when present). `predicted_per_second` measures decode
+steps between generated tokens; it is `0.0` when fewer than two tokens are
+generated.
+
+## Workspace layout
+
+| Crate | Responsibility |
+| --- | --- |
+| `crates/lobster-core-quant` | Quantized block types, layouts, reference dequantization and quantizers |
+| `crates/lobster-core-tensor` | Contiguous F32/F16/quantized tensors, shapes, strides and views |
+| `crates/lobster-core-backend` | Backend traits, buffers, execution contracts and memory stats |
+| `crates/lobster-core-cpu` | CPU backend: scalar reference, AVX2/FMA kernels, 8×8 repack and thread pool |
+| `crates/lobster-core-vulkan` | Vulkan backend (`ash`) with WGSL shaders compiled to SPIR-V |
+| `crates/lobster-core-wgpu` | WGPU backend with WGSL shaders |
+| `crates/lobster-llm-gguf` | GGUF reading, validation and mmap access |
+| `crates/lobster-llm-tokenizer` | SentencePiece and BPE tokenizers from GGUF metadata |
+| `crates/lobster-llm-models` | Model configs, weights, KV cache and forwards (Llama, Qwen2, Gemma 4, Qwen4) |
+| `crates/lobster-llm-vision` | Gemma 4 and LLaVA 1.5 visual encoders and projectors |
+| `crates/lobster-llm-runtime` | Runtime: model loading, backend selection, sessions, sampling, chat templates and vision dispatch |
+| `crates/lobster-server` | Local HTTP server with OpenAI-compatible API and SSE streaming |
+| `crates/lobster-cli` | `lobster` binary (`inspect`, `bench`, `generate`, `chat`) |
+
+Core crates (`lobster-core-*`) do not depend on LLM crates. Model code does not
+choose concrete backends; the runtime does.
+
+## Performance switches
+
+CPU execution is always available and is the reference path. On x86_64 with
+AVX2/FMA, Q8_0 weights use the integer path by default; Q4_K, Q6_K and Q8_0
+have 8×8 repacks prepared on load, sharing one memory budget (default: half of
+available RAM). Large models automatically skip repacking when the budget is
+not enough.
+
+| Variable | Effect |
+| --- | --- |
+| `LOBSTER_Q8_0_INTEGER=0` | Use the F32 Q8_0 path instead of integer Q8_0 |
+| `LOBSTER_REPACK=0` | Disable all 8×8 repacks |
+| `LOBSTER_REPACK_MAX_MB=<MiB>` | Set the shared repack memory budget |
+| `LOBSTER_Q8_0_REPACK=0`, `LOBSTER_Q6_K_REPACK=0` | Disable one specific repack |
+| `LOBSTER_REPACK_LOG=1` | Print repack statistics to stderr on load |
+| `LOBSTER_Q8_0_VNNI=0`, `LOBSTER_Q4_K_VNNI=0`, `LOBSTER_Q6_K_VNNI=0` | Disable AVX-VNNI per weight type |
+| `LOBSTER_CPU_VNNI=1` | Enable the experimental AVX-VNNI raw Q6_K decode kernel |
+| `LOBSTER_PREFILL_CHUNK=<N>` | Gemma 4 prefill chunk size |
+| `LOBSTER_VULKAN_CACHE_MB=<MiB>` | Vulkan weight cache budget when no CLI/server budget is given |
+
+Measurements and details are in [docs/q8-llama-gap.md](docs/q8-llama-gap.md),
+[docs/q8-0-integer.md](docs/q8-0-integer.md) and
+[docs/gemma4.md](docs/gemma4.md).
+
+## Limitations
+
+- The project is alpha; APIs and file layouts may change.
+- Qwen4 is experimental: prefill is sequential and decode is scalar, so speed
+  is below llama.cpp.
+- Gemma 4 support covers the dense E2B text and image path; audio, MoE and
+  other Gemma 4 variants are not implemented.
+- GPU paths depend on available Vulkan/WGPU devices and drivers; CPU is always
+  the fallback.
+- Only inference is in scope. There is no training code.
+
+## Documentation
+
+- [Gemma 4](docs/gemma4.md), [LLaVA](docs/llava.md), [Qwen4 MoE](docs/qwen4-moe.md)
+- [CPU performance roadmap](docs/roadmap-desempenho-cpu.md)
+- [Q8_0 CPU gap analysis](docs/q8-llama-gap.md) and [Q8_0 integer path](docs/q8-0-integer.md)
+- [Vulkan improvements](docs/vulkan-aprimoramento.md) and [shader notes](docs/notas-shaders-gpu.md)
+- [CPU affinity benchmark](docs/benchmark-afinidade-cpu.md) and [pool benchmark](docs/benchmark-pool-cpu.md)
+- [Project rules](AGENTS.md)
+
+## Development
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
+cargo test --release --workspace
+# Optional Android compile check (requires the Android target installed)
 cargo check --workspace --target aarch64-linux-android
-# benchmarks de produto de matrizes GPU contra CPU (1024x1024, lote 4)
-cargo run --release -p lobster-core-vulkan --example bench_product_vulkan -- 1024 1024 4 20
-cargo run --release -p lobster-core-wgpu --example bench_product_wgpu -- 1024 1024 4 20
-# testes opt-in com o TinyLlama em vendor/ (requer o arquivo presente)
-cargo test --workspace -- --ignored
-# inferência com o TinyLlama real (mais rápida em release)
-cargo test --release -p lobster-llm-runtime --test tinyllama -- --ignored --nocapture
-# paridade de logits com o llama.cpp (requer logits gerados por llama-debug em target/llamacpp-ref/)
-cargo test --release -p lobster-llm-runtime --test llamacpp_parity -- --ignored --nocapture
 ```
+
+Some tests are ignored by default because they need local model files or
+external references. Run them explicitly with `cargo test --release ... -- --ignored`
+and the paths or environment variables described in each test file (for
+example `LOBSTER_TEST_GGUF`, `LOBSTER_TEST_MMPROJ`, `LOBSTER_TEST_IMAGE` for
+the server e2e tests).
+
+`vendor/ggml` and `vendor/llama.cpp` are shallow clones used only for format
+and algorithm study. They are not workspace dependencies, are not compiled,
+and are ignored by Git. Any ported code keeps the original MIT license notices.
