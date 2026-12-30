@@ -3,14 +3,20 @@
 use std::path::Path;
 
 use lobster_core_backend::Backend;
+use lobster_core_cpu::ThreadPool;
 use lobster_core_tensor::Tensor;
 use lobster_llm_gguf::{ArrayValue, GgufFile};
 
 use crate::VisionError;
 
+mod attention;
+mod encode;
 mod input;
 mod layers;
 mod math;
+mod parallel;
+mod profile;
+mod rope;
 
 /// Encoder visual Gemma 4 carregado de um mmproj GGUF.
 pub struct Gemma4Vision {
@@ -131,10 +137,30 @@ impl Gemma4Vision {
     }
 
     /// Codifica uma imagem JPEG ou PNG em embeddings para o modelo de linguagem.
+    ///
+    /// Usa o caminho de referência em 1 thread no host.
     pub fn encode_file(
         &self,
         backend: &dyn Backend,
         path: impl AsRef<Path>,
+    ) -> Result<Tensor, VisionError> {
+        self.encode_file_with_threads(backend, path, 1)
+    }
+
+    /// Codifica uma imagem usando `threads` trabalhadores nas operações do host.
+    ///
+    /// `threads <= 1` mantém o caminho escalar de referência. A quantidade de
+    /// threads não altera o backend escolhido para as projeções matriciais.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de imagem, de criação do pool de threads, de encoder ou de
+    /// dimensões incompatíveis.
+    pub fn encode_file_with_threads(
+        &self,
+        backend: &dyn Backend,
+        path: impl AsRef<Path>,
+        threads: usize,
     ) -> Result<Tensor, VisionError> {
         let image = image::ImageReader::open(path)
             .map_err(image::ImageError::IoError)?
@@ -143,7 +169,18 @@ impl Gemma4Vision {
             .decode()?
             .to_rgb8();
         let (patches, grid_w, grid_h) = input::patches(&self.config, &image)?;
-        self.weights
-            .encode(backend, &self.config, &patches, grid_w, grid_h)
+        let pool = if threads > 1 {
+            Some(ThreadPool::new(threads)?)
+        } else {
+            None
+        };
+        self.weights.encode(
+            backend,
+            &self.config,
+            &patches,
+            grid_w,
+            grid_h,
+            pool.as_ref(),
+        )
     }
 }

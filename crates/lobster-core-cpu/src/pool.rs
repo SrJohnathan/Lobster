@@ -304,6 +304,54 @@ impl SpinPool {
     }
 }
 
+/// Pool de threads reutilizável para tarefas paralelas no host.
+///
+/// Reutiliza o mesmo agendador de espera ativa do backend CPU. O chamador
+/// conta como um dos trabalhadores; `for_each_range` distribui intervalos
+/// disjuntos de índices e só retorna quando todos terminam.
+pub struct ThreadPool {
+    inner: SpinPool,
+}
+
+impl ThreadPool {
+    /// Cria um pool com `threads` trabalhadores (mínimo 1; o chamador é um deles).
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`BackendError::ThreadPoolFailed`] se uma thread não puder ser
+    /// criada.
+    pub fn new(threads: usize) -> Result<Self, BackendError> {
+        Ok(Self {
+            inner: SpinPool::new(threads)?,
+        })
+    }
+
+    /// Número de threads do pool (inclui o chamador).
+    #[must_use]
+    pub fn threads(&self) -> usize {
+        self.inner.threads()
+    }
+
+    /// Executa `task` para intervalos disjuntos que cobrem `0..total`.
+    ///
+    /// A closure é chamada de várias threads ao mesmo tempo e pode emprestar
+    /// dados locais do chamador: a chamada espera todos os intervalos.
+    pub fn for_each_range<F>(&self, total: usize, task: F)
+    where
+        F: Fn(std::ops::Range<usize>) + Sync,
+    {
+        self.inner.for_each_range(total, task);
+    }
+}
+
+impl fmt::Debug for ThreadPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThreadPool")
+            .field("threads", &self.inner.threads())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for SpinPool {
     fn drop(&mut self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);

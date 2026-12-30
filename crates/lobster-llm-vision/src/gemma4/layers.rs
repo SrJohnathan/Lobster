@@ -9,11 +9,13 @@ use crate::{
     weights::{dense, vector},
 };
 
-use super::{Config, math};
+use super::Config;
 
-struct Linear {
-    weight: Tensor,
+pub(super) struct Linear {
+    pub(super) weight: Tensor,
     bounds: [f32; 4],
+    clamp_input: bool,
+    clamp_output: bool,
 }
 
 impl Linear {
@@ -43,58 +45,87 @@ impl Linear {
         if bounds.iter().any(|v| v.is_nan()) || bounds[0] > bounds[1] || bounds[2] > bounds[3] {
             return Err(VisionError::Invalid(format!("limites inválidos: {name}")));
         }
-        Ok(Self { weight, bounds })
+        Ok(Self {
+            weight,
+            bounds,
+            clamp_input: bounds[0].is_finite() || bounds[1].is_finite(),
+            clamp_output: bounds[2].is_finite() || bounds[3].is_finite(),
+        })
     }
 
-    // Aplica limites e produto matricial a linhas contíguas.
-    fn apply(&self, backend: &dyn Backend, input: &Tensor) -> Result<Tensor, VisionError> {
+    // Copia a entrada para `scratch`, aplica os limites de entrada e executa o
+    // produto matricial em `output`; sem limites, usa a própria entrada.
+    pub(super) fn project(
+        &self,
+        backend: &dyn Backend,
+        input: &Tensor,
+        scratch: &mut Tensor,
+        output: &mut Tensor,
+    ) -> Result<(), VisionError> {
+        let source = if self.clamp_input {
+            if scratch.shape().dims() != input.shape().dims() {
+                return Err(VisionError::Invalid(
+                    "buffer de entrada visual com forma incompatível".into(),
+                ));
+            }
+            let src = f32_slice(input)?;
+            let dst = f32_mut(scratch)?;
+            dst.copy_from_slice(src);
+            clamp_values(dst, self.bounds[0], self.bounds[1]);
+            &*scratch
+        } else {
+            input
+        };
+        backend.mat_mul(&self.weight, source, output)?;
+        if self.clamp_output {
+            clamp_values(f32_mut(output)?, self.bounds[2], self.bounds[3]);
+        }
+        Ok(())
+    }
+
+    // Aplica limites e produto matricial alocando uma saída nova (projeção).
+    pub(super) fn apply(
+        &self,
+        backend: &dyn Backend,
+        input: &Tensor,
+    ) -> Result<Tensor, VisionError> {
         let rows = input.shape().dims()[0];
         let mut clipped = input.clone();
-        if self.bounds[0].is_finite() || self.bounds[1].is_finite() {
-            let values = clipped
-                .as_f32_mut()
-                .ok_or_else(|| VisionError::Invalid("ativação visual deve ser F32".into()))?;
-            for v in values {
-                *v = v.clamp(self.bounds[0], self.bounds[1]);
-            }
+        if self.clamp_input {
+            clamp_values(f32_mut(&mut clipped)?, self.bounds[0], self.bounds[1]);
         }
         let mut out = Tensor::zeros_f32(Shape::new(vec![rows, self.weight.shape().dims()[0]]))?;
         backend.mat_mul(&self.weight, &clipped, &mut out)?;
-        if self.bounds[2].is_finite() || self.bounds[3].is_finite() {
-            let values = out
-                .as_f32_mut()
-                .ok_or_else(|| VisionError::Invalid("saída visual deve ser F32".into()))?;
-            for v in values {
-                *v = v.clamp(self.bounds[2], self.bounds[3]);
-            }
+        if self.clamp_output {
+            clamp_values(f32_mut(&mut out)?, self.bounds[2], self.bounds[3]);
         }
         Ok(out)
     }
 }
 
-struct Layer {
-    norm1: Vec<f32>,
-    norm2: Vec<f32>,
-    attn_post: Vec<f32>,
-    ffn_post: Vec<f32>,
-    q_norm: Vec<f32>,
-    k_norm: Vec<f32>,
-    q: Linear,
-    k: Linear,
-    v: Linear,
-    out: Linear,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
+pub(super) struct Layer {
+    pub(super) norm1: Vec<f32>,
+    pub(super) norm2: Vec<f32>,
+    pub(super) attn_post: Vec<f32>,
+    pub(super) ffn_post: Vec<f32>,
+    pub(super) q_norm: Vec<f32>,
+    pub(super) k_norm: Vec<f32>,
+    pub(super) q: Linear,
+    pub(super) k: Linear,
+    pub(super) v: Linear,
+    pub(super) out: Linear,
+    pub(super) gate: Linear,
+    pub(super) up: Linear,
+    pub(super) down: Linear,
 }
 
 pub(super) struct Weights {
-    patch: Tensor,
-    position: Tensor,
-    layers: Vec<Layer>,
-    projection: Linear,
-    std_bias: Option<Vec<f32>>,
-    std_scale: Option<Vec<f32>>,
+    pub(super) patch: Tensor,
+    pub(super) position: Tensor,
+    pub(super) layers: Vec<Layer>,
+    pub(super) projection: Linear,
+    pub(super) std_bias: Option<Vec<f32>>,
+    pub(super) std_scale: Option<Vec<f32>>,
 }
 
 impl Weights {
@@ -165,77 +196,51 @@ impl Weights {
             std_scale: optional("v.std_scale")?,
         })
     }
+}
 
-    // Executa o ViT bidimensional e reduz cada região espacial a um token.
-    pub(super) fn encode(
-        &self,
-        backend: &dyn Backend,
-        c: &Config,
-        patches: &[f32],
-        gx: usize,
-        gy: usize,
-    ) -> Result<Tensor, VisionError> {
-        let count = gx * gy;
-        let patch_dim = 3 * c.patch * c.patch;
-        let input = Tensor::from_f32(Shape::new(vec![count, patch_dim]), patches.to_vec())?;
-        let mut x = Tensor::zeros_f32(Shape::new(vec![count, c.width]))?;
-        backend.mat_mul(&self.patch, &input, &mut x)?;
-        let pos = self
-            .position
-            .as_f32()
-            .ok_or_else(|| VisionError::Invalid("posições devem ser F32".into()))?;
-        let n_pos = self.position.shape().dims()[1];
-        if gx > n_pos || gy > n_pos {
-            return Err(VisionError::Invalid("grade excede posições visuais".into()));
+// Soma os embeddings de posição X e Y a cada patch.
+pub(super) fn add_position(
+    x: &mut Tensor,
+    position: &Tensor,
+    c: &Config,
+    gx: usize,
+    gy: usize,
+) -> Result<(), VisionError> {
+    let pos = position
+        .as_f32()
+        .ok_or_else(|| VisionError::Invalid("posições devem ser F32".into()))?;
+    let n_pos = position.shape().dims()[1];
+    if gx > n_pos || gy > n_pos {
+        return Err(VisionError::Invalid("grade excede posições visuais".into()));
+    }
+    let values = f32_mut(x)?;
+    for (i, row) in values.chunks_exact_mut(c.width).enumerate() {
+        let px = (i % gx) * c.width;
+        let py = (n_pos + i / gx) * c.width;
+        for j in 0..c.width {
+            row[j] += pos[px + j] + pos[py + j];
         }
-        let values = x
-            .as_f32_mut()
-            .ok_or_else(|| VisionError::Invalid("ativação visual deve ser F32".into()))?;
-        for (i, row) in values.chunks_exact_mut(c.width).enumerate() {
-            let px = (i % gx) * c.width;
-            let py = (n_pos + i / gx) * c.width;
-            for j in 0..c.width {
-                row[j] += pos[px + j] + pos[py + j];
-            }
-        }
-        for layer in &self.layers {
-            let norm = math::normalize(&x, &layer.norm1, c.eps)?;
-            let mut q = layer.q.apply(backend, &norm)?;
-            let mut k = layer.k.apply(backend, &norm)?;
-            let mut v = layer.v.apply(backend, &norm)?;
-            math::prepare_qkv(&mut q, Some(&layer.q_norm), c, gx)?;
-            math::prepare_qkv(&mut k, Some(&layer.k_norm), c, gx)?;
-            math::prepare_qkv(&mut v, None, c, gx)?;
-            let attn = math::attention(&q, &k, &v, c.heads)?;
-            let out = layer.out.apply(backend, &attn)?;
-            let out = math::normalize(&out, &layer.attn_post, c.eps)?;
-            x = math::add(&x, &out)?;
-            let norm = math::normalize(&x, &layer.norm2, c.eps)?;
-            let gate = layer.gate.apply(backend, &norm)?;
-            let up = layer.up.apply(backend, &norm)?;
-            let activated = math::gated_gelu(&gate, &up)?;
-            let down = layer.down.apply(backend, &activated)?;
-            let down = math::normalize(&down, &layer.ffn_post, c.eps)?;
-            x = math::add(&x, &down)?;
-        }
-        let pooled = math::pool(&x, gx, gy, c)?;
-        let mut pooled = math::normalize(&pooled, &vec![1.0; c.width], c.eps)?;
-        if let (Some(bias), Some(scale)) = (&self.std_bias, &self.std_scale) {
-            let data = pooled
-                .as_f32_mut()
-                .ok_or_else(|| VisionError::Invalid("pooling deve ser F32".into()))?;
-            for row in data.chunks_exact_mut(c.width) {
-                for ((v, b), s) in row.iter_mut().zip(bias).zip(scale) {
-                    *v = (*v - b) * s;
-                }
-            }
-        }
-        let data = pooled
-            .as_f32_mut()
-            .ok_or_else(|| VisionError::Invalid("pooling deve ser F32".into()))?;
-        for row in data.chunks_exact_mut(c.width) {
-            math::rms(row, None, c.eps);
-        }
-        self.projection.apply(backend, &pooled)
+    }
+    Ok(())
+}
+
+// Fatia F32 imutável de um tensor de ativação.
+pub(super) fn f32_slice(tensor: &Tensor) -> Result<&[f32], VisionError> {
+    tensor
+        .as_f32()
+        .ok_or_else(|| VisionError::Invalid("ativação visual deve ser F32".into()))
+}
+
+// Fatia F32 mutável de um tensor de ativação.
+pub(super) fn f32_mut(tensor: &mut Tensor) -> Result<&mut [f32], VisionError> {
+    tensor
+        .as_f32_mut()
+        .ok_or_else(|| VisionError::Invalid("ativação visual deve ser F32".into()))
+}
+
+// Limita os valores ao intervalo fechado, mantendo o tensor se infinito.
+pub(super) fn clamp_values(values: &mut [f32], lo: f32, hi: f32) {
+    for v in values {
+        *v = v.clamp(lo, hi);
     }
 }

@@ -52,5 +52,6 @@ mod slice;
 mod validate;
 
 pub use cpu::{CpuBackend, RepackStats};
+pub use pool::ThreadPool;
 pub use q8_cache::Q8CacheStats;
 pub use repack_budget::RepackStatus;

@@ -25,6 +25,8 @@ pub struct Runtime {
     model: Model,
     backend: Box<dyn Backend>,
     backend_kind: BackendKind,
+    /// Threads configuradas; o backend CPU usa no pool e o encoder visual no host.
+    threads: usize,
     /// Lote lógico configurado (`-b`); o chunk físico efetivo mora no modelo.
     batch_logical: Option<usize>,
     /// Tipos de armazenamento do KV das sessões criadas a partir daqui.
@@ -222,6 +224,7 @@ impl Runtime {
             model,
             backend: selected,
             backend_kind: backend,
+            threads,
             batch_logical: None,
             kv_keys_dtype: KvCacheDtype::F32,
             kv_values_dtype: KvCacheDtype::F32,
@@ -424,7 +427,8 @@ impl Runtime {
             }
             .into());
         }
-        let embeddings = vision.encode_file(self.backend.as_ref(), path)?;
+        let embeddings =
+            vision.encode_file_with_threads(self.backend.as_ref(), path, self.threads)?;
         self.forward_embeddings(session, &embeddings)
     }
 
