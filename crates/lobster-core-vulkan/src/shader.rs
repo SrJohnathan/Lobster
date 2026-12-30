@@ -37,11 +37,12 @@ pub(crate) enum ShaderKind {
     AttentionFlashWide,
     MatMulDenseF16,
     MatMulDenseF16Multi,
+    MatMulQ8_0,
 }
 
 impl ShaderKind {
     /// Quantidade total de pipelines compilados na criação do backend.
-    pub(crate) const COUNT: usize = 29;
+    pub(crate) const COUNT: usize = 30;
 
     /// Quantidade de operandos por despacho (bindings 1..=8); o binding 0 é
     /// sempre o bloco de parâmetros.
@@ -81,6 +82,7 @@ impl ShaderKind {
         Self::AttentionFlashWide,
         Self::MatMulDenseF16,
         Self::MatMulDenseF16Multi,
+        Self::MatMulQ8_0,
     ];
 
     /// Índice estável no array de pipelines e de módulos SPIR-V.
@@ -115,6 +117,7 @@ impl ShaderKind {
             Self::AttentionFlashWide => 26,
             Self::MatMulDenseF16 => 27,
             Self::MatMulDenseF16Multi => 28,
+            Self::MatMulQ8_0 => 29,
         }
     }
 
@@ -150,6 +153,7 @@ impl ShaderKind {
             Self::AttentionFlashWide => "attention_flash_wide",
             Self::MatMulDenseF16 => "mat_mul_dense_f16",
             Self::MatMulDenseF16Multi => "mat_mul_dense_f16_multi",
+            Self::MatMulQ8_0 => "mat_mul_q8_0",
         }
     }
 
@@ -167,6 +171,7 @@ impl ShaderKind {
             | Self::MatMulDenseMulti
             | Self::MatMulDenseF16
             | Self::MatMulDenseF16Multi
+            | Self::MatMulQ8_0
             | Self::MatMulQuantMulti
             | Self::MatMulQ4KMulti
             | Self::MatMulQ6KMulti

@@ -134,25 +134,80 @@ impl Model {
                 // O Qwen4 devolve o oculto de cada token; os logits saem do
                 // último deles.
                 let hidden = model.forward_tokens(backend, tokens, cache)?;
-                let n_embd = model.config().n_embd;
-                let last = hidden
-                    .len()
-                    .checked_sub(n_embd)
-                    .ok_or(ModelError::InvalidConfig("forward Qwen4 sem tokens"))?;
-                let values = model.logits(backend, &hidden[last..])?;
-                let data = logits
-                    .as_f32_mut()
-                    .ok_or(ModelError::InvalidConfig("logits devem ser F32"))?;
-                if data.len() != values.len() {
-                    return Err(ModelError::InvalidConfig(
-                        "buffer de logits com vocabulário divergente",
-                    ));
-                }
-                data.copy_from_slice(&values);
-                Ok(())
+                Self::qwen4_finish(model, backend, &hidden, logits)
             }
             _ => Err(ModelError::CacheMismatch),
         }
+    }
+
+    /// Pré-carrega o caminho híbrido (só Qwen4): os densos grandes da delta
+    /// net e a cabeça na GPU, o restante no CPU.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro para arquitetura sem caminho híbrido ou erro do backend.
+    pub(crate) fn preload_hybrid(
+        &self,
+        cpu: &dyn Backend,
+        gpu: &dyn Backend,
+    ) -> Result<(), ModelError> {
+        match self {
+            Self::Qwen4(model) => model.preload_hybrid(cpu, gpu),
+            _ => Err(ModelError::InvalidConfig(
+                "caminho híbrido só existe para o Qwen4",
+            )),
+        }
+    }
+
+    /// Executa o forward no caminho híbrido do Qwen4: tronco em `cpu` e
+    /// densos grandes da delta net e cabeça em `gpu`.
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`Self::forward`], mais erro de arquitetura
+    /// ou cache incompatível com o caminho híbrido.
+    pub(crate) fn forward_hybrid(
+        &self,
+        cpu: &dyn Backend,
+        gpu: &dyn Backend,
+        tokens: &[u32],
+        cache: &mut Cache,
+        logits: &mut Tensor,
+    ) -> Result<(), ModelError> {
+        match (self, cache) {
+            (Self::Qwen4(model), Cache::Qwen4(cache)) => {
+                let hidden = model.forward_tokens_hybrid(cpu, gpu, tokens, cache)?;
+                Self::qwen4_finish(model, gpu, &hidden, logits)
+            }
+            _ => Err(ModelError::InvalidConfig(
+                "caminho híbrido só existe para o Qwen4",
+            )),
+        }
+    }
+
+    // Copia para `logits` os logits do último token do oculto Qwen4.
+    fn qwen4_finish(
+        model: &Qwen4Model,
+        backend: &dyn Backend,
+        hidden: &[f32],
+        logits: &mut Tensor,
+    ) -> Result<(), ModelError> {
+        let n_embd = model.config().n_embd;
+        let last = hidden
+            .len()
+            .checked_sub(n_embd)
+            .ok_or(ModelError::InvalidConfig("forward Qwen4 sem tokens"))?;
+        let values = model.logits(backend, &hidden[last..])?;
+        let data = logits
+            .as_f32_mut()
+            .ok_or(ModelError::InvalidConfig("logits devem ser F32"))?;
+        if data.len() != values.len() {
+            return Err(ModelError::InvalidConfig(
+                "buffer de logits com vocabulário divergente",
+            ));
+        }
+        data.copy_from_slice(&values);
+        Ok(())
     }
 
     pub(crate) fn forward_embeddings(

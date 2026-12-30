@@ -4,7 +4,7 @@ mod common;
 
 use common::{
     FORMATS, assert_close, assert_metrics_after, backend_or_skip, cpu, quant_matrix,
-    quant_tolerance, quantize, t16, t32, values,
+    quant_tolerance, quantize, reference_input, t16, t32, values,
 };
 use lobster_core_backend::Backend;
 use lobster_core_tensor::{Shape, Tensor};
@@ -19,11 +19,13 @@ fn mat_vec_quantizado_bate_com_denso_cpu() {
         let rows = 3;
         let cols = dtype.block_values() * 2;
         let (quantized, dense) = quant_matrix(dtype, rows, cols, 0xABCD_1234);
-        let input = t32(&[cols], &values(0x5555, cols));
+        let input_data = values(0x5555, cols);
+        let input = t32(&[cols], &input_data);
+        let reference_dense = t32(&[cols], &reference_input(dtype, &input_data));
 
         let mut out_dense = Tensor::zeros_f32(Shape::new(vec![rows])).expect("saída");
         reference
-            .mat_vec(&dense, &input, &mut out_dense)
+            .mat_vec(&dense, &reference_dense, &mut out_dense)
             .expect("cpu denso");
         let mut out_quant = Tensor::zeros_f32(Shape::new(vec![rows])).expect("saída");
         vulkan
@@ -49,10 +51,11 @@ fn mat_vec_quantizado_com_entrada_e_saida_f16() {
         let cols = dtype.block_values();
         let (quantized, dense) = quant_matrix(dtype, rows, cols, 0x7777);
         let input = t16(&[cols], &values(0x8888, cols));
+        let reference_dense = t32(&[cols], &reference_input(dtype, &input.to_f32()));
 
         let mut out_dense = Tensor::zeros_f16(Shape::new(vec![rows])).expect("saída F16");
         reference
-            .mat_vec(&dense, &input, &mut out_dense)
+            .mat_vec(&dense, &reference_dense, &mut out_dense)
             .expect("cpu denso F16");
         let mut out_quant = Tensor::zeros_f16(Shape::new(vec![rows])).expect("saída F16");
         vulkan

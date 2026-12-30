@@ -475,6 +475,7 @@ dependencies = [
  "lobster-core-cpu",
  "lobster-core-quant",
  "lobster-core-tensor",
+ "lobster-core-vulkan",
  "lobster-llm-gguf",
  "tempfile",
 ]

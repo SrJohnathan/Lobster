@@ -50,6 +50,11 @@ impl Runtime {
         if !mtp_enabled() || !session.is_empty() {
             return false;
         }
+        // O MTP roda só no CPU; no caminho híbrido (Vulkan + tronco CPU) fica
+        // desligado para não misturar backends.
+        if self.cpu_trunk.is_some() {
+            return false;
+        }
         let has_mtp = matches!(&self.model, Model::Qwen4(model) if model.has_mtp());
         has_mtp && is_plain_greedy(sampling)
     }

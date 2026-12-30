@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 ash = "0.38"
 lobster-core-backend.workspace = true
+lobster-core-quant.workspace = true
 lobster-core-tensor.workspace = true
 
 [build-dependencies]
@@ -18,4 +19,3 @@ naga = { version = "27", features = ["wgsl-in", "spv-out"] }
 
 [dev-dependencies]
 lobster-core-cpu.workspace = true
-lobster-core-quant.workspace = true

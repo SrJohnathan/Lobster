@@ -186,6 +186,7 @@ impl Context {
             self.device
                 .end_command_buffer(self.command_buffer)
                 .map_err(|err| exec_error(op, format!("end_command_buffer: {err:?}")))?;
+            let t_submit = std::time::Instant::now();
             self.device
                 .reset_fences(std::slice::from_ref(&self.fence))
                 .map_err(|err| exec_error(op, format!("reset_fences: {err:?}")))?;
@@ -194,7 +195,17 @@ impl Context {
             self.device
                 .queue_submit(self.queue, std::slice::from_ref(&submit), self.fence)
                 .map_err(|err| exec_error(op, format!("queue_submit: {err:?}")))?;
+            let t_wait = std::time::Instant::now();
             self.wait_fence(op, self.fence)?;
+            if crate::profile::enabled() {
+                let now = std::time::Instant::now();
+                crate::profile::line(format_args!(
+                    "{} submit={:.1}us wait={:.1}us",
+                    op,
+                    (t_wait - t_submit).as_secs_f64() * 1e6,
+                    (now - t_wait).as_secs_f64() * 1e6
+                ));
+            }
         }
         Ok(())
     }

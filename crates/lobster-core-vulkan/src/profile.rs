@@ -1,9 +1,10 @@
 //! Perfil opcional do backend Vulkan via `LOBSTER_VULKAN_PROFILE=1`.
 //!
 //! O perfil é apenas informativo: imprime no stderr o tempo de cada fase de um
-//! commit de plano (preparo, descritores, gravação, submissão e espera) e, por
-//! despacho, o tempo de GPU medido com timestamps do Vulkan, agregado por tipo
-//! de shader. Nada é medido quando a variável não está ativa.
+//! commit de plano (preparo, descritores, gravação, submissão e espera), o
+//! tempo de submissão e de espera do fence em cada despacho síncrono e, por
+//! despacho de plano, o tempo de GPU medido com timestamps do Vulkan, agregado
+//! por tipo de shader. Nada é medido quando a variável não está ativa.
 
 use std::sync::OnceLock;
 use std::time::Instant;

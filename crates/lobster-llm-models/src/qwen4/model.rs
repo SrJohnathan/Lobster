@@ -99,7 +99,45 @@ impl Qwen4Model {
     /// chamado uma vez após a carga; erros do backend são propagados.
     pub fn preload_weights(&self, backend: &dyn Backend) -> Result<(), ModelError> {
         let linear = self.weights.linear_weights();
+        backend.preload_weights(&linear)?;
         backend.preload_linear_weights(&linear)?;
+        Ok(())
+    }
+
+    /// Tensores dos produtos densos grandes que o caminho híbrido mantém na
+    /// GPU: `attn_qkv_gate`/`attn_qkv`/`attn_gate` e `ssm_out` das camadas
+    /// delta net, mais a cabeça de saída (`output.weight` ou `token_embd`).
+    pub(crate) fn dense_gpu_weights(&self) -> Vec<&Tensor> {
+        let mut out = Vec::new();
+        for block in &self.weights.blocks {
+            if let super::blocks::AttentionWeights::Delta(layer) = &block.attn {
+                layer.push_dense_weights(&mut out);
+            }
+        }
+        out.push(
+            self.weights
+                .output
+                .as_ref()
+                .unwrap_or(&self.weights.token_embd),
+        );
+        out
+    }
+
+    /// Pré-carrega os pesos do caminho híbrido: `gpu` recebe os densos
+    /// grandes da delta net e a cabeça; `cpu` prepara o restante (repack na
+    /// carga). O CPU recebe a lista linear completa, inclusive os pesos que a
+    /// GPU usa no decode: o prefill em lote roda no CPU e precisa do mesmo
+    /// kernel empacotado do caminho só-CPU para manter paridade exata (o
+    /// decode usa o kernel Q8_0 da GPU, que espelha o empacotado).
+    ///
+    /// # Errors
+    ///
+    /// Propaga erros de alocação, transferência ou limite dos backends.
+    pub fn preload_hybrid(&self, cpu: &dyn Backend, gpu: &dyn Backend) -> Result<(), ModelError> {
+        let gpu_weights = self.dense_gpu_weights();
+        gpu.preload_weights(&gpu_weights)?;
+        let linear = self.weights.linear_weights();
+        cpu.preload_linear_weights(&linear)?;
         Ok(())
     }
 

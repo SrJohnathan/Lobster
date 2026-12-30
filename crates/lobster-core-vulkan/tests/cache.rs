@@ -80,7 +80,14 @@ fn peso_quantizado_e_reutilizado_e_bate_com_cpu() {
         return;
     };
     let (weight, dense) = quant_matrix(lobster_core_tensor::DType::Q8_0, 8, 256, 0xabc);
-    let input = t32(&[256], &common::values(0xdef, 256));
+    let input_values = common::values(0xdef, 256);
+    let input = t32(&[256], &input_values);
+    // Em Q8_0 o kernel quantiza a ativação como o CPU; a referência densa usa
+    // a ativação quantizada e reconstruída.
+    let reference = t32(
+        &[256],
+        &common::reference_input(lobster_core_tensor::DType::Q8_0, &input_values),
+    );
     let mut out_gpu = lobster_core_tensor::Tensor::zeros_f32(Shape::new(vec![8])).expect("saída");
     let mut out_cpu = lobster_core_tensor::Tensor::zeros_f32(Shape::new(vec![8])).expect("saída");
     let cpu = cpu();
@@ -93,7 +100,7 @@ fn peso_quantizado_e_reutilizado_e_bate_com_cpu() {
     assert_eq!(metrics.weight_cache_misses, 1);
     assert_eq!(metrics.weight_cache_hits, 1);
 
-    cpu.mat_vec(&dense, &input, &mut out_cpu).expect("cpu");
+    cpu.mat_vec(&dense, &reference, &mut out_cpu).expect("cpu");
     assert_close(&out_gpu.to_f32(), &out_cpu.to_f32(), 1e-4);
 }
 

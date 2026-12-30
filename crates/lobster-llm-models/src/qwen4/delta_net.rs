@@ -117,6 +117,22 @@ impl DeltaNetLayer {
         out.push(&self.output);
     }
 
+    /// Acrescenta à lista os pesos dos produtos densos grandes da camada
+    /// (`qkv`/`z` e saída), os que o caminho híbrido mantém na GPU.
+    ///
+    /// `beta`/`alpha` ficam de fora: a matriz tem só `2 * n_v_heads` linhas e
+    /// não paga uma ida e volta à GPU.
+    pub(crate) fn push_dense_weights<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
+        match &self.qkvz {
+            QkvzWeights::Merged(weight) => out.push(weight),
+            QkvzWeights::Separate { qkv, gate } => {
+                out.push(qkv);
+                out.push(gate);
+            }
+        }
+        out.push(&self.output);
+    }
+
     /// Executa um token na camada delta net.
     ///
     /// `input` tem `n_embd` valores F32; a posição é `cache.len()`. Atualiza
@@ -135,7 +151,27 @@ impl DeltaNetLayer {
                 "entrada delta net com dimensão inválida",
             ));
         }
-        self.forward_impl(backend, input, 1, cache)
+        self.forward_impl(backend, None, input, 1, cache)
+    }
+
+    /// Executa um token com os produtos densos grandes em `gpu` (caminho
+    /// híbrido); `backend` faz a conv, as normas, a recorrência e `beta`/`alpha`.
+    ///
+    /// `gpu` é `None` no caminho só-CPU; quando presente, `qkv`/`z` e `output`
+    /// rodam nele e o resultado é igual ao de [`Self::forward_token`].
+    pub(crate) fn forward_token_with_gpu(
+        &self,
+        backend: &dyn Backend,
+        gpu: Option<&dyn Backend>,
+        input: &[f32],
+        cache: &mut Qwen4Cache,
+    ) -> Result<Vec<f32>, ModelError> {
+        if input.len() != self.n_embd {
+            return Err(ModelError::InvalidConfig(
+                "entrada delta net com dimensão inválida",
+            ));
+        }
+        self.forward_impl(backend, gpu, input, 1, cache)
     }
 
     /// Executa um lote de tokens em sequência na camada delta net.
@@ -157,13 +193,15 @@ impl DeltaNetLayer {
                 "lote delta net com dimensão inválida",
             ));
         }
-        self.forward_impl(backend, inputs, inputs.len() / self.n_embd, cache)
+        self.forward_impl(backend, None, inputs, inputs.len() / self.n_embd, cache)
     }
 
-    // Corpo comum: valida o cache e processa os tokens em ordem.
+    // Corpo comum: valida o cache e processa os tokens em ordem. O lote (n > 1)
+    // fica todo em `backend`; a GPU só entra no passo de um token.
     fn forward_impl(
         &self,
         backend: &dyn Backend,
+        gpu: Option<&dyn Backend>,
         tokens: &[f32],
         n_tokens: usize,
         cache: &mut Qwen4Cache,
@@ -186,24 +224,27 @@ impl DeltaNetLayer {
         let mut outputs = Vec::with_capacity(n_tokens * self.n_embd);
         for token in 0..n_tokens {
             let input = &tokens[token * self.n_embd..(token + 1) * self.n_embd];
-            let output = self.forward_one(backend, input, layer_cache)?;
+            let output = self.forward_one(backend, gpu, input, layer_cache)?;
             outputs.extend_from_slice(&output);
         }
         Ok(outputs)
     }
 
     // Projeta um token, atualiza conv e estado e devolve a saída da camada.
+    // `gpu` decide quem roda as projeções grandes (`qkv`/`z` e `output`).
     fn forward_one(
         &self,
         backend: &dyn Backend,
+        gpu: Option<&dyn Backend>,
         input: &[f32],
         layer_cache: &mut DeltaCache,
     ) -> Result<Vec<f32>, ModelError> {
+        let dense_backend = gpu.unwrap_or(backend);
         let input_tensor = Tensor::from_f32(Shape::new(vec![self.n_embd]), input.to_vec())?;
         let (qkv, z) = match &self.qkvz {
             QkvzWeights::Merged(weight) => {
                 let all = linear(
-                    backend,
+                    dense_backend,
                     weight,
                     &input_tensor,
                     self.channels + self.value_dim,
@@ -212,8 +253,8 @@ impl DeltaNetLayer {
                 (qkv.to_vec(), z.to_vec())
             }
             QkvzWeights::Separate { qkv, gate } => (
-                linear(backend, qkv, &input_tensor, self.channels)?,
-                linear(backend, gate, &input_tensor, self.value_dim)?,
+                linear(dense_backend, qkv, &input_tensor, self.channels)?,
+                linear(dense_backend, gate, &input_tensor, self.value_dim)?,
             ),
         };
         let (beta_raw, alpha_raw) = match &self.beta_alpha {
@@ -239,7 +280,7 @@ impl DeltaNetLayer {
             &mut recurrent,
         );
         let gated = Tensor::from_f32(Shape::new(vec![self.value_dim]), recurrent)?;
-        linear(backend, &self.output, &gated, self.n_embd)
+        linear(dense_backend, &self.output, &gated, self.n_embd)
     }
 
     // Aplica conv causal, normas, recorrência e norma com gate a um token.

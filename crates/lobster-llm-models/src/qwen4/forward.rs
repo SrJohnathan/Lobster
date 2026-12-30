@@ -65,7 +65,7 @@ impl Qwen4Model {
         workspace: &mut Qwen4Workspace,
     ) -> Result<(), ModelError> {
         self.check_workspace(workspace)?;
-        self.step(backend, token, cache, workspace)
+        self.step(backend, None, token, cache, workspace)
     }
 
     /// Executa um lote de tokens e devolve o estado oculto de todos eles
@@ -110,7 +110,32 @@ impl Qwen4Model {
         cache: &mut super::cache::Qwen4Cache,
         workspace: &mut Qwen4Workspace,
     ) -> Result<Vec<f32>, ModelError> {
-        let (hidden, _) = self.forward_tokens_collect(backend, tokens, cache, workspace, false)?;
+        let (hidden, _) =
+            self.forward_tokens_collect(backend, None, tokens, cache, workspace, false)?;
+        Ok(hidden)
+    }
+
+    /// Executa um lote com o caminho híbrido: `cpu` roda o tronco (PLE, HC,
+    /// MoE e QSA) e `gpu` roda os produtos densos grandes da delta net
+    /// (`qkv`/`z` e `output`) e a cabeça de saída.
+    ///
+    /// O passo por token (decode) usa a GPU nas camadas delta net; o lote com
+    /// mais de um token (prefill) segue inteiro no `cpu`. O cache avança pelo
+    /// tamanho do lote, como em [`Self::forward_tokens`].
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`Self::forward_tokens`].
+    pub fn forward_tokens_hybrid(
+        &self,
+        cpu: &dyn Backend,
+        gpu: &dyn Backend,
+        tokens: &[u32],
+        cache: &mut super::cache::Qwen4Cache,
+    ) -> Result<Vec<f32>, ModelError> {
+        let mut workspace = self.workspace()?;
+        let (hidden, _) =
+            self.forward_tokens_collect(cpu, Some(gpu), tokens, cache, &mut workspace, false)?;
         Ok(hidden)
     }
 
@@ -147,15 +172,17 @@ impl Qwen4Model {
         workspace: &mut Qwen4Workspace,
     ) -> Result<Qwen4ForwardOutput, ModelError> {
         let (hidden, h_nextn) =
-            self.forward_tokens_collect(backend, tokens, cache, workspace, true)?;
+            self.forward_tokens_collect(backend, None, tokens, cache, workspace, true)?;
         let h_nextn = h_nextn.ok_or(ModelError::InvalidConfig("h_nextn do lote ausente"))?;
         Ok(Qwen4ForwardOutput { hidden, h_nextn })
     }
 
     // Executa o lote em chunks e coleta opcionalmente o residual HC por token.
+    #[allow(clippy::too_many_arguments)]
     fn forward_tokens_collect(
         &self,
         backend: &dyn Backend,
+        gpu: Option<&dyn Backend>,
         tokens: &[u32],
         cache: &mut super::cache::Qwen4Cache,
         workspace: &mut Qwen4Workspace,
@@ -181,7 +208,7 @@ impl Qwen4Model {
         };
         for part in tokens.chunks(chunk) {
             if part.len() == 1 {
-                self.step(backend, part[0], cache, workspace)?;
+                self.step(backend, gpu, part[0], cache, workspace)?;
                 outputs.extend_from_slice(workspace.hidden());
                 if let Some(residuals) = residuals.as_mut() {
                     residuals.extend_from_slice(workspace.h_nextn());
@@ -246,9 +273,11 @@ impl Qwen4Model {
     }
 
     // Executa um token: embedding, blocos do tronco e cabeça HC final.
+    // `gpu`, quando presente, roda os densos grandes da delta net (híbrido).
     fn step(
         &self,
         backend: &dyn Backend,
+        gpu: Option<&dyn Backend>,
         token: u32,
         cache: &mut super::cache::Qwen4Cache,
         workspace: &mut Qwen4Workspace,
@@ -301,7 +330,7 @@ impl Qwen4Model {
                     layer.forward_token(backend, &workspace.mixed, cache)?
                 }
                 AttentionWeights::Delta(layer) => {
-                    layer.forward_token(backend, &workspace.mixed, cache)?
+                    layer.forward_token_with_gpu(backend, gpu, &workspace.mixed, cache)?
                 }
             };
             drop(timer);

@@ -16,4 +16,5 @@ lobster-llm-gguf.workspace = true
 
 [dev-dependencies]
 lobster-core-cpu.workspace = true
+lobster-core-vulkan.workspace = true
 tempfile = "3"

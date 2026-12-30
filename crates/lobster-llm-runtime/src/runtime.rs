@@ -25,6 +25,9 @@ mod vision_runtime;
 pub struct Runtime {
     model: Model,
     backend: Box<dyn Backend>,
+    /// Backend CPU do tronco no caminho híbrido do Qwen4: quando presente,
+    /// `backend` (Vulkan) roda só os densos grandes da delta net e a cabeça.
+    cpu_trunk: Option<Box<dyn Backend>>,
     backend_kind: BackendKind,
     /// Threads configuradas; o backend CPU usa no pool e o encoder visual no host.
     threads: usize,
@@ -216,7 +219,17 @@ impl Runtime {
         vulkan_cache_bytes: Option<u64>,
     ) -> Result<Self, RuntimeError> {
         let selected = create_backend(backend, threads, vulkan_cache_bytes)?;
-        model.preload(selected.as_ref())?;
+        // No Qwen4 o Vulkan roda só os densos grandes da delta net e a cabeça
+        // (caminho híbrido); o tronco (PLE, HC, MoE, QSA) fica no CPU, que usa
+        // `threads`.
+        let mut cpu_trunk = None;
+        if backend == BackendKind::Vulkan && matches!(model, Model::Qwen4(_)) {
+            let cpu = create_backend(BackendKind::Cpu, threads, None)?;
+            model.preload_hybrid(cpu.as_ref(), selected.as_ref())?;
+            cpu_trunk = Some(cpu);
+        } else {
+            model.preload(selected.as_ref())?;
+        }
         // O WGPU compila/aciona pipelines sob demanda no primeiro uso; um
         // forward mínimo na carga move esse custo para fora do primeiro
         // prefill do usuário.
@@ -228,6 +241,7 @@ impl Runtime {
         Ok(Self {
             model,
             backend: selected,
+            cpu_trunk,
             backend_kind: backend,
             threads,
             vision_backend: VisionBackend::Auto,
@@ -374,12 +388,22 @@ impl Runtime {
     /// Retorna erro para lista vazia, token fora do vocabulário, cache cheio
     /// ou erro do backend.
     pub fn forward(&self, session: &mut Session, tokens: &[u32]) -> Result<(), RuntimeError> {
-        self.model.forward(
-            self.backend.as_ref(),
-            tokens,
-            &mut session.cache,
-            &mut session.logits,
-        )?;
+        if let Some(cpu) = &self.cpu_trunk {
+            self.model.forward_hybrid(
+                cpu.as_ref(),
+                self.backend.as_ref(),
+                tokens,
+                &mut session.cache,
+                &mut session.logits,
+            )?;
+        } else {
+            self.model.forward(
+                self.backend.as_ref(),
+                tokens,
+                &mut session.cache,
+                &mut session.logits,
+            )?;
+        }
         Ok(())
     }
 

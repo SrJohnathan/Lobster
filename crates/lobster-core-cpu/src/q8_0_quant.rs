@@ -131,10 +131,28 @@ unsafe fn quantize_avx2(values: &[f32]) -> Option<Vec<Block>> {
         }
         let inverse = if d > 0.0 { 1.0 / d } else { 0.0 };
         let mul = _mm256_set1_ps(inverse);
+        let one_i = _mm256_set1_epi32(1);
+        let neg_half = _mm256_set1_ps(-0.5);
+        // Arredonda para o inteiro mais próximo com empate para longe do zero
+        // exatamente como `f32::round` no caminho escalar. Somar 0,5 com o
+        // sinal e truncar não basta: quando a soma cai num empate de
+        // arredondamento f32 (ex.: `0,5 - 2^-25` vira `1,0`), o truncamento
+        // arredonda para cima e diverge do escalar. Truncar, medir a fração e
+        // ajustar ±1 evita essa soma.
         let round = |v: __m256| -> __m256i {
             let scaled = _mm256_mul_ps(v, mul);
-            let offset = _mm256_or_ps(_mm256_and_ps(scaled, sign_mask), half);
-            _mm256_cvttps_epi32(_mm256_add_ps(scaled, offset))
+            let truncated = _mm256_cvttps_epi32(scaled);
+            let truncated_f = _mm256_cvtepi32_ps(truncated);
+            let fraction = _mm256_sub_ps(scaled, truncated_f);
+            let up = _mm256_and_si256(
+                _mm256_castps_si256(_mm256_cmp_ps::<{ _CMP_GE_OQ }>(fraction, half)),
+                one_i,
+            );
+            let down = _mm256_and_si256(
+                _mm256_castps_si256(_mm256_cmp_ps::<{ _CMP_LE_OQ }>(fraction, neg_half)),
+                one_i,
+            );
+            _mm256_add_epi32(_mm256_sub_epi32(truncated, down), up)
         };
         let i0 = round(v0);
         let i1 = round(v1);

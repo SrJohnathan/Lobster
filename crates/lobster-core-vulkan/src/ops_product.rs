@@ -5,6 +5,7 @@
 //! sem expansão da matriz. O shader denso atende `mat_vec` com lote 1.
 
 use lobster_core_backend::BackendError;
+use lobster_core_quant::q8_0;
 use lobster_core_tensor::{DType, Tensor};
 
 use crate::device::VulkanBackend;
@@ -115,6 +116,56 @@ fn dense_product(
     Ok(())
 }
 
+/// Quantiza as ativações de um lote em blocos Q8_0 no host e empacota cada
+/// bloco em 9 `vec4<f32>` (escala + 32 quants como f32) para `MatMulQ8_0`.
+///
+/// Usa `q8_0::quantize_row`, a mesma referência do backend CPU (o caminho
+/// AVX2 do CPU é bit a bit idêntico ao escalar), para que a ativação chegue ao
+/// shader sem depender de divisão nem de arredondamento de ponto flutuante da
+/// GPU: os drivers Vulkan reescrevem essas contas com fast-math e erram por
+/// 1 ULP em empates `.5`. Os quants já vão convertidos para f32 para o shader
+/// gastar ALU só com o peso. O layout é `token * chunks * 9` `vec4<f32>`.
+fn q8_0_activation_blocks(
+    op: &'static str,
+    input: &Tensor,
+    cols: usize,
+    batch: usize,
+) -> Result<Vec<u8>, BackendError> {
+    let owned;
+    let values: &[f32] = match input.as_f32() {
+        Some(values) => values,
+        None => {
+            owned = input.to_f32();
+            &owned
+        }
+    };
+    let chunks = cols / q8_0::BLOCK_VALUES;
+    let mut encoded = vec![0u8; chunks * q8_0::BLOCK_BYTES];
+    let mut blocks = Vec::with_capacity(batch * chunks * 9 * 16);
+    for token in 0..batch {
+        let start = token * cols;
+        let row = values
+            .get(start..start + cols)
+            .ok_or(BackendError::ShapeMismatch {
+                op,
+                detail: "ativação incompatível com o lote".to_owned(),
+            })?;
+        q8_0::quantize_row(row, &mut encoded).map_err(|_| BackendError::ShapeMismatch {
+            op,
+            detail: "ativação incompatível com blocos Q8_0".to_owned(),
+        })?;
+        for block in encoded.chunks_exact(q8_0::BLOCK_BYTES) {
+            let d = lobster_core_tensor::F16::from_bits(u16::from_le_bytes([block[0], block[1]]));
+            blocks.extend_from_slice(&d.to_f32().to_le_bytes());
+            blocks.extend_from_slice(&[0u8; 12]);
+            for &byte in &block[2..] {
+                blocks.extend_from_slice(&f32::from(byte as i8).to_le_bytes());
+            }
+        }
+    }
+    Ok(blocks)
+}
+
 /// Produto com peso quantizado `output[lote, linhas] = weight * input^T`.
 fn quantized_product(
     backend: &VulkanBackend,
@@ -132,7 +183,6 @@ fn quantized_product(
     let cols_u32 = to_u32(op, matrix.cols, "colunas")?;
     let batch_u32 = to_u32(op, batch, "lote")?;
     let row_bytes = to_u32(op, matrix.row_bytes, "bytes por linha")?;
-    let input_bytes = dense_to_f32_bytes(input);
     let mut params = [0u32; 16];
     params[0] = dtype_id;
     params[1] = rows_u32;
@@ -142,13 +192,27 @@ fn quantized_product(
     params[5] = matrix.dtype.block_values() as u32;
     params[6] = matrix.dtype.block_bytes() as u32;
     let multi = batch >= 2;
-    let (shader, groups) = if multi {
+    let (shader, groups, input_bytes) = if matrix.dtype == DType::Q8_0 {
+        // Q8_0 (um ou mais tokens): a ativação é quantizada no host e o shader
+        // só faz a soma inteira e a cadeia de FMA, bit a bit igual ao CPU. Um
+        // grupo de trabalho por linha e token, com 32 threads lendo a linha de
+        // forma coalescida.
+        (
+            ShaderKind::MatMulQ8_0,
+            [rows_u32, batch_u32, 1],
+            q8_0_activation_blocks(op, input, matrix.cols, batch)?,
+        )
+    } else if multi {
         let shader = match matrix.dtype {
             DType::Q4_K => ShaderKind::MatMulQ4KMulti,
             DType::Q6_K => ShaderKind::MatMulQ6KMulti,
             _ => ShaderKind::MatMulQuantMulti,
         };
-        (shader, [rows_u32, batch_u32.div_ceil(4), 1])
+        (
+            shader,
+            [rows_u32, batch_u32.div_ceil(4), 1],
+            dense_to_f32_bytes(input),
+        )
     } else {
         // O kernel Q4_K processa 2 linhas por grupo de trabalho.
         let (shader, rows_grid) = match matrix.dtype {
@@ -156,7 +220,7 @@ fn quantized_product(
             DType::Q6_K => (ShaderKind::MatMulQ6K, rows_u32),
             _ => (ShaderKind::MatMulQuant, rows_u32),
         };
-        (shader, [rows_grid, batch_u32, 1])
+        (shader, [rows_grid, batch_u32, 1], dense_to_f32_bytes(input))
     };
     let output_len = f32_bytes(
         op,

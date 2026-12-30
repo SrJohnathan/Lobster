@@ -163,6 +163,74 @@ para a VRAM na F5.
 - Só os produtos densos grandes da delta net e a cabeça na GPU.
 - **Aceite:** ganho medido sobre o CPU. Sem ganho, parar e investigar a sincronização.
 
+**Resultado (30/12/2026):**
+
+Implementação: `Qwen4Model::preload_hybrid` mantém na GPU os 61 pesos Q8_0
+do caminho (`attn_qkv_gate`/`ssm_out` das 30 camadas delta net e
+`output.weight` da cabeça, 1535 MiB, 0 expulsões), e o CPU fica com o tronco
+(PLE, HC, MoE, QSA, `beta`/`alpha`, conv/norm/recorrência). Lote de prefill
+continua todo no CPU; só o decode de um token usa a GPU, inclusive nos logits.
+O runtime ativa o caminho quando `backend == Vulkan` e o modelo é Qwen4
+(`Runtime::cpu_trunk`); o MTP fica desligado nesse modo.
+
+Kernel `mat_mul_q8_0.wgsl` (um grupo de trabalho de 32 threads por linha, lendo
+a linha de forma coalescida): a ativação é quantizada no host com
+`q8_0::quantize_row` (a mesma referência do CPU) e enviada como 9 `vec4<f32>`
+por bloco (escala + 32 quants inteiros em f32). No shader a soma inteira de
+cada bloco é exata (ordem irrelevante) e só a cadeia sequencial de FMA por
+linha fica na thread 0, na ordem das colunas — o mesmo `fma(bloco,
+d_w * d_a, soma)` do kernel empacotado 8×8 do CPU. Foi a forma encontrada de
+manter paridade bit a bit: os drivers Vulkan reescrevem divisão/recíproco e
+contraem FMA em fast-math e erram por 1 ULP em empates `.5` (por isso
+quantizar a ativação no host, não no shader). O caminho Q8_0 do CPU AVX2
+também tinha um erro de empate no arredondamento (`scaled ± 0.5` somado em
+f32); foi alinhado ao escalar em `q8_0_quant.rs`. Paridade bit a bit vale
+contra o kernel empacotado do CPU (`rows % 8 == 0`, como todos os pesos Q8_0
+do Qwen4); com linhas fora desse múltiplo o CPU cai no kernel bruto, que
+difere em até 1 ULP.
+
+Paridade medida (`target/qwen4-probe-f1f.txt` e `f1g.txt`,
+`qwen4_hybrid_probe`, 16 passos): logits GPU × CPU com `max |dif| 0.000e0`;
+oculto final idêntico bit a bit (`dif_oculto 0.00e0`) em 32/32 passos; top-1 e
+top-4 iguais em 32/32 passos; prefill em lote idêntico (`0.000e0`). Pesos
+reais `blk.0` (`qkv` e `ssm_out`): `|gpu-packed| 0.000e0`. Testes
+`q8_paridade.rs`: 300 casos de empate, 20 casos multibloco e lote 16×96×3,
+todos bit a bit iguais ao CPU (3/3); `delta_gpu.rs`: 2 testes verificam que o
+caminho híbrido chama `mat_vec` no backend `gpu` só para `qkv`/`z` e `output`
+(2 ou 3 chamadas por token, conforme combinado/separado) e bate bit a bit com
+o CPU. `hibrido_real` (opt-in, `LOBSTER_QWEN4_SHARD1`) segue como diagnóstico.
+
+Desempenho (`qwen4_hybrid_probe`, p16, 16 passos, 4 threads nos P-cores
+`0x55`, passos alternados; decode sem a cabeça, que é medida à parte):
+
+| Rodada | Híbrido ms/tok | CPU ms/tok | Diferença pareada ms |
+|---|---|---|---|
+| f1f | 120,6 [103,3–157,6] | 125,0 [111,6–164,9] | −8,8 [−42,5; +36,5] |
+| f1g | 117,8 [104,7–160,9] | 132,9 [113,5–152,6] | −17,6 [−44,8; +47,5] |
+
+Cabeça (logits 248320×2048): GPU 6,2 [6,0–8,7] ms contra 19,3–20,3 ms no
+CPU, então o ganho ponta a ponta é maior que o da tabela. Pré-carga híbrida
+1,55–1,63 s. A variação grande é da máquina (o mesmo CPU oscila 111–165 ms);
+o pareado é a leitura mais estável, e foi negativo nas duas rodadas.
+
+Sincronização investigada: são 60 idas e voltas por token (30 `qkv`/`z` + 30
+`ssm_out`). Com `LOBSTER_VULKAN_PROFILE=1` a submissão custa 16–180 µs e a
+espera 350–900 µs por operação. A espera ativa no fence é essencial: a espera
+bloqueante (`vkWaitForFences`) ficou ~3× pior (0,75 contra 0,22 ms por
+operação encadeada) e desligar o giro do pool do CPU também piorou. O custo
+dominante não é o kernel (0,22 ms encadeado por operação Q8_0 12288×2048 e
+4096×2048) e sim acordar a GPU ociosa: após 2 ms parada a mesma operação leva
+0,55 ms (+0,33 ms), e entre duas operações da camada o CPU gasta ~1,4 ms no
+tronco. A primeira versão do kernel (1 thread por linha, 32 linhas distantes
+por warp) era 2,3× mais lenta (0,51/0,89 ms por operação) e deixava o híbrido
+atrás do CPU (213,9 contra 152,3 ms/tok); trocar para 1 grupo de trabalho por
+linha resolveu o acesso não coalescido. Os ~35 ms/token de despacho+sync
+restantes são o alvo da F2 (plano residente, menos sincronizações).
+
+**Decisão:** aceite cumprido (ganho medido, embora modesto: a F1 só tira do
+CPU os densos da delta net e a cabeça). Seguir para a F2; o plano Vulkan ainda
+usa o `MatMulQuant` antigo para Q8_0 e precisa passar a usar o kernel exato.
+
 ### F2: Delta net e HC residentes
 - Projeções, `mix`/`combine` e recorrência no plano Vulkan.
 - **Aceite:** top-1 igual ao CPU; menos sincronizações por token que na F1.

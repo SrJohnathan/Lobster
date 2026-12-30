@@ -114,6 +114,23 @@ pub fn quant_tolerance(dtype: DType) -> f32 {
     }
 }
 
+/// Ativação de referência para o produto quantizado.
+///
+/// Em Q8_0 o kernel Vulkan espelha o caminho inteiro do CPU: a ativação é
+/// quantizada em blocos Q8_0 antes do produto. A referência densa precisa
+/// usar a ativação quantizada e reconstruída; os demais formatos consomem a
+/// ativação F32 original.
+pub fn reference_input(dtype: DType, values: &[f32]) -> Vec<f32> {
+    if dtype != DType::Q8_0 {
+        return values.to_vec();
+    }
+    let mut encoded = vec![0u8; values.len() / 32 * 34];
+    let mut decoded = vec![0.0f32; values.len()];
+    q8_0::quantize_row(values, &mut encoded).expect("entrada em blocos completos");
+    q8_0::dequantize_row(&encoded, &mut decoded).expect("blocos Q8_0");
+    decoded
+}
+
 /// Garante que o backend registrou ao menos `dispatches` despachos e tempo.
 pub fn assert_metrics_after(backend: &VulkanBackend, dispatches: u64) {
     let metrics = backend.metrics();
