@@ -48,6 +48,11 @@ pub struct VulkanMetrics {
     pub buffer_bytes_allocated: u64,
     /// Maior quantidade simultânea de bytes em buffers vivos (inclui o pool).
     pub peak_live_buffer_bytes: u64,
+    /// Bytes de memória de dispositivo efetivamente alocados e vivos
+    /// (lajes criadas + alocações dedicadas, sem staging host-visível).
+    pub device_memory_bytes: u64,
+    /// Maior quantidade de bytes alocados no dispositivo desde o último reset.
+    pub peak_device_memory_bytes: u64,
     /// Tempo gasto em uploads (mapeamento e cópia).
     pub upload_ns: u64,
     /// Tempo gasto em gravação, submissão e espera do fence (dispatch + sync).

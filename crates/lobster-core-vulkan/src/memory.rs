@@ -30,6 +30,9 @@ pub(crate) struct BufferAlloc {
     /// Posição na laje quando a memória é compartilhada; `None` quando é
     /// dedicada (nesse caso `memory` é liberada junto com o buffer).
     pub(crate) slab: Option<SlabBlock>,
+    /// Bytes de memória dedicada efetivamente alocados (0 para subfaixa de
+    /// laje, cuja memória é contada na criação da laje e não é liberada).
+    pub(crate) memory_bytes: u64,
 }
 
 impl Context {
@@ -71,10 +74,15 @@ impl Context {
                 "nenhum tipo de memória compatível".to_owned(),
             ));
         };
-        let placement = match self
+        let slab_before = self.slabs.total_bytes();
+        let placement = self
             .slabs
-            .allocate(&self.device, type_index, requirements.size)
-        {
+            .allocate(&self.device, type_index, requirements.size);
+        let slab_growth = self.slabs.total_bytes().saturating_sub(slab_before);
+        if slab_growth > 0 {
+            self.record_device_alloc(slab_growth);
+        }
+        let placement = match placement {
             Ok(placement) => placement,
             Err(err) => {
                 // SAFETY: buffer recém-criado e ainda sem memória.
@@ -99,6 +107,7 @@ impl Context {
                 memory,
                 size,
                 slab: Some(block),
+                memory_bytes: 0,
             });
         }
         let alloc_info = vk::MemoryAllocateInfo::default()
@@ -120,18 +129,38 @@ impl Context {
             unsafe { destroy_raw(&self.device, buffer, memory) };
             return Err(device_error("bind_buffer_memory", err));
         }
+        self.record_device_alloc(requirements.size);
         Ok(BufferAlloc {
             buffer,
             memory,
             size,
             slab: None,
+            memory_bytes: requirements.size,
         })
     }
 
     /// Libera um buffer de dispositivo e a memória associada (dedicada ou
     /// subfaixa de laje).
     pub(crate) fn release_alloc(&mut self, alloc: BufferAlloc) {
+        let memory_bytes = alloc.memory_bytes;
         release_alloc(&self.device, &mut self.slabs, alloc);
+        if memory_bytes > 0 {
+            self.record_device_free(memory_bytes);
+        }
+    }
+
+    // Soma uma alocação real de memória de dispositivo e atualiza o pico.
+    pub(crate) fn record_device_alloc(&mut self, bytes: u64) {
+        self.metrics.device_memory_bytes = self.metrics.device_memory_bytes.saturating_add(bytes);
+        self.metrics.peak_device_memory_bytes = self
+            .metrics
+            .peak_device_memory_bytes
+            .max(self.metrics.device_memory_bytes);
+    }
+
+    // Subtrai memória de dispositivo dedicada liberada (lajes não encolhem).
+    pub(crate) fn record_device_free(&mut self, bytes: u64) {
+        self.metrics.device_memory_bytes = self.metrics.device_memory_bytes.saturating_sub(bytes);
     }
 
     /// Obtém um buffer temporário do dispositivo, reutilizando o menor buffer
@@ -263,9 +292,12 @@ impl Context {
         }
         self.metrics.upload_bytes = self.metrics.upload_bytes.saturating_add(bytes.len() as u64);
         let handle = alloc.buffer;
-        let evicted = self
+        let (evicted, freed) = self
             .weight_cache
             .insert(&self.device, &mut self.slabs, key, alloc);
+        if freed > 0 {
+            self.record_device_free(freed);
+        }
         self.metrics.weight_cache_evictions =
             self.metrics.weight_cache_evictions.saturating_add(evicted);
         self.metrics.weight_cache_bytes = self.weight_cache.bytes();

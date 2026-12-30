@@ -247,14 +247,20 @@ impl Context {
             failure = Some(err);
         }
         if let Some(err) = failure {
-            release_pending(&self.device, &mut self.slabs, pending);
+            let freed = release_pending(&self.device, &mut self.slabs, pending);
+            if freed > 0 {
+                self.record_device_free(freed);
+            }
             return Err(err);
         }
 
         for weight in pending {
-            let evicted =
+            let (evicted, freed) =
                 self.weight_cache
                     .insert(&self.device, &mut self.slabs, weight.key, weight.alloc);
+            if freed > 0 {
+                self.record_device_free(freed);
+            }
             self.metrics.weight_cache_evictions =
                 self.metrics.weight_cache_evictions.saturating_add(evicted);
         }
@@ -267,8 +273,15 @@ impl Context {
 }
 
 /// Libera todos os buffers de pesos pendentes após uma falha.
-fn release_pending(device: &ash::Device, slabs: &mut SlabPool, pending: Vec<PendingWeight<'_>>) {
+fn release_pending(
+    device: &ash::Device,
+    slabs: &mut SlabPool,
+    pending: Vec<PendingWeight<'_>>,
+) -> u64 {
+    let mut freed = 0u64;
     for weight in pending {
+        freed = freed.saturating_add(weight.alloc.memory_bytes);
         release_alloc(device, slabs, weight.alloc);
     }
+    freed
 }

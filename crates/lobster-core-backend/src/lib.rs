@@ -33,6 +33,24 @@ pub enum RopeType {
     Neox,
 }
 
+/// Uso de memória de dispositivo reportado por um backend.
+///
+/// `allocated_bytes` conta a memória efetivamente alocada no dispositivo
+/// (por exemplo, `vkAllocateMemory`); `live_buffer_bytes` conta a soma lógica
+/// dos buffers vivos, incluindo pools. Backends sem rastreamento retornam
+/// `None` em [`Backend::device_memory_stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeviceMemoryStats {
+    /// Bytes de memória de dispositivo efetivamente alocados e vivos.
+    pub allocated_bytes: u64,
+    /// Pico de `allocated_bytes` desde o último reset.
+    pub peak_allocated_bytes: u64,
+    /// Bytes lógicos dos buffers de dispositivo vivos (inclui pools).
+    pub live_buffer_bytes: u64,
+    /// Pico de `live_buffer_bytes` desde o último reset.
+    pub peak_live_buffer_bytes: u64,
+}
+
 /// Parâmetros de uma aplicação de RoPE.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RopeParams {
@@ -490,4 +508,18 @@ pub trait Backend: Send + Sync {
     fn preload_linear_weights(&self, _weights: &[&Tensor]) -> Result<(), BackendError> {
         Ok(())
     }
+
+    /// Estatísticas de memória de dispositivo, quando o backend as rastreia.
+    ///
+    /// A implementação padrão retorna `None` (backend sem contador de
+    /// alocação de dispositivo, como o CPU).
+    fn device_memory_stats(&self) -> Option<DeviceMemoryStats> {
+        None
+    }
+
+    /// Reinicia os picos de memória de dispositivo para o uso atual.
+    ///
+    /// A implementação padrão não faz nada. Serve para medir o consumo de uma
+    /// etapa específica (como o encoder visual) sem interferir no total.
+    fn reset_device_memory_peak(&self) {}
 }

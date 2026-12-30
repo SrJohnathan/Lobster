@@ -33,7 +33,7 @@ impl Weights {
         let patch_dim = 3 * c.patch * c.patch;
         let width = c.width;
         let ffn = c.ffn;
-        let mut profile = Profile::new();
+        let mut profile = Profile::new(backend);
         profile.start(Stage::Patch);
         let input = Tensor::from_f32(Shape::new(vec![count, patch_dim]), patches.to_vec())?;
         let mut x = Tensor::zeros_f32(Shape::new(vec![count, width]))?;
@@ -157,7 +157,7 @@ impl Weights {
         profile.start(Stage::Projection);
         let result = self.projection.apply(backend, &pooled)?;
         profile.stop();
-        profile.report(merged, count);
+        profile.report(merged, count, backend);
         Ok(result)
     }
 }

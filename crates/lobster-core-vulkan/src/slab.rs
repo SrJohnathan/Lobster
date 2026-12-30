@@ -46,6 +46,8 @@ pub(crate) struct SlabBlock {
 pub(crate) struct SlabPool {
     slabs: Vec<Slab>,
     alignment: u64,
+    /// Soma dos bytes de memória reservados pelas lajes criadas.
+    bytes: u64,
 }
 
 impl SlabPool {
@@ -58,7 +60,13 @@ impl SlabPool {
         Self {
             slabs: Vec::new(),
             alignment: alignment.max(256),
+            bytes: 0,
         }
+    }
+
+    /// Soma dos bytes de memória de dispositivo reservados pelas lajes.
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.bytes
     }
 
     /// Memória da laje indicada, usada para bind do buffer.
@@ -101,6 +109,7 @@ impl SlabPool {
                 size: slab_bytes,
             }],
         });
+        self.bytes = self.bytes.saturating_add(slab_bytes);
         let slab = self.slabs.len() - 1;
         self.carve_in(slab, need)
             .map(Some)

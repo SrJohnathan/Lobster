@@ -10,6 +10,8 @@ use ash::vk::{self, Handle};
 use ash::{Device, Entry, Instance};
 
 use crate::error::VulkanError;
+use lobster_core_backend::DeviceMemoryStats;
+
 use crate::metrics::{VulkanDeviceInfo, VulkanMetrics};
 
 /// Estado Vulkan mantido atrás de um mutex para serializar as operações.
@@ -232,21 +234,51 @@ impl VulkanBackend {
     /// total atual de bytes no cache de pesos.
     pub fn reset_metrics(&self) {
         match self.state.lock() {
-            Ok(mut context) => {
-                let cache_bytes = context.weight_cache.bytes();
-                context.metrics = VulkanMetrics {
-                    weight_cache_bytes: cache_bytes,
-                    ..VulkanMetrics::default()
-                };
-            }
-            Err(poisoned) => {
-                let mut context = poisoned.into_inner();
-                let cache_bytes = context.weight_cache.bytes();
-                context.metrics = VulkanMetrics {
-                    weight_cache_bytes: cache_bytes,
-                    ..VulkanMetrics::default()
-                };
-            }
+            Ok(mut context) => reset_counters(&mut context),
+            Err(poisoned) => reset_counters(&mut poisoned.into_inner()),
         }
+    }
+
+    /// Estatísticas de memória de dispositivo (alocações reais e buffers
+    /// lógicos vivos), com os picos desde o último reset.
+    #[must_use]
+    pub fn device_memory_stats(&self) -> DeviceMemoryStats {
+        match self.state.lock() {
+            Ok(context) => stats_of(&context),
+            Err(poisoned) => stats_of(&poisoned.into_inner()),
+        }
+    }
+
+    /// Reinicia os picos de memória para o uso atual, sem zerar contadores de
+    /// transferência ou tempo.
+    pub fn reset_device_memory_peak(&self) {
+        let mut context = match self.state.lock() {
+            Ok(context) => context,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        context.metrics.peak_device_memory_bytes = context.metrics.device_memory_bytes;
+        context.metrics.peak_live_buffer_bytes = context.live_bytes;
+    }
+}
+
+// Zera os contadores acumulados preservando cache e memória já alocada.
+fn reset_counters(context: &mut Context) {
+    let cache_bytes = context.weight_cache.bytes();
+    let device_bytes = context.metrics.device_memory_bytes;
+    context.metrics = VulkanMetrics {
+        weight_cache_bytes: cache_bytes,
+        device_memory_bytes: device_bytes,
+        peak_device_memory_bytes: device_bytes,
+        ..VulkanMetrics::default()
+    };
+}
+
+// Converte os contadores do contexto no contrato neutro de memória.
+fn stats_of(context: &Context) -> DeviceMemoryStats {
+    DeviceMemoryStats {
+        allocated_bytes: context.metrics.device_memory_bytes,
+        peak_allocated_bytes: context.metrics.peak_device_memory_bytes,
+        live_buffer_bytes: context.live_bytes,
+        peak_live_buffer_bytes: context.metrics.peak_live_buffer_bytes,
     }
 }

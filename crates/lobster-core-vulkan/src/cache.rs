@@ -114,20 +114,22 @@ impl WeightCache {
 
     /// Insere um buffer já preenchido, removendo entradas LRU se necessário.
     ///
-    /// Retorna quantas entradas foram removidas. Entradas acessadas na
-    /// operação atual nunca são removidas.
+    /// Retorna quantas entradas foram removidas e quantos bytes de memória
+    /// dedicada foram liberados. Entradas acessadas na operação atual nunca
+    /// são removidas.
     pub(crate) fn insert(
         &mut self,
         device: &Device,
         slabs: &mut SlabPool,
         key: u64,
         alloc: BufferAlloc,
-    ) -> u64 {
+    ) -> (u64, u64) {
         if self.entries.contains_key(&key) {
-            return 0;
+            return (0, 0);
         }
         let size = alloc.size;
         let mut evicted = 0;
+        let mut freed_bytes = 0u64;
         while self.bytes.saturating_add(size) > self.budget {
             let Some(oldest) = self
                 .entries
@@ -140,6 +142,7 @@ impl WeightCache {
             };
             if let Some(entry) = self.entries.remove(&oldest) {
                 let entry_size = entry.alloc.size;
+                freed_bytes = freed_bytes.saturating_add(entry.alloc.memory_bytes);
                 release_alloc(device, slabs, entry.alloc);
                 self.bytes = self.bytes.saturating_sub(entry_size);
                 evicted += 1;
@@ -153,7 +156,7 @@ impl WeightCache {
                 last_use: self.clock,
             },
         );
-        evicted
+        (evicted, freed_bytes)
     }
 
     /// Libera todos os buffers e memórias do cache, antes de destruir o

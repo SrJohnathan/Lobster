@@ -3,7 +3,7 @@
 //! Cada método delega a validação e o despacho ao módulo de operações
 //! correspondente; o contrato e as mensagens de erro seguem o backend CPU.
 
-use lobster_core_backend::{Backend, BackendError, DevicePlan, RopeParams};
+use lobster_core_backend::{Backend, BackendError, DeviceMemoryStats, DevicePlan, RopeParams};
 use lobster_core_tensor::Tensor;
 
 use crate::device::VulkanBackend;
@@ -129,5 +129,13 @@ impl Backend for VulkanBackend {
             Err(poisoned) => poisoned.into_inner(),
         };
         context.preload_weights(weights)
+    }
+
+    fn device_memory_stats(&self) -> Option<DeviceMemoryStats> {
+        Some(VulkanBackend::device_memory_stats(self))
+    }
+
+    fn reset_device_memory_peak(&self) {
+        VulkanBackend::reset_device_memory_peak(self);
     }
 }

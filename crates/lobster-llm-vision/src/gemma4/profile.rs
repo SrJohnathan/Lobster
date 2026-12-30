@@ -7,6 +7,8 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use lobster_core_backend::{Backend, DeviceMemoryStats};
+
 /// Etapas medidas no encode de uma imagem.
 #[derive(Clone, Copy)]
 pub(super) enum Stage {
@@ -58,15 +60,27 @@ pub(super) struct Profile {
     active: bool,
     totals: [f64; STAGE_COUNT],
     started: Option<(Stage, Instant)>,
+    memory_base: Option<DeviceMemoryStats>,
 }
 
 impl Profile {
     /// Cria um acumulador; só mede quando o perfil está ativo.
-    pub(super) fn new() -> Self {
+    ///
+    /// Com o perfil ativo, reinicia o pico de memória do backend e guarda o
+    /// uso atual como base para reportar o pico adicional do encode.
+    pub(super) fn new(backend: &dyn Backend) -> Self {
+        let active = enabled();
+        let memory_base = if active {
+            backend.reset_device_memory_peak();
+            backend.device_memory_stats()
+        } else {
+            None
+        };
         Self {
-            active: enabled(),
+            active,
             totals: [0.0; STAGE_COUNT],
             started: None,
+            memory_base,
         }
     }
 
@@ -89,7 +103,11 @@ impl Profile {
     }
 
     /// Imprime o resumo das etapas quando o perfil está ativo.
-    pub(super) fn report(&self, tokens: usize, patches: usize) {
+    ///
+    /// Quando o backend rastreia memória de dispositivo (Vulkan), acrescenta
+    /// `vram_peak_mb` (pico de buffers lógicos acima da base) e
+    /// `vram_alloc_mb` (pico de memória alocada acima da base).
+    pub(super) fn report(&self, tokens: usize, patches: usize, backend: &dyn Backend) {
         if !self.active {
             return;
         }
@@ -113,6 +131,19 @@ impl Profile {
             let seconds = self.totals[index];
             total += seconds;
             detail.push_str(&format!(" {}={:.3}s", stage.label(), seconds));
+        }
+        if let (Some(base), Some(end)) = (self.memory_base, backend.device_memory_stats()) {
+            let buffer_peak = end
+                .peak_live_buffer_bytes
+                .saturating_sub(base.live_buffer_bytes);
+            let alloc_peak = end
+                .peak_allocated_bytes
+                .saturating_sub(base.allocated_bytes);
+            detail.push_str(&format!(
+                " vram_peak_mb={:.1} vram_alloc_mb={:.1}",
+                buffer_peak as f64 / (1024.0 * 1024.0),
+                alloc_peak as f64 / (1024.0 * 1024.0)
+            ));
         }
         eprintln!("vision profile: patches={patches} tokens={tokens} total={total:.3}s |{detail}");
     }

@@ -227,10 +227,15 @@ inclui carga do modelo e forward/geração.
 | Vulkan | 168,4 s de perfil (spec: ~120 s total) | mediana 10,16 s [10,04–37,05]; pico de RAM 2.401 MB |
 
 Pico de RAM da régua: 3.663 MB (CPU) e 2.401 MB (Vulkan). O encoder não usa o
-cache LRU de pesos; no Vulkan o maior buffer F16 transitório é
-`v.blk.*.ffn_up.weight` [768, 3072] = 4.718.592 bytes (~4,5 MiB), mais as
-ativações transitórias do `mat_mul`. A variação alta da régua reflete a carga
-da máquina no momento da coleta; as duas medianas ficam muito abaixo da base.
+cache LRU de pesos e não deixa pesos residentes na VRAM. O pico de VRAM do
+encoder é medido pelo contador de alocação do backend Vulkan
+(`Backend::device_memory_stats`, com reset de pico no início do encode e
+`LOBSTER_VISION_PROFILE=1` imprimindo `vram_peak_mb`/`vram_alloc_mb`): nas 3
+rodadas da última coleta deu 50,4 MB de pico em buffers lógicos de dispositivo
+acima da base e 64,0 MB de memória efetivamente alocada via `vkAllocateMemory`
+acima da base (uma laje de 64 MiB). O staging host-visível não entra na conta e
+o backend CPU não rastreia VRAM. A variação alta dos tempos da régua reflete a
+carga da máquina no momento da coleta; as medianas ficam muito abaixo da base.
 
 Validação com a imagem do vendor: descrições coerentes, como "The image shows
 a close-up of the Marvel's Iron Man suit" (CLI CPU), "Esta es una captura de

@@ -482,3 +482,11 @@ Medição do encoder no Vulkan (mesma régua de `scripts/bench-vision-gemma4.ps1
 [10,04–37,05] por imagem, com pico de RAM de 2.401 MB. O maior peso F16
 transitório é 4,7 MB; a lista completa de cache/misses continua zerada no
 teste `f16_transient`.
+
+O backend ganhou contadores de memória de dispositivo em
+`Backend::device_memory_stats` (alocação real via `vkAllocateMemory` e buffers
+lógicos vivos, com pico e reset). Com `LOBSTER_VISION_PROFILE=1`, o perfil do
+encoder imprime `vram_peak_mb` e `vram_alloc_mb`; na última coleta de 3
+rodadas: pico de 50,4 MB em buffers lógicos e 64,0 MB alocados acima da base
+(uma laje de 64 MiB). Staging host-visível não entra na conta. O teste
+`memory_stats` cobre o contador e o reset.
