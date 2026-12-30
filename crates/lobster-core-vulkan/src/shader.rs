@@ -35,11 +35,13 @@ pub(crate) enum ShaderKind {
     RopeTable,
     CopyRows,
     AttentionFlashWide,
+    MatMulDenseF16,
+    MatMulDenseF16Multi,
 }
 
 impl ShaderKind {
     /// Quantidade total de pipelines compilados na criação do backend.
-    pub(crate) const COUNT: usize = 27;
+    pub(crate) const COUNT: usize = 29;
 
     /// Quantidade de operandos por despacho (bindings 1..=8); o binding 0 é
     /// sempre o bloco de parâmetros.
@@ -77,6 +79,8 @@ impl ShaderKind {
         Self::RopeTable,
         Self::CopyRows,
         Self::AttentionFlashWide,
+        Self::MatMulDenseF16,
+        Self::MatMulDenseF16Multi,
     ];
 
     /// Índice estável no array de pipelines e de módulos SPIR-V.
@@ -109,6 +113,8 @@ impl ShaderKind {
             Self::RopeTable => 24,
             Self::CopyRows => 25,
             Self::AttentionFlashWide => 26,
+            Self::MatMulDenseF16 => 27,
+            Self::MatMulDenseF16Multi => 28,
         }
     }
 
@@ -142,6 +148,8 @@ impl ShaderKind {
             Self::RopeTable => "rope_table",
             Self::CopyRows => "copy_rows",
             Self::AttentionFlashWide => "attention_flash_wide",
+            Self::MatMulDenseF16 => "mat_mul_dense_f16",
+            Self::MatMulDenseF16Multi => "mat_mul_dense_f16_multi",
         }
     }
 
@@ -157,6 +165,8 @@ impl ShaderKind {
             | Self::MatMulQ4K
             | Self::MatMulQ6K
             | Self::MatMulDenseMulti
+            | Self::MatMulDenseF16
+            | Self::MatMulDenseF16Multi
             | Self::MatMulQuantMulti
             | Self::MatMulQ4KMulti
             | Self::MatMulQ6KMulti

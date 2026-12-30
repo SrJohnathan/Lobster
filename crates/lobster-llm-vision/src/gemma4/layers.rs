@@ -76,7 +76,7 @@ impl Linear {
         } else {
             input
         };
-        backend.mat_mul(&self.weight, source, output)?;
+        backend.mat_mul_transient(&self.weight, source, output)?;
         if self.clamp_output {
             clamp_values(f32_mut(output)?, self.bounds[2], self.bounds[3]);
         }
@@ -95,7 +95,7 @@ impl Linear {
             clamp_values(f32_mut(&mut clipped)?, self.bounds[0], self.bounds[1]);
         }
         let mut out = Tensor::zeros_f32(Shape::new(vec![rows, self.weight.shape().dims()[0]]))?;
-        backend.mat_mul(&self.weight, &clipped, &mut out)?;
+        backend.mat_mul_transient(&self.weight, &clipped, &mut out)?;
         if self.clamp_output {
             clamp_values(f32_mut(&mut out)?, self.bounds[2], self.bounds[3]);
         }

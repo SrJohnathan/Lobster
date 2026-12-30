@@ -328,6 +328,25 @@ pub trait Backend: Send + Sync {
         output: &mut Tensor,
     ) -> Result<(), BackendError>;
 
+    /// Produto matriz-matriz sem cache persistente de pesos.
+    ///
+    /// Mesmo contrato de [`mat_mul`](Self::mat_mul), mas para pesos usados
+    /// poucas vezes (como o encoder visual): backends com cache de pesos
+    /// devem evitar manter esses pesos no dispositivo depois da operação. A
+    /// implementação padrão delega a `mat_mul`.
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`mat_mul`](Self::mat_mul).
+    fn mat_mul_transient(
+        &self,
+        weight: &Tensor,
+        input: &Tensor,
+        output: &mut Tensor,
+    ) -> Result<(), BackendError> {
+        self.mat_mul(weight, input, output)
+    }
+
     /// Copia as linhas `tokens` da tabela de embedding para `output`.
     ///
     /// - `table`: rank 2, forma `[vocab, embedding_dim]`, densa ou quantizada;

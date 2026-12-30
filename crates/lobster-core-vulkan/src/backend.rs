@@ -28,6 +28,15 @@ impl Backend for VulkanBackend {
         ops_product::mat_mul(self, weight, input, output)
     }
 
+    fn mat_mul_transient(
+        &self,
+        weight: &Tensor,
+        input: &Tensor,
+        output: &mut Tensor,
+    ) -> Result<(), BackendError> {
+        ops_product::mat_mul_transient(self, weight, input, output)
+    }
+
     fn rms_norm(
         &self,
         input: &Tensor,

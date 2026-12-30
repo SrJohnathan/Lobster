@@ -8,7 +8,7 @@ use lobster_core_backend::BackendError;
 use lobster_core_tensor::{DType, Tensor};
 
 use crate::device::VulkanBackend;
-use crate::host::{dense_to_f32_bytes, quant_format_id, write_dense_from_f32_bytes};
+use crate::host::{dense_to_f32_bytes, f16_raw_bytes, quant_format_id, write_dense_from_f32_bytes};
 use crate::metrics::Slot;
 use crate::shader::ShaderKind;
 use crate::validate::{checked_count, expect_dense, expect_rank, expect_shape, f32_bytes, to_u32};
@@ -204,6 +204,35 @@ pub(crate) fn mat_vec(
     dense_product(backend, OP, weight, input, output, 1)
 }
 
+// Valida formas e tipos comuns ao produto matriz-matriz e devolve dimensões.
+fn validate_matmul(
+    op: &'static str,
+    weight: &Tensor,
+    input: &Tensor,
+    output: &Tensor,
+) -> Result<(usize, usize, usize), BackendError> {
+    expect_rank(weight, op, 2, "2 ([linhas, colunas])")?;
+    expect_rank(input, op, 2, "2 ([lote, colunas])")?;
+    expect_rank(output, op, 2, "2 ([lote, linhas])")?;
+    let w_dims = weight.shape().dims();
+    let (rows, cols) = (w_dims[0], w_dims[1]);
+    let i_dims = input.shape().dims();
+    let (batch, input_cols) = (i_dims[0], i_dims[1]);
+    if input_cols != cols {
+        return Err(BackendError::ShapeMismatch {
+            op,
+            detail: format!("colunas da entrada ({input_cols}) diferentes das do peso ({cols})"),
+        });
+    }
+    if batch == 0 {
+        return Err(BackendError::InvalidParameter { op, name: "lote" });
+    }
+    expect_shape(output, op, &[batch, rows])?;
+    expect_dense(input, op)?;
+    expect_dense(output, op)?;
+    Ok((rows, cols, batch))
+}
+
 /// Valida e executa `mat_mul` (produto matriz-matriz em lote).
 pub(crate) fn mat_mul(
     backend: &VulkanBackend,
@@ -212,32 +241,89 @@ pub(crate) fn mat_mul(
     output: &mut Tensor,
 ) -> Result<(), BackendError> {
     const OP: &str = "mat_mul";
-    expect_rank(weight, OP, 2, "2 ([linhas, colunas])")?;
-    expect_rank(input, OP, 2, "2 ([lote, colunas])")?;
-    expect_rank(output, OP, 2, "2 ([lote, linhas])")?;
-    let w_dims = weight.shape().dims();
-    let (rows, cols) = (w_dims[0], w_dims[1]);
-    let i_dims = input.shape().dims();
-    let (batch, input_cols) = (i_dims[0], i_dims[1]);
-    if input_cols != cols {
-        return Err(BackendError::ShapeMismatch {
-            op: OP,
-            detail: format!("colunas da entrada ({input_cols}) diferentes das do peso ({cols})"),
-        });
-    }
-    if batch == 0 {
-        return Err(BackendError::InvalidParameter {
-            op: OP,
-            name: "lote",
-        });
-    }
-    expect_shape(output, OP, &[batch, rows])?;
-    expect_dense(input, OP)?;
-    expect_dense(output, OP)?;
+    let (_, _, batch) = validate_matmul(OP, weight, input, output)?;
     if weight.dtype().is_quantized() {
         let matrix = QuantMatrix::new(weight, OP)?;
         return quantized_product(backend, OP, &matrix, input, output, batch);
     }
     expect_dense(weight, OP)?;
     dense_product(backend, OP, weight, input, output, batch)
+}
+
+/// Produto matriz-matriz sem cache persistente de pesos.
+///
+/// Pesos F16 sobem crus e são decodificados no shader; pesos F32 sobem como
+/// F32. O buffer do peso é temporário, liberado após o despacho, e não entra
+/// no cache LRU nem provoca despejos de outros pesos. Pesos quantizados
+/// seguem o caminho quantizado normal.
+pub(crate) fn mat_mul_transient(
+    backend: &VulkanBackend,
+    weight: &Tensor,
+    input: &Tensor,
+    output: &mut Tensor,
+) -> Result<(), BackendError> {
+    const OP: &str = "mat_mul_transient";
+    let (rows, cols, batch) = validate_matmul(OP, weight, input, output)?;
+    if weight.dtype().is_quantized() {
+        let matrix = QuantMatrix::new(weight, OP)?;
+        return quantized_product(backend, OP, &matrix, input, output, batch);
+    }
+    expect_dense(weight, OP)?;
+    let (weight_bytes, f16) = match weight.dtype() {
+        DType::F16 => (
+            f16_raw_bytes(weight).ok_or(BackendError::UnsupportedDType {
+                op: OP,
+                dtype: DType::F16,
+            })?,
+            true,
+        ),
+        DType::F32 => (dense_to_f32_bytes(weight), false),
+        other => {
+            return Err(BackendError::UnsupportedDType {
+                op: OP,
+                dtype: other,
+            });
+        }
+    };
+    let rows_u32 = to_u32(OP, rows, "linhas")?;
+    let cols_u32 = to_u32(OP, cols, "colunas")?;
+    let batch_u32 = to_u32(OP, batch, "lote")?;
+    let input_bytes = dense_to_f32_bytes(input);
+    let mut params = [0u32; 16];
+    params[0] = rows_u32;
+    params[1] = cols_u32;
+    params[2] = batch_u32;
+    let multi = batch >= 2;
+    let (shader, groups) = match (f16, multi) {
+        (true, true) => (
+            ShaderKind::MatMulDenseF16Multi,
+            [rows_u32.div_ceil(4), batch_u32.div_ceil(8), 1],
+        ),
+        (true, false) => (ShaderKind::MatMulDenseF16, [rows_u32, batch_u32, 1]),
+        (false, true) => (
+            ShaderKind::MatMulDenseMulti,
+            [rows_u32, batch_u32.div_ceil(4), 1],
+        ),
+        (false, false) => (ShaderKind::MatMulDense, [rows_u32, batch_u32, 1]),
+    };
+    let output_len = f32_bytes(
+        OP,
+        checked_count(OP, rows, batch, "tamanho da saída")?,
+        "saída",
+    )?;
+    // O peso entra como leitura temporária (slot `Read`), nunca no cache LRU.
+    let outputs = backend.execute(
+        OP,
+        shader,
+        groups,
+        params,
+        [
+            Slot::Read(&weight_bytes),
+            Slot::Read(&input_bytes),
+            Slot::Write(output_len),
+            Slot::Empty,
+        ],
+    )?;
+    write_dense_from_f32_bytes(output, &outputs[2]);
+    Ok(())
 }

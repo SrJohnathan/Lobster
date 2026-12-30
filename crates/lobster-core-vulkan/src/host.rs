@@ -7,14 +7,31 @@
 
 use lobster_core_tensor::{F16, Tensor};
 
-/// Converte um tensor denso (F32/F16) em bytes F32 little-endian.
-pub(crate) fn dense_to_f32_bytes(tensor: &Tensor) -> Vec<u8> {
-    if let Some(values) = tensor.as_f32() {
+// Copia valores F32 para bytes F32 little-endian; em little-endian usa
+// memcpy, evitando converter elemento a elemento.
+fn f32_values_to_bytes(values: &[f32]) -> Vec<u8> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `values` é uma fatia contígua de f32 sem padding; a leitura
+        // como bytes u8 é válida e os bytes são copiados para um Vec novo.
+        let raw =
+            unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4) };
+        raw.to_vec()
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
         let mut bytes = Vec::with_capacity(values.len() * 4);
         for value in values {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes
+    }
+}
+
+/// Converte um tensor denso (F32/F16) em bytes F32 little-endian.
+pub(crate) fn dense_to_f32_bytes(tensor: &Tensor) -> Vec<u8> {
+    if let Some(values) = tensor.as_f32() {
+        f32_values_to_bytes(values)
     } else if let Some(values) = tensor.as_f16() {
         let mut bytes = Vec::with_capacity(values.len() * 4);
         for value in values {
@@ -22,12 +39,44 @@ pub(crate) fn dense_to_f32_bytes(tensor: &Tensor) -> Vec<u8> {
         }
         bytes
     } else {
-        let values = tensor.to_f32();
-        let mut bytes = Vec::with_capacity(values.len() * 4);
-        for value in values {
-            bytes.extend_from_slice(&value.to_le_bytes());
+        f32_values_to_bytes(&tensor.to_f32())
+    }
+}
+
+/// Bytes F16 little-endian crus de um tensor F16, sem conversão para F32.
+///
+/// Usado pelo produto matricial transitório, que decodifica F16 no shader.
+pub(crate) fn f16_raw_bytes(tensor: &Tensor) -> Option<Vec<u8>> {
+    let values = tensor.as_f16()?;
+    let mut bytes = Vec::with_capacity(values.len() * 2);
+    for value in values {
+        bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+    }
+    Some(bytes)
+}
+
+// Escreve bytes F32 little-endian em uma fatia F32; em little-endian um
+// memcpy substitui a decodificação elemento a elemento.
+fn bytes_to_f32_values(out: &mut [f32], bytes: &[u8]) {
+    debug_assert_eq!(bytes.len(), out.len() * 4);
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: o chamador garante `bytes.len() == out.len() * 4`; o destino
+        // é uma fatia de f32 válidos e a cópia de bytes não exige alinhamento
+        // na origem.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                out.as_mut_ptr().cast::<u8>(),
+                out.len() * 4,
+            );
         }
-        bytes
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (slot, chunk) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+            *slot = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
     }
 }
 
@@ -37,24 +86,10 @@ pub(crate) fn dense_to_f32_bytes(tensor: &Tensor) -> Vec<u8> {
 pub(crate) fn write_dense_from_f32_bytes(tensor: &mut Tensor, bytes: &[u8]) {
     let count = tensor.len();
     if let Some(out) = tensor.as_f32_mut() {
-        for (index, slot) in out.iter_mut().enumerate() {
-            let offset = index * 4;
-            *slot = f32::from_le_bytes([
-                bytes[offset],
-                bytes[offset + 1],
-                bytes[offset + 2],
-                bytes[offset + 3],
-            ]);
-        }
+        bytes_to_f32_values(out, bytes);
     } else if let Some(out) = tensor.as_f16_mut() {
-        for (index, slot) in out.iter_mut().enumerate() {
-            let offset = index * 4;
-            let value = f32::from_le_bytes([
-                bytes[offset],
-                bytes[offset + 1],
-                bytes[offset + 2],
-                bytes[offset + 3],
-            ]);
+        for (slot, chunk) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             *slot = F16::from_f32(value);
         }
     } else {
