@@ -244,16 +244,13 @@ impl Runtime {
         vision: &Gemma4Vision,
         image: &VisionImage,
     ) -> Result<Tensor, RuntimeError> {
-        match self.vision_gpu_backend() {
-            Some(backend) => match self.encode_gemma4_on(vision, image, backend) {
-                Ok(embeddings) => Ok(embeddings),
-                Err(err) => {
-                    eprintln!("aviso: encoder visual falhou na GPU ({err}); usando CPU");
-                    self.encode_gemma4_cpu(vision, image)
-                }
-            },
-            None => self.encode_gemma4_cpu(vision, image),
-        }
+        let gpu = self.vision_gpu_backend();
+        with_gpu_fallback(
+            gpu,
+            |backend| self.encode_gemma4_on(vision, image, backend),
+            || self.encode_gemma4_cpu(vision, image),
+            |err| eprintln!("aviso: encoder visual falhou na GPU ({err}); usando CPU"),
+        )
     }
 
     // Mesmo fallback do encoder visual para o caminho LLaVA.
@@ -262,15 +259,41 @@ impl Runtime {
         vision: &LlavaVision,
         image: &VisionImage,
     ) -> Result<Tensor, RuntimeError> {
-        match self.vision_gpu_backend() {
-            Some(backend) => match self.encode_llava_on(vision, image, backend) {
-                Ok(embeddings) => Ok(embeddings),
-                Err(err) => {
-                    eprintln!("aviso: encoder visual falhou na GPU ({err}); usando CPU");
-                    self.encode_llava_cpu(vision, image)
-                }
-            },
-            None => self.encode_llava_cpu(vision, image),
-        }
+        let gpu = self.vision_gpu_backend();
+        with_gpu_fallback(
+            gpu,
+            |backend| self.encode_llava_on(vision, image, backend),
+            || self.encode_llava_cpu(vision, image),
+            |err| eprintln!("aviso: encoder visual falhou na GPU ({err}); usando CPU"),
+        )
     }
 }
+
+// Executa o encoder na GPU quando há backend GPU; em erro, avisa e repete no
+// CPU. Sem GPU, o CPU roda direto e sem aviso.
+fn with_gpu_fallback<T, G, C, W>(
+    gpu: Option<&dyn Backend>,
+    run_gpu: G,
+    run_cpu: C,
+    warn: W,
+) -> Result<T, RuntimeError>
+where
+    G: FnOnce(&dyn Backend) -> Result<T, RuntimeError>,
+    C: FnOnce() -> Result<T, RuntimeError>,
+    W: FnOnce(&RuntimeError),
+{
+    match gpu {
+        Some(backend) => match run_gpu(backend) {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                warn(&err);
+                run_cpu()
+            }
+        },
+        None => run_cpu(),
+    }
+}
+
+#[cfg(test)]
+#[path = "vision_runtime_tests.rs"]
+mod tests;
