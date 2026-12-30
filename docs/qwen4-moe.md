@@ -43,21 +43,27 @@ Referência de CPU (4 threads em P-cores):
 
 ## 4. Por que o híbrido
 
-Cada token de decode lê cerca de 2,3 GB de pesos: 1,77 GB densos (Q8_0) e 0,57 GB de especialistas. Com RAM a 2667 MHz em dois canais (teto teórico perto de 42 GB/s), o CPU sozinho ficaria limitado a cerca de 18 tok/s **no melhor caso teórico**. Para chegar a 17 tok/s na prática, os densos precisam ir para a GPU.
+Cada token de decode lê cerca de 2,5 GB de pesos: 1,77 GB densos (Q8_0) e 0,76 GB de especialistas (0,63 GB dos 8 escolhidos + 0,13 GB do compartilhado, medidos na F0). Com RAM a 2667 MHz em dois canais (teto teórico perto de 42 GB/s; medido 27,7 GB/s com 4 threads na F0), o CPU sozinho fica limitado a cerca de 11–17 tok/s **no melhor caso teórico**. Para chegar a 17 tok/s na prática, os densos precisam ir para a GPU.
 
 Divisão proposta:
 
 - **GPU:** densos, atenção, delta net e cabeça de saída.
 - **CPU:** especialistas e PLE (leitura por linha).
 
-VRAM em 128k, só para o KV das 10 camadas do tronco:
+VRAM em 128k (RX 7600: 8 176 MiB, 7 362 MiB livres; descontados 1 688 MiB
+dos densos e 256 MiB de rascunho), só para o KV das 10 camadas do tronco
+(46,25 KiB/token em F32):
 
-| KV | Tamanho | Com os 1,77 GB densos |
-|---|---|---|
-| F32 | ~5,8 GB | ~7,5 GB, não cabe com folga |
-| F16 | ~2,9 GB | ~4,7 GB, cabe |
+| KV | Tamanho em 128k | Com os 1,77 GB densos | Livre para especialistas | Camadas de especialistas |
+|---|---|---|---|---|
+| F32 | 5,78 GiB (6,21 GB) | 7,55 GiB | não cabe com folga | — |
+| F16 | 2,89 GiB (3,10 GB) | 4,66 GiB | ~2,4 GiB | ~4 de 40 (11%) |
+| q8_0 | 1,54 GiB (1,65 GB) | 3,31 GiB | ~3,8 GiB | ~6 de 40 (17%) |
+| q4_0 | 0,81 GiB (0,87 GB) | 2,58 GiB | ~4,5 GiB | ~8 de 40 (23%) |
 
-Portanto, KV F16 ou quantizado no dispositivo é requisito para os 128k.
+O KV vai em **q4_0** (4 bits): é o que libera ~4,5 GiB para ~8 camadas de
+especialistas na VRAM — as maiores, 32–39 (Q5_K/Q6_K, tipos que o Vulkan já
+tem), 4,74 GB. F16 ou q8_0 só se a paridade do q4_0 falhar.
 
 ## 5. Fases
 
@@ -122,35 +128,36 @@ Componentes medidos:
   mas os 8 escolhidos leem a ~15,7 GB/s (40 ms para 0,630 GB).
 
 Estimativa por token na divisão proposta (densos na GPU; especialistas e PLE
-no CPU):
+no CPU; orçamento de VRAM com KV q4_0 em 128k, ver seção 4):
 
 | Parcela | Bytes/token | Base medida | ms/token |
 |---|---:|---|---:|
-| Especialistas + roteador + compartilhado no CPU | 0,763 GB | perfil `moe` 48 ms hoje (~16 GB/s) | 44–48 |
-| Idem, no teto de RAM medido | 0,763 GB | 27,7 GB/s | 27,5 |
-| Idem, na taxa do compartilhado | 0,763 GB | 33 GB/s | 23,1 |
+| Especialistas no CPU (32 camadas) | 0,589 GB | perfil `moe` a ~16 GB/s | 34–37 |
+| Idem, no teto de RAM medido | 0,589 GB | 27,7 GB/s | 21,3 |
+| Idem, na taxa do compartilhado | 0,589 GB | 33 GB/s | 17,9 |
 | Densos (projeções + cabeça) na GPU | 1,77 GB | mat_vec Q8_0 106 GB/s | 16,7 |
 | Idem, a 148 GB/s | 1,77 GB | mat_vec f32 | 12,0 |
+| Especialistas na GPU (8 camadas, 32–39) | 0,174 GB | 106 GB/s | 1,6 |
 | PLE no CPU | — | perfil | ~2 |
 | Sincronizações (40 camadas) | — | 0,07–0,14 ms cada | 3–6 |
-| **Total hoje** | | | **66–73 → 14–15 tok/s** |
-| **Total com MoE a 27,7 GB/s** | | | **50–53 → 19–20 tok/s** |
-| **Total com MoE a 33 GB/s e GPU a 148 GB/s** | | | **40–43 → 23–25 tok/s** |
+| **Total hoje** | | | **57–63 → 16–17 tok/s** |
+| **Total com MoE no teto de RAM** | | | **45–47 → 21–22 tok/s** |
+| **Total com MoE a 33 GB/s e GPU a 148 GB/s** | | | **37–38 → 26–27 tok/s** |
 
-**Decisão (portão da F0):** com os componentes atuais a estimativa passa de
-59 ms (66–73 ms, ~14–15 tok/s), e o híbrido do llama.cpp medido corrobora
-(91–106 ms, 9,5–11 tok/s). A divisão continua sendo a única que cabe nos 8 GB
-com KV F16 em 128k: densos 1,77 GB + KV 2,9 GB = 4,7 GB; os ~3 GB livres
-comportam só ~5 das 40 camadas de especialistas (~12% dos bytes, ~6 ms). A
-meta de 17 tok/s (59 ms) fica **condicionada** a baixar o MoE do CPU de 44–48
-ms para ≤ 36 ms (≥ 21 GB/s efetivos em 0,763 GB): a banda de RAM medida
-(27,7 GB/s com 4 threads, 28,8–30,7 GB/s com 6–16) e o compartilhado a
-33 GB/s mostram que o espaço está nos kernels/threads dos especialistas, não
-na memória. Ações para F1/F4: no híbrido o CPU só roda MoE, então 6–8 threads
-passam a ser viáveis; agrupar os `mat_vec` dos 8 especialistas (padrão do
-`mat_vec_many`/`mat_mul_id` do CPU) para chegar perto da taxa do
-compartilhado. A F4 (≥ 12 tok/s) segue como marco intermediário; a F5 só
-fecha 17 tok/s com esse ganho.
+**Decisão (portão da F0):** com o KV em **q4_0** em 128k (~4,5 GiB livres
+para 8 camadas de especialistas na GPU, seção 4), a estimativa fica **em
+cima** do orçamento de 59 ms com os componentes de hoje (57–63 ms, 16–17
+tok/s) e passa com folga quando o MoE do CPU chega ao teto de RAM medido
+(45–47 ms, 21–22 tok/s). O híbrido do llama.cpp medido (91–106 ms, 9,5–11
+tok/s) fica acima porque hoje ele roda **todos** os especialistas no CPU, a
+~16 GB/s, sem o KV q4_0 nem as 8 camadas na VRAM. Portão aprovado com uma
+condição: o MoE do CPU precisa ir de 44–48 ms (~16 GB/s) para ≤ 36 ms
+(≥ 21 GB/s nos 0,589 GB que sobram). O espaço está nos kernels/threads, não
+na memória: o compartilhado já lê a 33 GB/s e a RAM entrega 27,7 GB/s com 4
+threads (28,8–30,7 com 6–16). Ações para F1/F4/F5: 6–8 threads no CPU do
+híbrido (que só roda MoE); agrupar os `mat_vec` dos 8 especialistas
+(`mat_vec_many`/`mat_mul_id` do CPU); subir as 8 camadas 32–39 (Q5_K/Q6_K)
+para a VRAM na F5.
 
 ### F1: Protótipo híbrido mínimo
 - Só os produtos densos grandes da delta net e a cabeça na GPU.
@@ -162,7 +169,7 @@ fecha 17 tok/s com esse ganho.
 
 ### F3: QSA e KV no dispositivo
 - Atenção completa, indexador, IMRoPE por seções.
-- KV F16 na VRAM.
+- KV q4_0 (4 bits) na VRAM (0,81 GiB em 128k; ver seção 4).
 - **Aceite:** paridade e contexto de 128k sem estourar os 8 GB.
 
 ### F4: Fronteira do MoE
@@ -172,7 +179,8 @@ fecha 17 tok/s com esse ganho.
 
 ### F5: Meta de 17 tok/s
 - Atacar o maior custo do perfil.
-- Só então avaliar especialistas na VRAM livre (IQ4_XS e Q5_K).
+- Só então avaliar especialistas na VRAM livre: com o KV q4_0 são ~4,5 GiB,
+  as 8 camadas maiores (32–39, Q5_K/Q6_K), 23% dos bytes de especialista.
 - **Aceite:** decode ≥ 17 tok/s, sem MTP, mediana de 5 rodadas. Condicionada
   ao ganho de MoE do CPU definido no portão da F0 (≤ 36 ms/token).
 
