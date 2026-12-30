@@ -41,6 +41,10 @@ pub struct VulkanMetrics {
     pub weight_cache_bytes: u64,
     /// Quantidade de despachos de computação submetidos.
     pub dispatches: u64,
+    /// Quantidade de sincronizações host-dispositivo (submissões seguidas de
+    /// espera do fence): uma por `commit` do plano e uma por operação
+    /// síncrona que precisou submeter.
+    pub syncs: u64,
     /// Quantidade de buffers temporários alocados no dispositivo (reutilizações
     /// do pool não contam).
     pub buffers_allocated: u64,

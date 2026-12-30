@@ -39,7 +39,7 @@ pub(in crate::qwen4) unsafe fn delta_recurrence(
         let kh = &k[source..source + head_dim];
         let vh = &v[head * head_dim..(head + 1) * head_dim];
         let cell = &mut state[head * matrix..(head + 1) * matrix];
-        let decay = gate[head].exp();
+        let decay = super::super::math::exp(gate[head]);
         let beta_h = beta[head];
         let decay_v = _mm256_set1_ps(decay);
         let out_h = &mut out[head * head_dim..(head + 1) * head_dim];
@@ -160,7 +160,7 @@ mod tests {
             let kh = &k[source..source + head_dim];
             let vh = &v[head * head_dim..(head + 1) * head_dim];
             let cell = &mut state[head * matrix..(head + 1) * matrix];
-            let decay = gate[head].exp();
+            let decay = crate::qwen4::math::exp(gate[head]);
             for value in cell.iter_mut() {
                 *value *= decay;
             }

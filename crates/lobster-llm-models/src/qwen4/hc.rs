@@ -1,7 +1,7 @@
 //! Hyper-connections: mix (norm agrupada, posto baixo, gate e média) e combine.
 
 use lobster_core_backend::Backend;
-use lobster_core_tensor::Tensor;
+use lobster_core_tensor::{Shape, Tensor};
 
 use crate::error::ModelError;
 
@@ -23,6 +23,16 @@ pub(crate) enum HcInject {
     Absent,
 }
 
+/// Referência à forma da injeção de um mixer HC, para o plano Vulkan.
+pub(crate) enum HcInjectRef<'a> {
+    /// `*_down_inject`: injeção nas últimas `hc` linhas de `down`.
+    Combined,
+    /// Matriz separada `[hc, hc_dim]`.
+    Separate(&'a Tensor),
+    /// Sem injeção (cabeça final).
+    Absent,
+}
+
 /// Pesos de um mixer de hyper-connections.
 pub(crate) struct HcMixer {
     n_embd: usize,
@@ -31,6 +41,8 @@ pub(crate) struct HcMixer {
     epsilon: f32,
     /// Gama da RMSNorm agrupada, layout por fluxo `[hc * n_embd]`.
     norm: Vec<f32>,
+    /// A mesma gama como tensor F32 `[hc * n_embd]` para o plano Vulkan.
+    norm_tensor: Tensor,
     /// Matriz `[low_rank + hc, hc_dim]` (combinada) ou `[low_rank, hc_dim]`.
     down: Tensor,
     inject: HcInject,
@@ -87,12 +99,14 @@ impl HcMixer {
         if down.shape().dims() != [down_rows, hc_dim] || up.shape().dims() != [hc_dim, low_rank] {
             return Err(ModelError::InvalidConfig("matrizes HC com forma inválida"));
         }
+        let norm_tensor = Tensor::from_f32(Shape::new(vec![hc_dim]), norm.clone())?;
         Ok(Self {
             n_embd,
             hc,
             low_rank,
             epsilon,
             norm,
+            norm_tensor,
             down,
             inject,
             up,
@@ -102,6 +116,58 @@ impl HcMixer {
     /// Indica se o mixer produz pesos de injeção.
     pub(crate) fn has_inject(&self) -> bool {
         !matches!(self.inject, HcInject::Absent)
+    }
+
+    /// Dimensão do embedding (largura de cada corrente residual).
+    pub(crate) fn n_embd(&self) -> usize {
+        self.n_embd
+    }
+
+    /// Número de correntes residuais.
+    pub(crate) fn hc(&self) -> usize {
+        self.hc
+    }
+
+    /// Posto baixo do mixer.
+    pub(crate) fn low_rank(&self) -> usize {
+        self.low_rank
+    }
+
+    /// Epsilon da RMSNorm agrupada.
+    pub(crate) fn epsilon(&self) -> f32 {
+        self.epsilon
+    }
+
+    /// Gama da RMSNorm agrupada como vetor F32 `[hc * n_embd]`.
+    pub(crate) fn norm_tensor(&self) -> &Tensor {
+        &self.norm_tensor
+    }
+
+    /// Matriz `down`: `[low_rank + hc, hc_dim]` (combinada) ou
+    /// `[low_rank, hc_dim]`.
+    pub(crate) fn down_weight(&self) -> &Tensor {
+        &self.down
+    }
+
+    /// Matriz `up` `[hc_dim, low_rank]`.
+    pub(crate) fn up_weight(&self) -> &Tensor {
+        &self.up
+    }
+
+    /// Forma da injeção deste mixer, para o caminho de plano.
+    pub(crate) fn inject_ref(&self) -> HcInjectRef<'_> {
+        match &self.inject {
+            HcInject::Combined => HcInjectRef::Combined,
+            HcInject::Separate(tensor) => HcInjectRef::Separate(tensor),
+            HcInject::Absent => HcInjectRef::Absent,
+        }
+    }
+
+    /// Acrescenta os pesos que o plano Vulkan resolve (`down`, `up`, injeção
+    /// separada e a gama da norma) à lista de pré-carga.
+    pub(crate) fn push_plan_weights<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
+        self.push_linear_weights(out);
+        out.push(&self.norm_tensor);
     }
 
     /// Acrescenta as matrizes do mixer (`down`, `up` e injeção separada) à

@@ -61,7 +61,11 @@ pub(crate) struct Context {
     pub(crate) device_kv_caches: std::collections::HashMap<u64, crate::plan::DeviceKvCache>,
     /// Soma dos bytes dos caches K/V persistentes.
     pub(crate) device_kv_cache_bytes: u64,
-    /// Relógio lógico para evicção LRU dos caches K/V.
+    /// Caches de estado recorrente (delta net) persistentes por sessão.
+    pub(crate) device_delta_caches: std::collections::HashMap<u64, crate::plan::DeviceDeltaCache>,
+    /// Soma dos bytes dos estados recorrentes persistentes.
+    pub(crate) device_delta_cache_bytes: u64,
+    /// Relógio lógico para evicção LRU dos caches K/V e do estado delta.
     pub(crate) device_kv_clock: u64,
     pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub(crate) memory_flags: vk::MemoryPropertyFlags,
@@ -98,6 +102,12 @@ impl Drop for Context {
                 for (_, layer) in cache.layers {
                     crate::memory::release_alloc(&self.device, &mut self.slabs, layer.keys);
                     crate::memory::release_alloc(&self.device, &mut self.slabs, layer.values);
+                }
+            }
+            for (_, cache) in self.device_delta_caches.drain() {
+                for (_, layer) in cache.layers {
+                    crate::memory::release_alloc(&self.device, &mut self.slabs, layer.history);
+                    crate::memory::release_alloc(&self.device, &mut self.slabs, layer.state);
                 }
             }
             self.slabs.destroy(&self.device);

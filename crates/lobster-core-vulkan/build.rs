@@ -10,7 +10,7 @@ use std::fs;
 use std::path::PathBuf;
 
 /// Shaders na ordem dos índices de `ShaderKind` (sem a extensão `.wgsl`).
-const SHADERS: [&str; 30] = [
+const SHADERS: [&str; 40] = [
     "mat_mul_dense",
     "mat_mul_quant",
     "rms_norm",
@@ -41,6 +41,16 @@ const SHADERS: [&str; 30] = [
     "mat_mul_dense_f16",
     "mat_mul_dense_f16_multi",
     "mat_mul_q8_0",
+    "quantize_q8_0",
+    "rms_norm_grouped",
+    "hc_sigmoid_mix",
+    "hc_combine",
+    "silu_scaled",
+    "delta_conv_silu",
+    "l2_norm_heads",
+    "delta_gates",
+    "delta_recurrence",
+    "gated_norm_heads",
 ];
 
 fn main() {
@@ -64,8 +74,9 @@ fn generate() -> Result<(), String> {
     for name in SHADERS {
         let path = shader_dir.join(format!("{name}.wgsl"));
         println!("cargo:rerun-if-changed={}", path.display());
-        let source = fs::read_to_string(&path)
+        let raw = fs::read_to_string(&path)
             .map_err(|err| format!("{}: leitura falhou: {err}", path.display()))?;
+        let source = expand_includes(&raw, &shader_dir, name)?;
         let words = compile(name, &source)?;
         generated.push_str("    &[\n");
         for chunk in words.chunks(16) {
@@ -83,6 +94,31 @@ fn generate() -> Result<(), String> {
     fs::write(&output, generated)
         .map_err(|err| format!("{}: escrita falhou: {err}", output.display()))?;
     Ok(())
+}
+
+/// Expande diretivas `// include: <nome>` substituindo a linha pelo conteúdo
+/// de `shaders/<nome>.wgsl` (usado pelo módulo numérico comum dos shaders).
+fn expand_includes(
+    source: &str,
+    shader_dir: &std::path::Path,
+    name: &str,
+) -> Result<String, String> {
+    let mut expanded = String::with_capacity(source.len());
+    for line in source.lines() {
+        if let Some(rest) = line.trim().strip_prefix("// include:") {
+            let include = rest.trim();
+            let path = shader_dir.join(format!("{include}.wgsl"));
+            println!("cargo:rerun-if-changed={}", path.display());
+            let body = fs::read_to_string(&path)
+                .map_err(|err| format!("{name}: include {include} falhou: {err}"))?;
+            expanded.push_str(&body);
+            expanded.push('\n');
+        } else {
+            expanded.push_str(line);
+            expanded.push('\n');
+        }
+    }
+    Ok(expanded)
 }
 
 /// Traduz um shader WGSL para palavras SPIR-V 1.0 com entrada `main`.

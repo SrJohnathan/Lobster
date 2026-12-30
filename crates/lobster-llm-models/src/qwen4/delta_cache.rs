@@ -53,6 +53,16 @@ impl DeltaCache {
         (&mut self.history, &mut self.state)
     }
 
+    /// Histórico da conv somente leitura (envio ao dispositivo no plano).
+    pub(super) fn history(&self) -> &[f32] {
+        &self.history
+    }
+
+    /// Estado recorrente somente leitura (envio ao dispositivo no plano).
+    pub(super) fn state(&self) -> &[f32] {
+        &self.state
+    }
+
     /// Cópia do histórico da conv e do estado recorrente.
     pub(super) fn snapshot(&self) -> (Vec<f32>, Vec<f32>) {
         (self.history.clone(), self.state.clone())

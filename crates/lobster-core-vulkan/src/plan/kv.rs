@@ -2,14 +2,15 @@
 
 use std::collections::HashMap;
 
-use ash::vk;
 use lobster_core_backend::{BackendError, DeviceTensorId};
-use lobster_core_tensor::{DType, Shape, Tensor};
+use lobster_core_tensor::{Shape, Tensor};
 
 use crate::device::Context;
 use crate::host::dense_to_f32_bytes;
 use crate::memory::exec_error;
-use crate::plan::{DeviceKvCache, DeviceKvLayer, PendingUpload, PlanTensor, VulkanPlan, shape_len};
+use crate::plan::{
+    DeviceKvCache, DeviceKvLayer, PendingUpload, VulkanPlan, push_persistent_tensor, shape_len,
+};
 
 /// Limite de bytes mantidos nos caches K/V persistentes (512 MiB).
 const KV_CACHE_BUDGET_BYTES: u64 = 512 << 20;
@@ -181,28 +182,4 @@ impl Context {
             }
         }
     }
-}
-
-/// Registra um tensor do plano que referencia um buffer persistente.
-fn push_persistent_tensor(
-    plan: &mut VulkanPlan<'_>,
-    buffer: vk::Buffer,
-    size: u64,
-    shape: Shape,
-    len: usize,
-    op: &'static str,
-) -> Result<DeviceTensorId, BackendError> {
-    let id = DeviceTensorId::from_raw(
-        u32::try_from(plan.tensors.len())
-            .map_err(|_| exec_error(op, "quantidade de tensores excede u32".to_owned()))?,
-    );
-    plan.tensors.push(PlanTensor {
-        buffer,
-        size,
-        owned: None,
-        shape,
-        dtype: DType::F32,
-        len,
-    });
-    Ok(id)
 }

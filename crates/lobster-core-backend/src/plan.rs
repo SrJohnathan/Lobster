@@ -498,4 +498,196 @@ pub trait DevicePlan {
         tensor: DeviceTensorId,
         output: &mut Tensor,
     ) -> Result<(), BackendError>;
+
+    /// Registra RMSNorm por grupo com gama própria por grupo.
+    ///
+    /// `input` e `output` têm forma `[grupos, group_size]`; `weight` tem
+    /// `grupos * group_size` gamas F32 no layout por grupo (o grupo `r` usa
+    /// `weight[r * group_size .. (r + 1) * group_size]`). A implementação
+    /// padrão retorna erro.
+    fn rms_norm_grouped(
+        &mut self,
+        _input: DeviceTensorId,
+        _weight: &Tensor,
+        _group_size: usize,
+        _epsilon: f32,
+        _output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "rms_norm_grouped",
+            detail: "backend não implementa RMSNorm agrupada no plano".to_owned(),
+        })
+    }
+
+    /// Registra a mistura com gate sigmoide:
+    /// `output[g] = scale * sum_s xn[s * width + g] * sigmoid(gate[s * width + g])`.
+    ///
+    /// `xn` e `gate` têm `streams * width` valores; `output` tem `width`.
+    fn hc_sigmoid_mix(
+        &mut self,
+        _xn: DeviceTensorId,
+        _gate: DeviceTensorId,
+        _streams: usize,
+        _width: usize,
+        _scale: f32,
+        _output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "hc_sigmoid_mix",
+            detail: "backend não implementa mistura com gate no plano".to_owned(),
+        })
+    }
+
+    /// Registra o combine no lugar:
+    /// `residual[s * width + g] += block[g] * 2 * sigmoid(inject[s])`.
+    ///
+    /// `residual` tem `inject.len() * width` valores; `block` tem `width`.
+    fn hc_combine(
+        &mut self,
+        _residual: DeviceTensorId,
+        _block: DeviceTensorId,
+        _inject: DeviceTensorId,
+        _width: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "hc_combine",
+            detail: "backend não implementa combine no plano".to_owned(),
+        })
+    }
+
+    /// Registra `output[i] = silu(input[i] * scalar)`.
+    fn silu_scaled(
+        &mut self,
+        _input: DeviceTensorId,
+        _scalar: f32,
+        _output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "silu_scaled",
+            detail: "backend não implementa silu com escala no plano".to_owned(),
+        })
+    }
+
+    /// Registra conv causal depthwise com SiLU e histórico persistente.
+    ///
+    /// `input` e `output` têm `channels` valores; `weight` é
+    /// `[channels, kernel]` em F32 no layout `c * kernel + j`; `history` tem
+    /// `(kernel - 1) * channels` valores em ordem cronológica e é atualizado
+    /// no lugar (desloca as linhas e grava `input` na última).
+    fn delta_conv_silu(
+        &mut self,
+        _input: DeviceTensorId,
+        _weight: &Tensor,
+        _history: DeviceTensorId,
+        _channels: usize,
+        _kernel: usize,
+        _output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "delta_conv_silu",
+            detail: "backend não implementa conv com SiLU no plano".to_owned(),
+        })
+    }
+
+    /// Registra L2 norm por cabeça no lugar: `x /= sqrt(sum(x^2) + epsilon)`.
+    ///
+    /// `input` tem `heads * head_dim` valores e é atualizado no lugar.
+    fn l2_norm_heads(
+        &mut self,
+        _input: DeviceTensorId,
+        _heads: usize,
+        _head_dim: usize,
+        _epsilon: f32,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "l2_norm_heads",
+            detail: "backend não implementa L2 norm por cabeça no plano".to_owned(),
+        })
+    }
+
+    /// Registra a ativação dos parâmetros da delta net.
+    ///
+    /// `raw` tem `2 * n` valores (`beta` cru e depois `alpha` cru); `dt` e
+    /// `ssm_a` são vetores F32 de `n`; `beta` recebe `sigmoid(raw[h])` e
+    /// `gate` recebe `softplus(raw[n + h] + dt[h]) * ssm_a[h]`.
+    fn delta_gates(
+        &mut self,
+        _raw: DeviceTensorId,
+        _dt: &Tensor,
+        _ssm_a: &Tensor,
+        _beta: DeviceTensorId,
+        _gate: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "delta_gates",
+            detail: "backend não implementa ativação de portões no plano".to_owned(),
+        })
+    }
+
+    /// Registra um passo da recorrência delta net com estado persistente.
+    ///
+    /// `state` tem `n_v_heads * head_dim * head_dim` valores, transposto por
+    /// cabeça (`M[j * head_dim + i] = S[i][j]`), e é atualizado no lugar;
+    /// `q`/`k` têm `n_k_heads * head_dim`; `v`/`output` têm
+    /// `n_v_heads * head_dim`; `gate`/`beta` têm `n_v_heads`.
+    #[allow(clippy::too_many_arguments)]
+    fn delta_recurrence(
+        &mut self,
+        _state: DeviceTensorId,
+        _q: DeviceTensorId,
+        _k: DeviceTensorId,
+        _v: DeviceTensorId,
+        _gate: DeviceTensorId,
+        _beta: DeviceTensorId,
+        _n_k_heads: usize,
+        _head_dim: usize,
+        _output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "delta_recurrence",
+            detail: "backend não implementa a recorrência delta net no plano".to_owned(),
+        })
+    }
+
+    /// Registra RMSNorm por cabeça com gama e gate sigmoide de `z`.
+    ///
+    /// `input`, `z` e `output` têm `n_heads * head_dim` valores; `weight` tem
+    /// `head_dim` gamas F32. `output = input * scale * weight[i] * sigmoid(z)`,
+    /// com `scale = 1 / sqrt(mean(input^2) + epsilon)` por cabeça.
+    fn gated_norm_heads(
+        &mut self,
+        _input: DeviceTensorId,
+        _z: DeviceTensorId,
+        _weight: &Tensor,
+        _head_dim: usize,
+        _epsilon: f32,
+        _output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "gated_norm_heads",
+            detail: "backend não implementa norma com gate por cabeça no plano".to_owned(),
+        })
+    }
+
+    /// Obtém os tensores residentes do estado recorrente de uma camada linear.
+    ///
+    /// O backend pode manter buffers persistentes por `cache_id`/`layer` entre
+    /// planos, como no cache K/V. Na primeira utilização (ou quando `upload` é
+    /// verdadeiro) o conteúdo de `history`/`state` é enviado ao dispositivo;
+    /// nas demais, o buffer existente é reutilizado sem ler o host. Retorna os
+    /// identificadores de histórico e estado para uso nas demais operações do
+    /// plano. A implementação padrão retorna erro.
+    fn attach_delta_state(
+        &mut self,
+        _cache_id: u64,
+        _layer: usize,
+        _history: &[f32],
+        _state: &[f32],
+        _upload: bool,
+    ) -> Result<(DeviceTensorId, DeviceTensorId), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "attach_delta_state",
+            detail: "backend não mantém estado recorrente no plano".to_owned(),
+        })
+    }
 }

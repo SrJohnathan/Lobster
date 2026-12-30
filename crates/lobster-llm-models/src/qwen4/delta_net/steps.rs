@@ -27,14 +27,14 @@ pub(super) fn conv_step(
     let history_rows = kernel - 1;
     for (channel, slot) in out.iter_mut().enumerate() {
         let row = &weight[channel * kernel..(channel + 1) * kernel];
+        // Mesma ordem do caminho AVX2 e do shader: tap atual primeiro
+        // (multiplicação arredondada), depois os taps do histórico com FMA.
         // As linhas do histórico são as entradas `t - (kernel - 1) ..= t - 1`.
-        let mut sum = row[..history_rows]
-            .iter()
-            .enumerate()
-            .map(|(step, &w)| history[step * channels + channel] * w)
-            .sum::<f32>();
-        sum += x[channel] * row[history_rows];
-        *slot = math::silu(sum);
+        let mut sum = x[channel] * row[history_rows];
+        for (step, &w) in row[..history_rows].iter().enumerate() {
+            sum = history[step * channels + channel].mul_add(w, sum);
+        }
+        *slot = math::lob_div(sum, 1.0 + math::exp(-sum));
     }
     if history_rows > 1 {
         history.copy_within(channels..history_rows * channels, 0);
@@ -60,16 +60,17 @@ pub(super) fn l2_norm_heads(values: &mut [f32], head_dim: usize, epsilon: f32) {
     }
     for head in values.chunks_exact_mut(head_dim) {
         let sum: f32 = head.iter().map(|value| value * value).sum();
-        let scale = (sum + epsilon).sqrt().recip();
+        let scale = math::lob_inv_sqrt(sum + epsilon);
         for value in head {
             *value *= scale;
         }
     }
 }
 
-/// Softplus estável igual a `ggml_compute_softplus_f32`.
+/// Softplus estável igual a `ggml_compute_softplus_f32`, com `exp`/`log`
+/// determinísticos para bater bit a bit com o shader `delta_gates`.
 pub(super) fn softplus(x: f32) -> f32 {
-    if x > 20.0 { x } else { x.exp().ln_1p() }
+    math::softplus(x)
 }
 
 /// Executa um passo da recorrência delta net em todas as cabeças de valor.
@@ -126,7 +127,7 @@ fn delta_recurrence_scalar(
         let kh = &k[source..source + head_dim];
         let vh = &v[head * head_dim..(head + 1) * head_dim];
         let cell = &mut state[head * matrix..(head + 1) * matrix];
-        let decay = gate[head].exp();
+        let decay = math::exp(gate[head]);
         for value in cell.iter_mut() {
             *value *= decay;
         }
@@ -165,8 +166,11 @@ pub(super) fn gated_norm_heads(
         .chunks_exact_mut(head_dim)
         .zip(z.chunks_exact(head_dim))
     {
-        let mean = head.iter().map(|value| value * value).sum::<f32>() / head_dim as f32;
-        let scale = (mean + epsilon).sqrt().recip();
+        let mean = math::lob_div(
+            head.iter().map(|value| value * value).sum::<f32>(),
+            head_dim as f32,
+        );
+        let scale = math::lob_inv_sqrt(mean + epsilon);
         for ((value, &gamma), &g) in head.iter_mut().zip(weight).zip(gate) {
             *value = *value * scale * gamma * math::sigmoid(g);
         }

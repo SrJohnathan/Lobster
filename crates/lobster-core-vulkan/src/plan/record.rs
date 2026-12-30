@@ -277,6 +277,7 @@ pub(super) fn commit(plan: &mut VulkanPlan<'_>) -> Result<(), BackendError> {
         .metrics
         .dispatches
         .saturating_add(dispatch_count as u64);
+    context.metrics.syncs = context.metrics.syncs.saturating_add(1);
     context.metrics.total_ns = context.metrics.total_ns.saturating_add(elapsed);
     context.metrics.dispatch_ns = context.metrics.dispatch_ns.saturating_add(commit_ns);
     let upload_bytes: u64 = plan.uploads.iter().map(|u| u.data.len() as u64).sum();

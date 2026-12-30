@@ -38,11 +38,21 @@ pub(crate) enum ShaderKind {
     MatMulDenseF16,
     MatMulDenseF16Multi,
     MatMulQ8_0,
+    QuantizeQ8_0,
+    RmsNormGrouped,
+    HcSigmoidMix,
+    HcCombine,
+    SiluScaled,
+    DeltaConvSilu,
+    L2NormHeads,
+    DeltaGates,
+    DeltaRecurrence,
+    GatedNormHeads,
 }
 
 impl ShaderKind {
     /// Quantidade total de pipelines compilados na criação do backend.
-    pub(crate) const COUNT: usize = 30;
+    pub(crate) const COUNT: usize = 40;
 
     /// Quantidade de operandos por despacho (bindings 1..=8); o binding 0 é
     /// sempre o bloco de parâmetros.
@@ -83,6 +93,16 @@ impl ShaderKind {
         Self::MatMulDenseF16,
         Self::MatMulDenseF16Multi,
         Self::MatMulQ8_0,
+        Self::QuantizeQ8_0,
+        Self::RmsNormGrouped,
+        Self::HcSigmoidMix,
+        Self::HcCombine,
+        Self::SiluScaled,
+        Self::DeltaConvSilu,
+        Self::L2NormHeads,
+        Self::DeltaGates,
+        Self::DeltaRecurrence,
+        Self::GatedNormHeads,
     ];
 
     /// Índice estável no array de pipelines e de módulos SPIR-V.
@@ -118,6 +138,16 @@ impl ShaderKind {
             Self::MatMulDenseF16 => 27,
             Self::MatMulDenseF16Multi => 28,
             Self::MatMulQ8_0 => 29,
+            Self::QuantizeQ8_0 => 30,
+            Self::RmsNormGrouped => 31,
+            Self::HcSigmoidMix => 32,
+            Self::HcCombine => 33,
+            Self::SiluScaled => 34,
+            Self::DeltaConvSilu => 35,
+            Self::L2NormHeads => 36,
+            Self::DeltaGates => 37,
+            Self::DeltaRecurrence => 38,
+            Self::GatedNormHeads => 39,
         }
     }
 
@@ -154,6 +184,16 @@ impl ShaderKind {
             Self::MatMulDenseF16 => "mat_mul_dense_f16",
             Self::MatMulDenseF16Multi => "mat_mul_dense_f16_multi",
             Self::MatMulQ8_0 => "mat_mul_q8_0",
+            Self::QuantizeQ8_0 => "quantize_q8_0",
+            Self::RmsNormGrouped => "rms_norm_grouped",
+            Self::HcSigmoidMix => "hc_sigmoid_mix",
+            Self::HcCombine => "hc_combine",
+            Self::SiluScaled => "silu_scaled",
+            Self::DeltaConvSilu => "delta_conv_silu",
+            Self::L2NormHeads => "l2_norm_heads",
+            Self::DeltaGates => "delta_gates",
+            Self::DeltaRecurrence => "delta_recurrence",
+            Self::GatedNormHeads => "gated_norm_heads",
         }
     }
 
@@ -206,6 +246,25 @@ impl ShaderKind {
             Self::RopeTable => (0b0011, 0b0001),
             // Origem lida no slot 0; destino escrito no slot 1.
             Self::CopyRows => (0b0001, 0b0010),
+            // Ativação F32 lida no slot 0; blocos Q8_0 escritos no slot 1.
+            Self::QuantizeQ8_0 => (0b0001, 0b0010),
+            // Entrada e gama lidas (slots 0 e 1); saída no slot 2.
+            Self::RmsNormGrouped | Self::HcSigmoidMix => (0b0011, 0b0100),
+            // Residual e bloco/injeção lidos; residual reescrito no lugar.
+            Self::HcCombine => (0b0111, 0b0001),
+            // Entrada lida no slot 0; saída no slot 1.
+            Self::SiluScaled => (0b0001, 0b0010),
+            // Entrada, peso e histórico lidos; histórico e saída escritos.
+            Self::DeltaConvSilu => (0b0111, 0b1100),
+            // Vetor normalizado no lugar.
+            Self::L2NormHeads => (0b0001, 0b0001),
+            // Bruto, dt e ssm_a lidos; beta e gate escritos.
+            Self::DeltaGates => (0b0111, 0b0001_1000),
+            // Estado lido/reescrito (slot 0), entradas lidas (1..5) e saída
+            // escrita no slot 6.
+            Self::DeltaRecurrence => (0b0011_1111, 0b0100_0001),
+            // Entrada, gate e gama lidos; saída no slot 3.
+            Self::GatedNormHeads => (0b0111, 0b1000),
         }
     }
 }

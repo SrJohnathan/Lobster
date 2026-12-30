@@ -6,13 +6,16 @@
 //! fence.
 
 mod attention;
+mod delta;
 mod descriptor;
 mod elementwise;
 mod epilogue;
 mod group;
+mod hc;
 mod kv;
 mod prepare;
 mod product;
+mod q8_0;
 mod record;
 mod rope;
 mod tensor;
@@ -23,12 +26,13 @@ use std::time::Instant;
 
 use ash::vk;
 use lobster_core_backend::{BackendError, DevicePlan, DeviceTensorId};
-use lobster_core_tensor::{DType, Shape};
+use lobster_core_tensor::{DType, Shape, Tensor};
 
 use crate::device::{Context, VulkanBackend};
 use crate::memory::{BufferAlloc, exec_error};
 use crate::shader::ShaderKind;
 use crate::transfer::StagingAlloc;
+use crate::validate::{expect_dense, expect_rank, expect_shape};
 
 /// Quantidade máxima de despachos em um único plano (também dimensiona o pool
 /// de descritores reutilizado a cada commit).
@@ -57,6 +61,22 @@ pub(crate) struct DeviceKvLayer {
     pub(crate) keys: BufferAlloc,
     pub(crate) values: BufferAlloc,
     pub(crate) dims: Vec<usize>,
+}
+
+/// Buffers persistentes do estado recorrente (delta net) de um cache.
+pub(crate) struct DeviceDeltaCache {
+    pub(crate) layers: std::collections::HashMap<usize, DeviceDeltaLayer>,
+    pub(crate) bytes: u64,
+    pub(crate) last_use: u64,
+}
+
+/// Buffers persistentes do histórico da conv e do estado recorrente de uma
+/// camada delta net.
+pub(crate) struct DeviceDeltaLayer {
+    pub(crate) history: BufferAlloc,
+    pub(crate) state: BufferAlloc,
+    pub(crate) history_len: usize,
+    pub(crate) state_len: usize,
 }
 
 /// Região de cópia entre dois buffers do dispositivo.
@@ -160,6 +180,49 @@ pub(super) fn shape_len(shape: &Shape, op: &'static str) -> Result<usize, Backen
     Ok(len)
 }
 
+/// Exige que um tensor host de pesos/parâmetros seja um vetor F32 denso com
+/// `len` elementos.
+pub(super) fn expect_f32_vector(
+    weight: &Tensor,
+    op: &'static str,
+    len: usize,
+) -> Result<(), BackendError> {
+    expect_rank(weight, op, 1, "1 ([n])")?;
+    expect_shape(weight, op, &[len])?;
+    expect_dense(weight, op)?;
+    if weight.dtype() != DType::F32 {
+        return Err(BackendError::UnsupportedDType {
+            op,
+            dtype: weight.dtype(),
+        });
+    }
+    Ok(())
+}
+
+/// Registra um tensor do plano que referencia um buffer persistente.
+pub(super) fn push_persistent_tensor(
+    plan: &mut VulkanPlan<'_>,
+    buffer: vk::Buffer,
+    size: u64,
+    shape: Shape,
+    len: usize,
+    op: &'static str,
+) -> Result<DeviceTensorId, BackendError> {
+    let id = DeviceTensorId::from_raw(
+        u32::try_from(plan.tensors.len())
+            .map_err(|_| exec_error(op, "quantidade de tensores excede u32".to_owned()))?,
+    );
+    plan.tensors.push(PlanTensor {
+        buffer,
+        size,
+        owned: None,
+        shape,
+        dtype: DType::F32,
+        len,
+    });
+    Ok(id)
+}
+
 impl VulkanPlan<'_> {
     /// Retorna o tensor pelo identificador, validando o índice.
     pub(super) fn tensor(
@@ -203,6 +266,32 @@ impl VulkanPlan<'_> {
                 detail: format!(
                     "tensor do dispositivo com forma {:?}, esperada {expected:?}",
                     tensor.shape.dims()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Exige que o tensor exista, seja F32 e tenha `len` elementos.
+    pub(super) fn expect_f32_len(
+        &self,
+        id: DeviceTensorId,
+        op: &'static str,
+        len: usize,
+    ) -> Result<(), BackendError> {
+        let tensor = self.tensor(id, op)?;
+        if tensor.dtype != DType::F32 {
+            return Err(BackendError::UnsupportedDType {
+                op,
+                dtype: tensor.dtype,
+            });
+        }
+        if tensor.len != len {
+            return Err(BackendError::ShapeMismatch {
+                op,
+                detail: format!(
+                    "tensor do dispositivo com {} elementos, esperados {len}",
+                    tensor.len
                 ),
             });
         }

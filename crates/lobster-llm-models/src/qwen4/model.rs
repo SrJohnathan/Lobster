@@ -104,16 +104,24 @@ impl Qwen4Model {
         Ok(())
     }
 
-    /// Tensores dos produtos densos grandes que o caminho híbrido mantém na
-    /// GPU: `attn_qkv_gate`/`attn_qkv`/`attn_gate` e `ssm_out` das camadas
-    /// delta net, mais a cabeça de saída (`output.weight` ou `token_embd`).
+    /// Tensores que o caminho híbrido mantém na GPU: nas camadas delta net, os
+    /// mixers HC (`down`, `up`, injeção e norma), as projeções `qkv`/`z`,
+    /// `beta`/`alpha` e saída, os vetores da conv, `dt`, `ssm_a` e norma com
+    /// gate; mais a cabeça HC final (`down`, `up`, norma) e a saída
+    /// (`output.weight` ou `token_embd`).
+    ///
+    /// Os mixers das camadas QSA ficam de fora: essas camadas rodam inteiras
+    /// no CPU até a F3.
     pub(crate) fn dense_gpu_weights(&self) -> Vec<&Tensor> {
         let mut out = Vec::new();
         for block in &self.weights.blocks {
             if let super::blocks::AttentionWeights::Delta(layer) = &block.attn {
-                layer.push_dense_weights(&mut out);
+                block.attn_mix.push_plan_weights(&mut out);
+                block.ffn_mix.push_plan_weights(&mut out);
+                layer.push_plan_weights(&mut out);
             }
         }
+        self.weights.head.push_plan_weights(&mut out);
         out.push(
             self.weights
                 .output

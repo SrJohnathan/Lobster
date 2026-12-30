@@ -100,6 +100,17 @@ fn hibrido_bate_com_cpu_no_qwen4_real() {
         let l_cpu = model
             .logits(&cpu, ultimo_oculto(&h_cpu, n_embd))
             .expect("logits CPU");
+        let dif_oculto = h_hib
+            .iter()
+            .zip(&h_cpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let dif_logits = l_hib
+            .iter()
+            .zip(&l_cpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("passo {passo}: dif oculto {dif_oculto:.3e} | dif logits {dif_logits:.3e}");
         let (top_hib, top_cpu) = (argmax(&l_hib), argmax(&l_cpu));
         let (t4_hib, margem_hib) = top4_e_margem(&l_hib);
         let (t4_cpu, margem_cpu) = top4_e_margem(&l_cpu);

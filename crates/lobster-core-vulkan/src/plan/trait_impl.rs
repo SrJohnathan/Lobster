@@ -4,7 +4,8 @@ use lobster_core_backend::{BackendError, DevicePlan, DeviceTensorId, RopeParams}
 use lobster_core_tensor::{DType, Shape, Tensor};
 
 use crate::plan::{
-    VulkanPlan, attention, elementwise, epilogue, group, kv, product, record, rope, tensor,
+    VulkanPlan, attention, delta, elementwise, epilogue, group, hc, kv, product, record, rope,
+    tensor,
 };
 
 impl DevicePlan for VulkanPlan<'_> {
@@ -357,5 +358,120 @@ impl DevicePlan for VulkanPlan<'_> {
         output: &mut Tensor,
     ) -> Result<(), BackendError> {
         tensor::read_output(self, tensor_id, output)
+    }
+
+    fn rms_norm_grouped(
+        &mut self,
+        input: DeviceTensorId,
+        weight: &Tensor,
+        group_size: usize,
+        epsilon: f32,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        hc::rms_norm_grouped(self, input, weight, group_size, epsilon, output)
+    }
+
+    fn hc_sigmoid_mix(
+        &mut self,
+        xn: DeviceTensorId,
+        gate: DeviceTensorId,
+        streams: usize,
+        width: usize,
+        scale: f32,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        hc::hc_sigmoid_mix(self, xn, gate, streams, width, scale, output)
+    }
+
+    fn hc_combine(
+        &mut self,
+        residual: DeviceTensorId,
+        block: DeviceTensorId,
+        inject: DeviceTensorId,
+        width: usize,
+    ) -> Result<(), BackendError> {
+        hc::hc_combine(self, residual, block, inject, width)
+    }
+
+    fn silu_scaled(
+        &mut self,
+        input: DeviceTensorId,
+        scalar: f32,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        hc::silu_scaled(self, input, scalar, output)
+    }
+
+    fn delta_conv_silu(
+        &mut self,
+        input: DeviceTensorId,
+        weight: &Tensor,
+        history: DeviceTensorId,
+        channels: usize,
+        kernel: usize,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        delta::delta_conv_silu(self, input, weight, history, channels, kernel, output)
+    }
+
+    fn l2_norm_heads(
+        &mut self,
+        input: DeviceTensorId,
+        heads: usize,
+        head_dim: usize,
+        epsilon: f32,
+    ) -> Result<(), BackendError> {
+        delta::l2_norm_heads(self, input, heads, head_dim, epsilon)
+    }
+
+    fn delta_gates(
+        &mut self,
+        raw: DeviceTensorId,
+        dt: &Tensor,
+        ssm_a: &Tensor,
+        beta: DeviceTensorId,
+        gate: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        delta::delta_gates(self, raw, dt, ssm_a, beta, gate)
+    }
+
+    fn delta_recurrence(
+        &mut self,
+        state: DeviceTensorId,
+        q: DeviceTensorId,
+        k: DeviceTensorId,
+        v: DeviceTensorId,
+        gate: DeviceTensorId,
+        beta: DeviceTensorId,
+        n_k_heads: usize,
+        head_dim: usize,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        delta::delta_recurrence(
+            self, state, q, k, v, gate, beta, n_k_heads, head_dim, output,
+        )
+    }
+
+    fn gated_norm_heads(
+        &mut self,
+        input: DeviceTensorId,
+        z: DeviceTensorId,
+        weight: &Tensor,
+        head_dim: usize,
+        epsilon: f32,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        delta::gated_norm_heads(self, input, z, weight, head_dim, epsilon, output)
+    }
+
+    fn attach_delta_state(
+        &mut self,
+        cache_id: u64,
+        layer: usize,
+        history: &[f32],
+        state: &[f32],
+        upload: bool,
+    ) -> Result<(DeviceTensorId, DeviceTensorId), BackendError> {
+        delta::attach_delta_state(self, cache_id, layer, history, state, upload)
     }
 }

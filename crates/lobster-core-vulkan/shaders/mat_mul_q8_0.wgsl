@@ -1,5 +1,6 @@
-// Produto matriz-vetor com peso Q8_0 espelhando bit a bit o kernel
-// empacotado 8x8 do CPU (`Packed::dot`/`dot_vnni`/`dot_avx2`).
+// Produto matriz-vetor com peso Q8_0 espelhando bit a bit os kernels do CPU
+// (`Packed::dot`/`dot_vnni`/`dot_avx2` e o bruto `q8_0_kernel::dot`, ambos
+// seriais por bloco), para qualquer número de linhas.
 //
 // A ativação chega já quantizada pelo host (mesmo `q8_0::quantize_row` do
 // crate de quantização, que o CPU usa como referência) e convertida para
@@ -114,6 +115,8 @@ fn main(
     let chunks = cols / 32u;
     let row_offset = row * row_bytes;
     let input_base = token * chunks * 9u;
+    // Cadeia serial por bloco em todas as linhas, em qualquer número de
+    // linhas: mesma ordem do kernel empacotado 8x8 do CPU e do bruto.
     var acc = 0.0;
     var base = 0u;
     loop {

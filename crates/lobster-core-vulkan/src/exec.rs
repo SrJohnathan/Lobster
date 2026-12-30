@@ -224,6 +224,7 @@ impl Context {
                 &readback_jobs,
                 readback_staging_index.map(|idx| stagings[idx].buffer),
             )?;
+            self.metrics.syncs = self.metrics.syncs.saturating_add(1);
         }
         if do_dispatch {
             self.metrics.dispatches = self.metrics.dispatches.saturating_add(1);

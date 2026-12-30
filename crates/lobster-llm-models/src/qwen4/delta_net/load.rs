@@ -1,6 +1,6 @@
 //! Carga e validação dos pesos da camada de atenção linear (delta net).
 
-use lobster_core_tensor::Tensor;
+use lobster_core_tensor::{Shape, Tensor};
 use lobster_llm_gguf::GgufSet;
 
 use super::super::config::Qwen4Config;
@@ -157,6 +157,10 @@ impl DeltaNetLayer {
                 "pesos da camada delta net inválidos",
             ));
         }
+        let conv_tensor = Tensor::from_f32(Shape::new(vec![conv_len]), conv1d.clone())?;
+        let dt_tensor = Tensor::from_f32(Shape::new(vec![n_v_heads]), dt.clone())?;
+        let ssm_a_tensor = Tensor::from_f32(Shape::new(vec![n_v_heads]), ssm_a.clone())?;
+        let norm_tensor = Tensor::from_f32(Shape::new(vec![head_dim]), norm.clone())?;
         Ok(Self {
             layer,
             n_embd,
@@ -174,6 +178,10 @@ impl DeltaNetLayer {
             dt,
             ssm_a,
             norm,
+            conv_tensor,
+            dt_tensor,
+            ssm_a_tensor,
+            norm_tensor,
             output,
         })
     }

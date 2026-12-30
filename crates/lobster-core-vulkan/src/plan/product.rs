@@ -179,6 +179,11 @@ fn product(
     let rows_u32 = to_u32(op, rows, "linhas")?;
     let cols_u32 = to_u32(op, cols, "colunas")?;
     let batch_u32 = to_u32(op, batch, "lote")?;
+    // Q8_0 tem caminho exato próprio: ativação quantizada no dispositivo e o
+    // kernel `mat_mul_q8_0`, que espelha o empacotado do CPU.
+    if weight.dtype() == DType::Q8_0 {
+        return super::q8_0::product(plan, op, weight, input, output, rows, cols, batch);
+    }
     let multi = batch >= 2;
     let q4_k_single = !multi && weight.dtype() == DType::Q4_K;
     let groups = if multi {

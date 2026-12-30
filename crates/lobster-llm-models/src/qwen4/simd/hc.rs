@@ -50,7 +50,9 @@ pub(in crate::qwen4) unsafe fn grouped_rms_norm(
         }
         // SAFETY: AVX2/FMA garantidos pelo atributo da função.
         let sum = unsafe { hsum_ps(_mm256_add_ps(acc0, acc1)) };
-        let scale = (sum / n_embd as f32 + epsilon).sqrt().recip();
+        let scale = super::super::math::lob_inv_sqrt(
+            super::super::math::lob_div(sum, n_embd as f32) + epsilon,
+        );
         let scale_v = _mm256_set1_ps(scale);
         let mut index = 0usize;
         while index + 8 <= n_embd {

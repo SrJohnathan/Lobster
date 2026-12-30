@@ -52,6 +52,11 @@ pub struct DeltaNetLayer {
     pub(super) dt: Vec<f32>,
     pub(super) ssm_a: Vec<f32>,
     pub(super) norm: Vec<f32>,
+    /// Os mesmos vetores escalares como tensores F32 para o plano Vulkan.
+    conv_tensor: Tensor,
+    dt_tensor: Tensor,
+    ssm_a_tensor: Tensor,
+    norm_tensor: Tensor,
     /// Projeção de saída `[n_embd, value_dim]`.
     pub(super) output: Tensor,
 }
@@ -117,20 +122,35 @@ impl DeltaNetLayer {
         out.push(&self.output);
     }
 
-    /// Acrescenta à lista os pesos dos produtos densos grandes da camada
-    /// (`qkv`/`z` e saída), os que o caminho híbrido mantém na GPU.
-    ///
-    /// `beta`/`alpha` ficam de fora: a matriz tem só `2 * n_v_heads` linhas e
-    /// não paga uma ida e volta à GPU.
-    pub(crate) fn push_dense_weights<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
-        match &self.qkvz {
-            QkvzWeights::Merged(weight) => out.push(weight),
-            QkvzWeights::Separate { qkv, gate } => {
-                out.push(qkv);
-                out.push(gate);
-            }
-        }
-        out.push(&self.output);
+    /// Acrescenta os pesos que o plano Vulkan resolve nesta camada: projeções
+    /// `qkv`/`z`, `beta`/`alpha` e saída, mais os vetores escalares da conv,
+    /// `dt`, `ssm_a` e da norma com gate.
+    pub(crate) fn push_plan_weights<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
+        self.push_linear_weights(out);
+        out.push(&self.conv_tensor);
+        out.push(&self.dt_tensor);
+        out.push(&self.ssm_a_tensor);
+        out.push(&self.norm_tensor);
+    }
+
+    /// Kernel da conv causal como vetor F32 `[channels * conv_kernel]`.
+    pub(crate) fn conv_weight(&self) -> &Tensor {
+        &self.conv_tensor
+    }
+
+    /// Viés `dt` como vetor F32 `[n_v_heads]`.
+    pub(crate) fn dt_tensor(&self) -> &Tensor {
+        &self.dt_tensor
+    }
+
+    /// Decaimento `ssm_a` como vetor F32 `[n_v_heads]`.
+    pub(crate) fn ssm_a_tensor(&self) -> &Tensor {
+        &self.ssm_a_tensor
+    }
+
+    /// Gama da norma com gate como vetor F32 `[head_dim]`.
+    pub(crate) fn norm_tensor(&self) -> &Tensor {
+        &self.norm_tensor
     }
 
     /// Executa um token na camada delta net.

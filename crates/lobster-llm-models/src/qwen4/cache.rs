@@ -5,12 +5,18 @@
 //! `[n_kv, capacity, head_dim]` e as chaves cruas/agrupadas do indexador QSA;
 //! camadas lineares guardam o histórico da conv e o estado delta net.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::error::ModelError;
 
 use super::config::Qwen4Config;
 use super::delta_cache::DeltaCache;
 use super::ple_cache::PleCache;
 use super::qsa_cache::QsaCache;
+
+/// Contador de identificadores de cache para os buffers persistentes do plano
+/// Vulkan (faixa própria, acima da usada pelo cache K/V do Gemma 4).
+static NEXT_QWEN4_CACHE_ID: AtomicU64 = AtomicU64::new(1 << 33);
 
 /// Cópia do estado recorrente do cache Qwen4 (delta net e PLE).
 ///
@@ -44,6 +50,11 @@ pub struct Qwen4Cache {
     ple_layer: Option<usize>,
     /// Histórico da camada PLE (só existe quando o modelo declara a camada).
     ple_cache: Option<PleCache>,
+    /// Identificador único do cache para os buffers persistentes do plano.
+    device_id: u64,
+    /// Por camada: `true` quando o estado delta net do dispositivo é a cópia
+    /// válida (o host está desatualizado); `false` quando o host manda.
+    delta_device: Vec<bool>,
 }
 
 impl std::fmt::Debug for Qwen4Cache {
@@ -191,6 +202,8 @@ impl Qwen4Cache {
             ple,
             ple_layer: config.ple.as_ref().map(|ple| ple.layer),
             ple_cache,
+            device_id: NEXT_QWEN4_CACHE_ID.fetch_add(1, Ordering::Relaxed),
+            delta_device: vec![false; config.n_layers],
         })
     }
 
@@ -313,6 +326,7 @@ impl Qwen4Cache {
             }
         }
         self.len = len;
+        self.delta_device.fill(false);
         Ok(())
     }
 
@@ -327,6 +341,8 @@ impl Qwen4Cache {
         if let Some(ple) = self.ple_cache.as_mut() {
             ple.clear();
         }
+        // O host zerado é a verdade; o próximo passo no dispositivo reenvia.
+        self.delta_device.fill(false);
     }
 
     /// Avança uma posição após processar um token inteiro.
@@ -404,5 +420,32 @@ impl Qwen4Cache {
             .get_mut(layer)
             .and_then(Option::as_mut)
             .ok_or(ModelError::InvalidConfig("camada sem cache delta net"))
+    }
+
+    /// Identificador único deste cache nos buffers persistentes do plano.
+    pub(super) fn device_id(&self) -> u64 {
+        self.device_id
+    }
+
+    /// Indica se as cópias no host dos estados delta net estão atualizadas.
+    pub(super) fn delta_host_valid(&self) -> bool {
+        !self.delta_device.iter().any(|&on_device| on_device)
+    }
+
+    /// Indica se o estado delta net desta camada só existe no dispositivo.
+    pub(super) fn delta_layer_on_device(&self, layer: usize) -> bool {
+        self.delta_device.get(layer).copied().unwrap_or(false)
+    }
+
+    /// Marca o estado delta net desta camada como válido só no dispositivo.
+    pub(super) fn mark_delta_layer_on_device(&mut self, layer: usize) {
+        if let Some(slot) = self.delta_device.get_mut(layer) {
+            *slot = true;
+        }
+    }
+
+    /// Marca o host como cópia válida de todas as camadas delta net.
+    pub(super) fn mark_delta_host_valid(&mut self) {
+        self.delta_device.fill(false);
     }
 }

@@ -10,7 +10,7 @@
 
 use ash::vk;
 use lobster_core_backend::{BackendError, DeviceTensorId};
-use lobster_core_tensor::Tensor;
+use lobster_core_tensor::{DType, Tensor};
 
 use crate::host::quant_format_id;
 use crate::ops_product::QuantMatrix;
@@ -141,6 +141,11 @@ pub(super) fn fused(
     cols: usize,
 ) -> Result<bool, BackendError> {
     if weights.is_empty() || weights.len() > 3 {
+        return Ok(false);
+    }
+    // Q8_0 usa o caminho exato (quantização da ativação no dispositivo e
+    // `mat_mul_q8_0`); o shader fundido só tem a variante aproximada em f32.
+    if weights.iter().any(|weight| weight.dtype() == DType::Q8_0) {
         return Ok(false);
     }
     let mut described = Vec::with_capacity(weights.len());

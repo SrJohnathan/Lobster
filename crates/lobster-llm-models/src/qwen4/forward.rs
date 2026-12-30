@@ -116,12 +116,12 @@ impl Qwen4Model {
     }
 
     /// Executa um lote com o caminho híbrido: `cpu` roda o tronco (PLE, HC,
-    /// MoE e QSA) e `gpu` roda os produtos densos grandes da delta net
-    /// (`qkv`/`z` e `output`) e a cabeça de saída.
+    /// MoE e QSA) e `gpu` roda as camadas delta net pelo plano residente
+    /// (F2: projeções, `mix`/`combine` e recorrência) e a cabeça final.
     ///
-    /// O passo por token (decode) usa a GPU nas camadas delta net; o lote com
-    /// mais de um token (prefill) segue inteiro no `cpu`. O cache avança pelo
-    /// tamanho do lote, como em [`Self::forward_tokens`].
+    /// O passo por token (decode) usa o plano no `gpu`; o lote com mais de um
+    /// token (prefill) segue inteiro no `cpu`. O cache avança pelo tamanho do
+    /// lote, como em [`Self::forward_tokens`].
     ///
     /// # Errors
     ///
@@ -215,6 +215,15 @@ impl Qwen4Model {
                 }
                 cache.advance()?;
             } else {
+                // O lote roda no CPU e lê o estado delta net do host; se o
+                // último passo foi no plano, traz o estado do dispositivo.
+                if let Some(gpu) = gpu {
+                    super::device_forward::pull_delta_state(self, gpu, cache)?;
+                } else if !cache.delta_host_valid() {
+                    return Err(ModelError::InvalidConfig(
+                        "estado delta net só existe no dispositivo; use o caminho híbrido",
+                    ));
+                }
                 let out = self.step_batch(backend, part, cache, collect_h_nextn)?;
                 outputs.extend_from_slice(&out.hidden);
                 if let Some(residuals) = residuals.as_mut() {
@@ -289,6 +298,18 @@ impl Qwen4Model {
                 token,
                 vocab: config.n_vocab,
             });
+        }
+        if let Some(gpu) = gpu {
+            if super::device_forward::step_plan(self, backend, gpu, token, cache, workspace)? {
+                profile::finish_token();
+                return Ok(());
+            }
+            // Caminho F1: a atenção delta net roda no CPU e lê o host.
+            super::device_forward::pull_delta_state(self, gpu, cache)?;
+        } else if !cache.delta_host_valid() {
+            return Err(ModelError::InvalidConfig(
+                "estado delta net só existe no dispositivo; use o caminho híbrido",
+            ));
         }
         let _embed = Timer::start(Section::Embed);
         backend.embedding(
