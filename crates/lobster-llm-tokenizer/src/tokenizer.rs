@@ -166,6 +166,32 @@ impl Tokenizer {
         self.eos_id
     }
 
+    /// Ids que encerram a geração (EOG): o EOS dos metadados mais os
+    /// marcadores de fim de turno conhecidos presentes no vocabulário.
+    ///
+    /// Modelos ChatML como o Qwen declaram `<|endoftext|>` como EOS, mas
+    /// quem encerra o turno é `<|im_end|>`; sem ele na lista a geração
+    /// continua depois da resposta cuspindo tokens especiais.
+    #[must_use]
+    pub fn eog_token_ids(&self) -> Vec<u32> {
+        const EOG_TEXTS: &[&str] = &[
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<end_of_turn>",
+            "<|eot_id|>",
+            "</s>",
+        ];
+        let mut ids: Vec<u32> = self.eos_id.into_iter().collect();
+        for id in &self.special_tokens {
+            if let Some(data) = self.vocab.token(*id) {
+                if EOG_TEXTS.contains(&data.text.as_str()) && !ids.contains(id) {
+                    ids.push(*id);
+                }
+            }
+        }
+        ids
+    }
+
     /// Id do token desconhecido, se definido.
     #[must_use]
     pub fn unk_token_id(&self) -> Option<u32> {

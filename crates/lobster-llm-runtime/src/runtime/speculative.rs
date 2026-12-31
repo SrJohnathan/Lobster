@@ -154,7 +154,7 @@ impl Runtime {
         while emitted.len() < max_new {
             // O token pendente foi escolhido pelos logits do último estado
             // confirmado e ainda não está no cache do tronco.
-            if Some(pending_token) == config.eos_token {
+            if config.eos_tokens.contains(&pending_token) {
                 break;
             }
             let sampled = match top_logprobs {
@@ -190,7 +190,7 @@ impl Runtime {
                 )?;
                 let logits = model.logits(backend, mtp_workspace.hidden())?;
                 let candidate = argmax_logits(&logits)?;
-                if Some(candidate) == config.eos_token {
+                if config.eos_tokens.contains(&candidate) {
                     break;
                 }
                 drafts.push(candidate);

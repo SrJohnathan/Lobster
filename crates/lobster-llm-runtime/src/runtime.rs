@@ -632,7 +632,7 @@ impl Runtime {
         let mut generated = Vec::with_capacity(config.max_new_tokens);
         for _ in 0..config.max_new_tokens {
             let next = sampler.sample(session.logits_values(), &context)?;
-            if Some(next) == config.eos_token {
+            if config.eos_tokens.contains(&next) {
                 break;
             }
             generated.push(next);
@@ -665,7 +665,7 @@ impl Runtime {
             let sampled =
                 sampler.sample_with_logprobs(session.logits_values(), &context, top_logprobs)?;
             let next = sampled.token;
-            if Some(next) == config.eos_token {
+            if config.eos_tokens.contains(&next) {
                 break;
             }
             generated.push(next);

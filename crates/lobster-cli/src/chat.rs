@@ -232,7 +232,7 @@ fn run_turn(
     let config = GenerationConfig {
         max_new_tokens: options.max_tokens,
         sampling: options.sampling.clone(),
-        eos_token: tokenizer.eos_token_id(),
+        eos_tokens: tokenizer.eog_token_ids(),
     };
     let stdout = std::io::stdout();
     let mut out = stdout.lock();

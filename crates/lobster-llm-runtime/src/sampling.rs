@@ -105,8 +105,8 @@ pub struct GenerationConfig {
     pub max_new_tokens: usize,
     /// Parâmetros de amostragem.
     pub sampling: SamplingParams,
-    /// Token de fim de sequência (não é emitido nem incluído no resultado).
-    pub eos_token: Option<u32>,
+    /// Tokens de fim de geração, EOG (não emitidos nem incluídos no resultado).
+    pub eos_tokens: Vec<u32>,
 }
 
 impl GenerationConfig {
@@ -116,7 +116,7 @@ impl GenerationConfig {
         Self {
             max_new_tokens,
             sampling: SamplingParams::greedy(),
-            eos_token,
+            eos_tokens: eos_token.into_iter().collect(),
         }
     }
 }

@@ -37,7 +37,7 @@ pub(crate) fn handle(
     let config = GenerationConfig {
         max_new_tokens: request.max_tokens,
         sampling: request.sampling.clone(),
-        eos_token: state.tokenizer.eos_token_id(),
+        eos_tokens: state.tokenizer.eog_token_ids(),
     };
     let mut stops = StopSequences::new(request.stop.clone())
         .map_err(|err| ApiError::BadRequest(err.to_string()))?;

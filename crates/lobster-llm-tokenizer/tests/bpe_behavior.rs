@@ -98,3 +98,14 @@ fn metadados_das_fixtures_bpe() {
     assert_eq!(qwen2.vocab_size(), 151_936);
     assert_eq!(qwen2.pad_token_id(), Some(151_643));
 }
+
+#[test]
+fn eog_inclui_fim_de_turno_chatml() {
+    // Qwen declara <|endoftext|> (151643) como EOS/pad, mas quem encerra
+    // o turno ChatML é <|im_end|> (151645): os dois precisam parar a
+    // geração, senão o modelo continua depois da resposta.
+    let qwen2 = fixture_tokenizer("qwen2");
+    let eog = qwen2.eog_token_ids();
+    assert!(eog.contains(&151_643), "eog sem endoftext: {eog:?}");
+    assert!(eog.contains(&151_645), "eog sem im_end: {eog:?}");
+}

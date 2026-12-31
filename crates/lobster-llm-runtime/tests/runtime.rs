@@ -242,7 +242,7 @@ fn generate_com_amostragem_e_deterministico_e_valida_parametros() {
     let config = GenerationConfig {
         max_new_tokens: 5,
         sampling: params.clone(),
-        eos_token: None,
+        eos_tokens: Vec::new(),
     };
     let mut first_session = runtime.new_session(16).expect("sessão");
     let first = runtime
@@ -263,7 +263,7 @@ fn generate_com_amostragem_e_deterministico_e_valida_parametros() {
             temperature: -1.0,
             ..SamplingParams::default()
         },
-        eos_token: None,
+        eos_tokens: Vec::new(),
     };
     let mut invalid_session = runtime.new_session(8).expect("sessão");
     assert!(matches!(
