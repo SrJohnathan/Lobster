@@ -8,3 +8,8 @@ license = "MIT"
 publish = false
 
 [dependencies]
+lobster-train-model = { path = "../model" }
+lobster-train-optim = { path = "../optim" }
+lobster-train-data = { path = "../data" }
+lobster-train-tokenizer = { path = "../tokenizer" }
+lobster-train-export = { path = "../export" }

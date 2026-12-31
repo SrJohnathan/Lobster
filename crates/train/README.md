@@ -1,17 +1,23 @@
 # crates/train
 
-Crates de treinamento do Lobster, criados para a arquitetura Maré
-(`crates/lobster-mare/docs/plano.md`). Ficam fora dos membros do workspace
-por enquanto: entram um por vez, quando a etapa correspondente começar.
+Crates de treinamento do Lobster para a arquitetura Maré
+(`crates/lobster-mare/docs/plano.md`). Workspace próprio, fora dos membros
+do workspace principal por enquanto.
 
-Ordem de construção, seguindo o plano:
+Primeira versão funcional (31/12/2026): tensor f32 denso, autograd por
+tape verificado por diferenças finitas, modelo Maré (delta com portão,
+memória de páginas por IDs, MoE SwiGLU top-2) e controles C0/C1/C2,
+AdamW, BPE byte-level, tarefa sintética E0, perplexidade/agulha e
+checkpoint em formato próprio documentado.
 
-1. `tensor` e `autograd`: fundação numérica com testes de referência e
-   gradiente por diferenças finitas. Nada treina antes disso estar confiável.
-2. `data` e `tokenizer`: corpus, tarefa sintética E0 e BPE de 8.192.
-3. `model` e `optim`: controles C0, C1 e C2 primeiro, Maré depois.
-4. `eval`: a régua, desde a primeira etapa.
-5. `export`: GGUF para o Lobster rodar o que foi treinado.
+```bash
+cargo test --release
+cargo run --release --bin mare-smoke -- 60 mare /tmp/mare.ckpt
+cargo run --release --bin mare1-step -- 3 128
+```
 
-Regra do plano que vale aqui: uma peça por vez, aceite medido antes de
-avançar, e nenhum ganho declarado sem benchmark reproduzível.
+Limites honestos desta versão: CPU single-thread, MoE calcula todos os
+especialistas e pondera os escolhidos, seleção de páginas por trecho sem
+gradiente na escolha, geração recalculando o contexto, sem GGUF ainda.
+Serve para provar arquitetura e treinar curto; treino longo pede
+paralelismo/GPU e esparsidade real de kernel.

@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["tensor", "autograd", "data", "tokenizer", "model", "optim", "eval", "export"]
+
+[profile.release]
+opt-level = 3
