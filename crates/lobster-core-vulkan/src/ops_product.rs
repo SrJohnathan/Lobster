@@ -124,7 +124,9 @@ fn dense_product(
 /// shader sem depender de divisão nem de arredondamento de ponto flutuante da
 /// GPU: os drivers Vulkan reescrevem essas contas com fast-math e erram por
 /// 1 ULP em empates `.5`. Os quants já vão convertidos para f32 para o shader
-/// gastar ALU só com o peso. O layout é `token * chunks * 9` `vec4<f32>`.
+/// gastar ALU só com o peso. O layout é o mesmo do shader `quantize_q8_0`:
+/// por token, `chunks * 9` `vec4<f32>`, a escala do bloco em `base + chunk` e
+/// a palavra `k` (4 quants) em `base + chunks + k*chunks + chunk`.
 fn q8_0_activation_blocks(
     op: &'static str,
     input: &Tensor,
@@ -141,7 +143,7 @@ fn q8_0_activation_blocks(
     };
     let chunks = cols / q8_0::BLOCK_VALUES;
     let mut encoded = vec![0u8; chunks * q8_0::BLOCK_BYTES];
-    let mut blocks = Vec::with_capacity(batch * chunks * 9 * 16);
+    let mut blocks = vec![0u8; batch * chunks * 9 * 16];
     for token in 0..batch {
         let start = token * cols;
         let row = values
@@ -154,12 +156,18 @@ fn q8_0_activation_blocks(
             op,
             detail: "ativação incompatível com blocos Q8_0".to_owned(),
         })?;
-        for block in encoded.chunks_exact(q8_0::BLOCK_BYTES) {
+        let base = token * chunks * 9;
+        for (chunk, block) in encoded.chunks_exact(q8_0::BLOCK_BYTES).enumerate() {
             let d = lobster_core_tensor::F16::from_bits(u16::from_le_bytes([block[0], block[1]]));
-            blocks.extend_from_slice(&d.to_f32().to_le_bytes());
-            blocks.extend_from_slice(&[0u8; 12]);
-            for &byte in &block[2..] {
-                blocks.extend_from_slice(&f32::from(byte as i8).to_le_bytes());
+            let scale_at = (base + chunk) * 16;
+            blocks[scale_at..scale_at + 4].copy_from_slice(&d.to_f32().to_le_bytes());
+            for k in 0..8 {
+                let word_at = (base + chunks + k * chunks + chunk) * 16;
+                for lane in 0..4 {
+                    let value = f32::from(block[2 + k * 4 + lane] as i8);
+                    let at = word_at + lane * 4;
+                    blocks[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                }
             }
         }
     }

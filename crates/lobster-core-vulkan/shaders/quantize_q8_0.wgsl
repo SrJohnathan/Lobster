@@ -21,9 +21,10 @@ struct Params {
 
 @group(0) @binding(0) var<storage, read_write> params: Params;
 @group(0) @binding(1) var<storage, read_write> input: array<f32>;
-@group(0) @binding(2) var<storage, read_write> output: array<f32>;
+@group(0) @binding(2) var<storage, read_write> output: array<vec4<f32>>;
 
 var<workgroup> max_vals: array<f32, 32>;
+var<workgroup> quants: array<i32, 32>;
 
 @compute @workgroup_size(32)
 fn main(
@@ -84,13 +85,21 @@ fn main(
     if (inverse == 0.0 || !finite) {
         q = 0;
     }
-    // 36 f32 por bloco: 4 da escala/zeros e 32 dos quants.
-    let out_base = (token * chunks + chunk) * 36u;
+    quants[tid] = q;
+    workgroupBarrier();
+    // 9 vec4 por bloco, transpostos por palavra: a escala em `base + chunk` e
+    // cada grupo de 4 quants em `base + chunks + k*chunks + chunk`.
+    let out_base = token * chunks * 9u;
     if (tid == 0u) {
-        output[out_base] = stored;
-        output[out_base + 1u] = 0.0;
-        output[out_base + 2u] = 0.0;
-        output[out_base + 3u] = 0.0;
+        output[out_base + chunk] = vec4<f32>(stored, 0.0, 0.0, 0.0);
     }
-    output[out_base + 4u + tid] = f32(q);
+    if (tid < 8u) {
+        let base_q = tid * 4u;
+        output[out_base + chunks + tid * chunks + chunk] = vec4<f32>(
+            f32(quants[base_q]),
+            f32(quants[base_q + 1u]),
+            f32(quants[base_q + 2u]),
+            f32(quants[base_q + 3u]),
+        );
+    }
 }
