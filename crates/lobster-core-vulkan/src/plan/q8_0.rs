@@ -17,8 +17,6 @@ use crate::validate::to_u32;
 
 /// Valores por bloco Q8_0.
 const BLOCK_VALUES: usize = 32;
-/// Bytes por bloco Q8_0 no peso (escala F16 + 32 quants).
-const BLOCK_BYTES: usize = 34;
 /// Elementos f32 por bloco no layout de ativação (9 `vec4<f32>`).
 const ACTIVATION_BLOCK: usize = 36;
 
@@ -52,9 +50,9 @@ pub(super) fn product(
         });
     }
     let chunks = cols / BLOCK_VALUES;
-    let row_bytes = chunks
-        .checked_mul(BLOCK_BYTES)
-        .ok_or_else(|| exec_error(op, "bytes por linha excedem usize".to_owned()))?;
+    // O peso chega no layout de planos; o passo da linha é o do plano
+    // (alinhado a 4 bytes), não o do bloco bruto.
+    let row_bytes = crate::q8_0_layout::row_stride_bytes(chunks);
     let rows_u32 = to_u32(op, rows, "linhas")?;
     let cols_u32 = to_u32(op, cols, "colunas")?;
     let batch_u32 = to_u32(op, batch, "lote")?;
@@ -80,7 +78,7 @@ pub(super) fn product(
     )?;
     let blocks_buffer = plan.tensor(blocks, op)?.buffer;
     let blocks_size = plan.tensor(blocks, op)?.size;
-    let (weight_buffer, weight_size) = plan.context.resolve_weight(op, weight)?;
+    let (weight_buffer, weight_size) = plan.context.resolve_weight_q8_0_planes(op, weight)?;
     let input_buffer = plan.tensor(input, op)?.buffer;
     let input_size = plan.tensor(input, op)?.size;
     let output_buffer = plan.tensor(output, op)?.buffer;
@@ -99,15 +97,24 @@ pub(super) fn product(
         [input_buffer, blocks_buffer, dummy, dummy],
         [input_size, blocks_size, 4, 4],
     )?;
+    // Até 8 blocos por linha, quatro linhas por grupo (oito raias cada);
+    // acima disso, uma linha por grupo com as 32 threads nas colunas.
+    let per_group = if chunks_u32 <= 8 { 4u32 } else { 1u32 };
+    let grid_x = if per_group == 4 {
+        rows_u32.div_ceil(4)
+    } else {
+        rows_u32
+    };
     let mut params = [0u32; 16];
     params[1] = rows_u32;
     params[2] = cols_u32;
     params[3] = batch_u32;
     params[4] = row_bytes_u32;
+    params[5] = per_group;
     plan.push_dispatch(
         op,
         ShaderKind::MatMulQ8_0,
-        [rows_u32, batch_u32, 1],
+        [grid_x, batch_u32, 1],
         params,
         [weight_buffer, blocks_buffer, output_buffer, dummy],
         [weight_size, blocks_size, output_size, 4],

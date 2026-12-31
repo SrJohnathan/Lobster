@@ -596,6 +596,25 @@ impl DevicePlan for VulkanPlan<'_> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn attention_prefix_q4_0(
+        &mut self,
+        query: DeviceTensorId,
+        keys: DeviceTensorId,
+        values: DeviceTensorId,
+        n_cells: usize,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        capacity: usize,
+        scale: f32,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        qsa::attention_prefix_q4_0(
+            self, query, keys, values, n_cells, n_heads, n_kv, head_dim, capacity, scale, output,
+        )
+    }
+
     fn attach_qsa_state(
         &mut self,
         cache_id: u64,

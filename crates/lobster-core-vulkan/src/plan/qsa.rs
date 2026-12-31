@@ -336,7 +336,15 @@ pub(super) fn indexer_pool(
     epsilon: f32,
 ) -> Result<(), BackendError> {
     const OP: &str = "indexer_pool";
-    if dim == 0 || kpool == 0 || rope_dim == 0 || rope_dim % 2 != 0 || rope_dim > dim {
+    // Limite da memória de grupo do shader (`means` tem 256 posições).
+    const MAX_DIM: usize = 256;
+    if dim == 0
+        || dim > MAX_DIM
+        || kpool == 0
+        || rope_dim == 0
+        || rope_dim % 2 != 0
+        || rope_dim > dim
+    {
         return Err(BackendError::InvalidParameter {
             op: OP,
             name: "dim/kpool/rope_dim",
@@ -387,6 +395,14 @@ pub(super) fn indexer_pool(
     )
 }
 
+/// Origem das células atendidas pela atenção q4_0.
+enum CellsSource {
+    /// Lista de índices u32 armazenada em um tensor F32 do plano.
+    List(DeviceTensorId),
+    /// Prefixo `0..n` (seleção identidade), sem lista no dispositivo.
+    Prefix(usize),
+}
+
 /// Registra a atenção sobre células selecionadas lendo K/V q4_0.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn attention_selected_q4_0(
@@ -402,25 +418,93 @@ pub(super) fn attention_selected_q4_0(
     scale: f32,
     output: DeviceTensorId,
 ) -> Result<(), BackendError> {
-    const OP: &str = "attention_selected_q4_0";
+    attention_q4_0_impl(
+        plan,
+        "attention_selected_q4_0",
+        query,
+        keys,
+        values,
+        CellsSource::List(cells),
+        n_heads,
+        n_kv,
+        head_dim,
+        capacity,
+        scale,
+        output,
+    )
+}
+
+/// Registra a atenção sobre o prefixo `0..n_cells` lendo K/V q4_0.
+///
+/// Usado quando todos os blocos completos do indexador cabem no `top_k` e a
+/// seleção de células é a identidade: as células atendidas são exatamente as
+/// `n_cells` primeiras posições, sem lista de índices no dispositivo.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attention_prefix_q4_0(
+    plan: &mut VulkanPlan<'_>,
+    query: DeviceTensorId,
+    keys: DeviceTensorId,
+    values: DeviceTensorId,
+    n_cells: usize,
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    capacity: usize,
+    scale: f32,
+    output: DeviceTensorId,
+) -> Result<(), BackendError> {
+    attention_q4_0_impl(
+        plan,
+        "attention_prefix_q4_0",
+        query,
+        keys,
+        values,
+        CellsSource::Prefix(n_cells),
+        n_heads,
+        n_kv,
+        head_dim,
+        capacity,
+        scale,
+        output,
+    )
+}
+
+/// Implementação comum de [`attention_selected_q4_0`] e
+/// [`attention_prefix_q4_0`]: valida formas e registra o despacho, com o modo
+/// das células em `p[6]` (0 = lista, 1 = prefixo).
+#[allow(clippy::too_many_arguments)]
+fn attention_q4_0_impl(
+    plan: &mut VulkanPlan<'_>,
+    op: &'static str,
+    query: DeviceTensorId,
+    keys: DeviceTensorId,
+    values: DeviceTensorId,
+    cells: CellsSource,
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    capacity: usize,
+    scale: f32,
+    output: DeviceTensorId,
+) -> Result<(), BackendError> {
     if n_heads == 0 || n_kv == 0 || n_heads % n_kv != 0 || head_dim == 0 || head_dim % 32 != 0 {
         return Err(BackendError::InvalidParameter {
-            op: OP,
+            op,
             name: "n_heads/n_kv/head_dim",
         });
     }
     if capacity == 0 || !scale.is_finite() {
         return Err(BackendError::InvalidParameter {
-            op: OP,
+            op,
             name: "capacity/scale",
         });
     }
     let expected = [n_kv, capacity, head_dim];
     for (id, name) in [(keys, "keys"), (values, "values")] {
-        let tensor = plan.tensor(id, OP)?;
+        let tensor = plan.tensor(id, op)?;
         if tensor.dtype != DType::Q4_0 || tensor.shape.dims() != expected {
             return Err(BackendError::ShapeMismatch {
-                op: OP,
+                op,
                 detail: format!(
                     "{name} precisa ser q4_0 {:?}, obtido {:?} {:?}",
                     expected,
@@ -431,33 +515,52 @@ pub(super) fn attention_selected_q4_0(
         }
     }
     let q_len = n_heads * head_dim;
-    expect_f32(plan, query, OP, q_len)?;
-    expect_f32(plan, output, OP, q_len)?;
-    let n_cells = plan.tensor(cells, OP)?.len;
-    if n_cells == 0 || n_cells > MAX_SELECTED_CELLS {
-        return Err(BackendError::InvalidParameter {
-            op: OP,
-            name: "n_cells",
-        });
-    }
-    expect_f32(plan, cells, OP, n_cells)?;
+    expect_f32(plan, query, op, q_len)?;
+    expect_f32(plan, output, op, q_len)?;
+    let (n_cells, cells_buffer, cells_size, mode) = match cells {
+        CellsSource::List(id) => {
+            let tensor = plan.tensor(id, op)?;
+            let len = tensor.len;
+            if len == 0 || len > MAX_SELECTED_CELLS {
+                return Err(BackendError::InvalidParameter {
+                    op,
+                    name: "n_cells",
+                });
+            }
+            expect_f32(plan, id, op, len)?;
+            (len, tensor.buffer, tensor.size, 0u32)
+        }
+        CellsSource::Prefix(n) => {
+            if n == 0 || n > MAX_SELECTED_CELLS {
+                return Err(BackendError::InvalidParameter {
+                    op,
+                    name: "n_cells",
+                });
+            }
+            (n, plan.context.dummy_buffer, 4u64, 1u32)
+        }
+    };
     let mut params = [0u32; 16];
-    params[0] = to_u32(OP, n_heads, "n_heads")?;
-    params[1] = to_u32(OP, n_kv, "n_kv")?;
-    params[2] = to_u32(OP, head_dim, "head_dim")?;
-    params[3] = to_u32(OP, capacity, "capacity")?;
-    params[4] = to_u32(OP, n_cells, "n_cells")?;
+    params[0] = to_u32(op, n_heads, "n_heads")?;
+    params[1] = to_u32(op, n_kv, "n_kv")?;
+    params[2] = to_u32(op, head_dim, "head_dim")?;
+    params[3] = to_u32(op, capacity, "capacity")?;
+    params[4] = to_u32(op, n_cells, "n_cells")?;
     params[5] = scale.to_bits();
+    params[6] = mode;
     let mut buffers = [plan.context.dummy_buffer; ShaderKind::OPERAND_SLOTS];
     let mut sizes = [4u64; ShaderKind::OPERAND_SLOTS];
-    for (slot, id) in [query, keys, values, cells, output].into_iter().enumerate() {
-        buffers[slot] = plan.tensor(id, OP)?.buffer;
-        sizes[slot] = plan.tensor(id, OP)?.size;
+    for (slot, id) in [query, keys, values, output].into_iter().enumerate() {
+        let slot = if slot < 3 { slot } else { 4 };
+        buffers[slot] = plan.tensor(id, op)?.buffer;
+        sizes[slot] = plan.tensor(id, op)?.size;
     }
+    buffers[3] = cells_buffer;
+    sizes[3] = cells_size;
     plan.push_dispatch_full(
-        OP,
+        op,
         ShaderKind::AttentionSelectedQ4_0,
-        [to_u32(OP, n_heads, "n_heads")?, 1, 1],
+        [to_u32(op, n_heads, "n_heads")?, 1, 1],
         params,
         buffers,
         sizes,

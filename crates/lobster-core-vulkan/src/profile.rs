@@ -104,6 +104,17 @@ pub(crate) fn finish_gpu_profile(context: &Context, kinds: &[usize], dispatches:
         (1u64 << bits) - 1
     };
     let to_us = |ticks: u64| (ticks & mask) as f64 * period / 1000.0;
+    if std::env::var_os("LOBSTER_VULKAN_DISPATCH").is_some() {
+        let mut line = String::new();
+        for (index, &kind) in kinds.iter().enumerate() {
+            let begin = results[index * 2] & mask;
+            let end = results[index * 2 + 1] & mask;
+            let delta = to_us(end.wrapping_sub(begin));
+            let label = ShaderKind::ALL.get(kind).map(|k| k.label()).unwrap_or("?");
+            line.push_str(&format!(" {index}:{label}={delta:.1}"));
+        }
+        eprintln!("dispatch detail:{line}");
+    }
     let mut per_kind = [0.0f64; ShaderKind::COUNT];
     let mut counts = [0u32; ShaderKind::COUNT];
     let mut total_us = 0.0f64;

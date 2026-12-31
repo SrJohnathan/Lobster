@@ -38,6 +38,16 @@ pub(crate) fn budget_warning(total: u64, budget: u64) -> Option<String> {
     ))
 }
 
+/// Identificador de um peso no cache: conteúdo do tensor e layout no
+/// dispositivo.
+pub(crate) type WeightKey = (u64, u8);
+
+/// Layout bruto: os bytes do tensor exatamente como no GGUF/host.
+pub(crate) const LAYOUT_RAW: u8 = 0;
+/// Layout de planos do Q8_0 consumido por `mat_mul_q8_0`
+/// (ver [`crate::q8_0_layout`]).
+pub(crate) const LAYOUT_Q8_0_PLANES: u8 = 1;
+
 /// Entrada persistente do cache de pesos.
 struct CachedWeight {
     alloc: BufferAlloc,
@@ -46,7 +56,7 @@ struct CachedWeight {
 
 /// Cache LRU de buffers de pesos do dispositivo.
 pub(crate) struct WeightCache {
-    entries: HashMap<u64, CachedWeight>,
+    entries: HashMap<WeightKey, CachedWeight>,
     bytes: u64,
     clock: u64,
     budget: u64,
@@ -106,7 +116,7 @@ impl WeightCache {
     }
 
     /// Busca um buffer pelo identificador de conteúdo, atualizando o LRU.
-    pub(crate) fn get(&mut self, key: u64) -> Option<(vk::Buffer, u64)> {
+    pub(crate) fn get(&mut self, key: WeightKey) -> Option<(vk::Buffer, u64)> {
         let entry = self.entries.get_mut(&key)?;
         entry.last_use = self.clock;
         Some((entry.alloc.buffer, entry.alloc.size))
@@ -121,7 +131,7 @@ impl WeightCache {
         &mut self,
         device: &Device,
         slabs: &mut SlabPool,
-        key: u64,
+        key: WeightKey,
         alloc: BufferAlloc,
     ) -> (u64, u64) {
         if self.entries.contains_key(&key) {

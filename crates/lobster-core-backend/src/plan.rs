@@ -903,6 +903,32 @@ pub trait DevicePlan {
         })
     }
 
+    /// Atenção GQA sobre o prefixo `0..n_cells` lendo K/V q4_0 residentes.
+    ///
+    /// Mesma atenção de [`Self::attention_selected_q4_0`], mas sem lista de
+    /// índices: atende exatamente as `n_cells` primeiras posições, caso em que
+    /// a seleção de células do indexador é a identidade (todos os blocos
+    /// completos cabem no `top_k`). A implementação padrão retorna erro.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_prefix_q4_0(
+        &mut self,
+        _query: DeviceTensorId,
+        _keys: DeviceTensorId,
+        _values: DeviceTensorId,
+        _n_cells: usize,
+        _n_heads: usize,
+        _n_kv: usize,
+        _head_dim: usize,
+        _capacity: usize,
+        _scale: f32,
+        _output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "attention_prefix_q4_0",
+            detail: "backend não atende o prefixo de células no plano".to_owned(),
+        })
+    }
+
     /// Anexa o estado QSA persistente de uma camada: K/V q4_0 e as chaves
     /// cruas/agrupadas do indexador em F32.
     ///

@@ -9,7 +9,9 @@
 // Um grupo de trabalho (256 threads) por cabeça; as pontuações ficam em
 // memória compartilhada (até `MAX_CELLS` células: `top_k` + cauda incompleta).
 // p[0]=n_heads, p[1]=n_kv, p[2]=head_dim, p[3]=capacity, p[4]=n_cells,
-// p[5]=scale (bits f32).
+// p[5]=scale (bits f32), p[6]=modo (0 = células em `cells`; 1 = prefixo
+// `0..n_cells`, quando todos os blocos completos cabem no topo do indexador e
+// a seleção é a identidade — `cells` não é lido).
 // slots: 0=query [n_heads, head_dim], 1=keys q4_0, 2=values q4_0,
 // 3=cells [n_cells] u32, 4=output [n_heads, head_dim].
 
@@ -75,6 +77,7 @@ fn main(
     let capacity = params.p[3];
     let n_cells = params.p[4];
     let scale = bitcast<f32>(params.p[5]);
+    let prefix = params.p[6] != 0u;
     let head = wid.x;
     if (head >= n_heads || n_cells == 0u || n_cells > MAX_CELLS) {
         return;
@@ -93,7 +96,8 @@ fn main(
         if (slot >= n_cells) {
             break;
         }
-        let row = kv_base + cells[slot] * row_bytes;
+        let cell = select(cells[slot], slot, prefix);
+        let row = kv_base + cell * row_bytes;
         var dot = 0.0;
         if (head_dim % 8u == 0u) {
             var a0 = 0.0;
@@ -166,7 +170,8 @@ fn main(
         }
         var acc = 0.0;
         for (var s = 0u; s < n_cells; s = s + 1u) {
-            let row = kv_base + cells[s] * row_bytes;
+            let cell = select(cells[s], s, prefix);
+            let row = kv_base + cell * row_bytes;
             acc = lob_bar(fma(scores[s], dequant_value(row, d, zero), acc), zero);
         }
         output[q_base + d] = acc;

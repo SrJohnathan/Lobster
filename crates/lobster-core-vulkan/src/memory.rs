@@ -262,7 +262,7 @@ impl Context {
         op: &'static str,
         tensor: &Tensor,
     ) -> Result<(vk::Buffer, u64), BackendError> {
-        let key = tensor.content_id();
+        let key = (tensor.content_id(), crate::cache::LAYOUT_RAW);
         if let Some(found) = self.weight_cache.get(key) {
             self.metrics.weight_cache_hits = self.metrics.weight_cache_hits.saturating_add(1);
             self.metrics.weight_cache_bytes = self.weight_cache.bytes();
@@ -291,6 +291,87 @@ impl Context {
             return Err(err);
         }
         self.metrics.upload_bytes = self.metrics.upload_bytes.saturating_add(bytes.len() as u64);
+        let handle = alloc.buffer;
+        let (evicted, freed) = self
+            .weight_cache
+            .insert(&self.device, &mut self.slabs, key, alloc);
+        if freed > 0 {
+            self.record_device_free(freed);
+        }
+        self.metrics.weight_cache_evictions =
+            self.metrics.weight_cache_evictions.saturating_add(evicted);
+        self.metrics.weight_cache_bytes = self.weight_cache.bytes();
+        Ok((handle, size))
+    }
+
+    /// Resolve um peso Q8_0 no layout de planos consumido por `mat_mul_q8_0`
+    /// (ver [`crate::q8_0_layout`]).
+    ///
+    /// Pesos de outros formatos seguem [`Self::resolve_weight`] sem conversão.
+    /// O cache guarda o layout de planos sob uma chave própria, separada do
+    /// layout bruto usado por embedding e pelos shaders genéricos. Em um miss
+    /// o reempacotamento acontece no host, uma única vez por peso.
+    ///
+    /// Retorna o buffer e o tamanho alocado; erros: forma inválida para Q8_0
+    /// ou falha de alocação/transferência.
+    pub(crate) fn resolve_weight_q8_0_planes(
+        &mut self,
+        op: &'static str,
+        tensor: &Tensor,
+    ) -> Result<(vk::Buffer, u64), BackendError> {
+        if tensor.dtype() != lobster_core_tensor::DType::Q8_0 {
+            return self.resolve_weight(op, tensor);
+        }
+        let key = (
+            tensor.content_id(),
+            crate::cache::LAYOUT_Q8_0_PLANES,
+        );
+        if let Some(found) = self.weight_cache.get(key) {
+            self.metrics.weight_cache_hits = self.metrics.weight_cache_hits.saturating_add(1);
+            self.metrics.weight_cache_bytes = self.weight_cache.bytes();
+            return Ok(found);
+        }
+        let dims = tensor.shape().dims();
+        let (rows, cols) = match dims {
+            [rows, cols] => (*rows, *cols),
+            _ => {
+                return Err(exec_error(
+                    op,
+                    "peso Q8_0 precisa ser uma matriz 2D".to_owned(),
+                ));
+            }
+        };
+        let chunks = cols / crate::q8_0_layout::BLOCK_VALUES;
+        let raw = tensor.as_bytes().ok_or_else(|| {
+            exec_error(op, "peso Q8_0 sem bytes acessíveis".to_owned())
+        })?;
+        if cols % crate::q8_0_layout::BLOCK_VALUES != 0 {
+            return Err(exec_error(
+                op,
+                format!("colunas ({cols}) não são múltiplas de 32 no peso Q8_0"),
+            ));
+        }
+        let packed = crate::q8_0_layout::pack(raw, rows, chunks)
+            .ok_or_else(|| exec_error(op, "bytes do peso Q8_0 inconsistentes".to_owned()))?;
+        self.metrics.weight_cache_misses = self.metrics.weight_cache_misses.saturating_add(1);
+        let size = padded_size(packed.len() as u64);
+        if size > self.max_storage_buffer_range {
+            return Err(exec_error(
+                op,
+                format!(
+                    "peso de {size} bytes excede o limite do dispositivo ({})",
+                    self.max_storage_buffer_range
+                ),
+            ));
+        }
+        let alloc = self
+            .allocate_device_raw(size)
+            .map_err(|err| exec_error(op, err.to_string()))?;
+        if let Err(err) = self.upload_weight(op, &packed, alloc.buffer, size) {
+            self.release_alloc(alloc);
+            return Err(err);
+        }
+        self.metrics.upload_bytes = self.metrics.upload_bytes.saturating_add(packed.len() as u64);
         let handle = alloc.buffer;
         let (evicted, freed) = self
             .weight_cache

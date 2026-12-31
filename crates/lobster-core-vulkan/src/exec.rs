@@ -122,14 +122,23 @@ impl Context {
         let mut buffers = [self.dummy_buffer; 4];
         let mut sizes = [4u64; 4];
         for (index, slot) in slots.iter().enumerate() {
-            if let Slot::Weight(tensor) = slot {
-                let (buffer, size) = self.resolve_weight(op, tensor)?;
-                buffers[index] = buffer;
-                sizes[index] = size;
-                continue;
+            match slot {
+                Slot::Weight(tensor) => {
+                    let (buffer, size) = self.resolve_weight(op, tensor)?;
+                    buffers[index] = buffer;
+                    sizes[index] = size;
+                    continue;
+                }
+                Slot::WeightQ8Planes(tensor) => {
+                    let (buffer, size) = self.resolve_weight_q8_0_planes(op, tensor)?;
+                    buffers[index] = buffer;
+                    sizes[index] = size;
+                    continue;
+                }
+                _ => {}
             }
             let (bytes, len, produced, write_only): (&[u8], usize, bool, bool) = match slot {
-                Slot::Empty | Slot::Weight(_) => continue,
+                Slot::Empty | Slot::Weight(_) | Slot::WeightQ8Planes(_) => continue,
                 Slot::Read(bytes) => (bytes, bytes.len(), false, false),
                 Slot::ReadWrite(bytes) => (bytes, bytes.len(), true, false),
                 Slot::Write(len) => (&[], *len, true, true),

@@ -200,14 +200,30 @@ fn quantized_product(
     params[5] = matrix.dtype.block_values() as u32;
     params[6] = matrix.dtype.block_bytes() as u32;
     let multi = batch >= 2;
-    let (shader, groups, input_bytes) = if matrix.dtype == DType::Q8_0 {
+    let q8_planes = matrix.dtype == DType::Q8_0;
+    let (shader, groups, input_bytes) = if q8_planes {
         // Q8_0 (um ou mais tokens): a ativação é quantizada no host e o shader
         // só faz a soma inteira e a cadeia de FMA, bit a bit igual ao CPU. Um
-        // grupo de trabalho por linha e token, com 32 threads lendo a linha de
-        // forma coalescida.
+        // grupo de trabalho por linha e token; o peso chega no layout de
+        // planos (ver `q8_0_layout`), então o passo da linha é o do plano.
+        let chunks = matrix.cols / crate::q8_0_layout::BLOCK_VALUES;
+        params[4] = to_u32(
+            op,
+            crate::q8_0_layout::row_stride_bytes(chunks),
+            "bytes por linha",
+        )?;
+        // Até 8 blocos por linha, quatro linhas por grupo (oito raias cada);
+        // acima disso, uma linha por grupo com as 32 threads nas colunas.
+        let per_group = if chunks <= 8 { 4u32 } else { 1u32 };
+        params[5] = per_group;
+        let grid_x = if per_group == 4 {
+            rows_u32.div_ceil(4)
+        } else {
+            rows_u32
+        };
         (
             ShaderKind::MatMulQ8_0,
-            [rows_u32, batch_u32, 1],
+            [grid_x, batch_u32, 1],
             q8_0_activation_blocks(op, input, matrix.cols, batch)?,
         )
     } else if multi {
@@ -241,7 +257,11 @@ fn quantized_product(
         groups,
         params,
         [
-            Slot::Weight(matrix.source),
+            if q8_planes {
+                Slot::WeightQ8Planes(matrix.source)
+            } else {
+                Slot::Weight(matrix.source)
+            },
             Slot::Read(&input_bytes),
             Slot::Write(output_len),
             Slot::Empty,

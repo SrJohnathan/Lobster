@@ -6,7 +6,7 @@
 //
 // Cada grupo de trabalho processa quatro linhas com 32 threads (oito por
 // linha, uma por acumulador): a thread faz a sua cadeia sequencial de FMA com
-// quatro passos desenrolados (as cargas ficam em voo antes das FMA) e a thread
+// oito passos desenrolados (as cargas ficam em voo antes das FMA) e a thread
 // 0 de cada linha reduz na ordem exata. `lob_bar`/`lob_mul` (XOR com o zero de
 // runtime `params.p[15]`) impedem o driver de reassociar somas ou fundir a
 // multiplicação da cauda em FMA.
@@ -42,7 +42,7 @@ fn main(
         let count = (cols / 8u) * 8u;
         var i = 0u;
         loop {
-            if (i + 32u > count) {
+            if (i + 64u > count) {
                 break;
             }
             let w0 = weight[base + i + lane];
@@ -53,11 +53,23 @@ fn main(
             let x2 = input[i + 16u + lane];
             let w3 = weight[base + i + 24u + lane];
             let x3 = input[i + 24u + lane];
+            let w4 = weight[base + i + 32u + lane];
+            let x4 = input[i + 32u + lane];
+            let w5 = weight[base + i + 40u + lane];
+            let x5 = input[i + 40u + lane];
+            let w6 = weight[base + i + 48u + lane];
+            let x6 = input[i + 48u + lane];
+            let w7 = weight[base + i + 56u + lane];
+            let x7 = input[i + 56u + lane];
             acc = fma(w0, x0, acc);
             acc = fma(w1, x1, acc);
             acc = fma(w2, x2, acc);
             acc = fma(w3, x3, acc);
-            i = i + 32u;
+            acc = fma(w4, x4, acc);
+            acc = fma(w5, x5, acc);
+            acc = fma(w6, x6, acc);
+            acc = fma(w7, x7, acc);
+            i = i + 64u;
         }
         loop {
             if (i >= count) {

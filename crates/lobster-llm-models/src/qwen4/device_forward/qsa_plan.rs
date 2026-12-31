@@ -224,6 +224,50 @@ pub(crate) fn attend(
         scale,
         attended,
     )?;
+    finish_attend(plan, layer, attended, gate)
+}
+
+/// Como [`attend`], mas sobre o prefixo `0..n_cells` (seleção identidade,
+/// sem lista de células no dispositivo).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_prefix(
+    plan: &mut dyn DevicePlan,
+    layer: &QsaLayer,
+    query: DeviceTensorId,
+    gate: DeviceTensorId,
+    keys: DeviceTensorId,
+    values: DeviceTensorId,
+    n_cells: usize,
+    capacity: usize,
+) -> Result<DeviceTensorId, ModelError> {
+    let n_heads = layer.n_heads;
+    let head_dim = layer.head_dim;
+    let head_values = n_heads * head_dim;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let attended = alloc(plan, &[head_values])?;
+    plan.attention_prefix_q4_0(
+        query,
+        keys,
+        values,
+        n_cells,
+        n_heads,
+        layer.n_kv_heads,
+        head_dim,
+        capacity,
+        scale,
+        attended,
+    )?;
+    finish_attend(plan, layer, attended, gate)
+}
+
+// Aplica o gate sigmoide na saída da atenção e projeta para `n_embd`.
+fn finish_attend(
+    plan: &mut dyn DevicePlan,
+    layer: &QsaLayer,
+    attended: DeviceTensorId,
+    gate: DeviceTensorId,
+) -> Result<DeviceTensorId, ModelError> {
+    let head_values = layer.n_heads * layer.head_dim;
     let gated = alloc(plan, &[head_values])?;
     plan.sigmoid_mul(attended, gate, gated)?;
     let out = alloc(plan, &[layer.n_embd])?;

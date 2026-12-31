@@ -79,6 +79,8 @@ pub(crate) enum Slot<'a> {
     Read(&'a [u8]),
     /// Peso somente leitura; pode ser reutilizado pelo cache de pesos.
     Weight(&'a lobster_core_tensor::Tensor),
+    /// Peso Q8_0 resolvido no layout de planos de `mat_mul_q8_0`.
+    WeightQ8Planes(&'a lobster_core_tensor::Tensor),
     /// Entrada e saída (no lugar); o conteúdo inicial é enviado ao buffer.
     ReadWrite(&'a [u8]),
     /// Saída nova, sem conteúdo inicial, com o tamanho lógico em bytes.
