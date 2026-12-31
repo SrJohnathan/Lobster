@@ -82,14 +82,40 @@ fn main(
     if (tid < 16u) {
         let lane = tid & 7u;
         let half = tid >> 3u;
+        let zero = params.p[15];
         var acc = 0.0;
         var index = half * 8u + lane;
+        // Oito passos por iteração: as cargas saem adiantadas (a latência da
+        // memória global não fica no caminho crítico) e a cadeia de FMA
+        // continua na ordem crescente das colunas, como no CPU.
+        loop {
+            if (index + 112u >= n) {
+                break;
+            }
+            let v0 = input[base + index];
+            let v1 = input[base + index + 16u];
+            let v2 = input[base + index + 32u];
+            let v3 = input[base + index + 48u];
+            let v4 = input[base + index + 64u];
+            let v5 = input[base + index + 80u];
+            let v6 = input[base + index + 96u];
+            let v7 = input[base + index + 112u];
+            acc = lob_bar(fma(v0, v0, acc), zero);
+            acc = lob_bar(fma(v1, v1, acc), zero);
+            acc = lob_bar(fma(v2, v2, acc), zero);
+            acc = lob_bar(fma(v3, v3, acc), zero);
+            acc = lob_bar(fma(v4, v4, acc), zero);
+            acc = lob_bar(fma(v5, v5, acc), zero);
+            acc = lob_bar(fma(v6, v6, acc), zero);
+            acc = lob_bar(fma(v7, v7, acc), zero);
+            index = index + 128u;
+        }
         loop {
             if (index >= n) {
                 break;
             }
             let v = input[base + index];
-            acc = lob_bar(fma(v, v, acc), params.p[15]);
+            acc = lob_bar(fma(v, v, acc), zero);
             index = index + 16u;
         }
         lanes[tid] = acc;
@@ -123,13 +149,31 @@ fn main(
     }
     workgroupBarrier();
     let scale = scale_wg;
+    let zero = params.p[15];
     var i = tid;
+    loop {
+        if (i + 192u >= n) {
+            break;
+        }
+        let x0 = input[base + i];
+        let x1 = input[base + i + 64u];
+        let x2 = input[base + i + 128u];
+        let x3 = input[base + i + 192u];
+        let w0 = weight[base + i];
+        let w1 = weight[base + i + 64u];
+        let w2 = weight[base + i + 128u];
+        let w3 = weight[base + i + 192u];
+        output[base + i] = lob_mul(lob_mul(x0, scale, zero), w0, zero);
+        output[base + i + 64u] = lob_mul(lob_mul(x1, scale, zero), w1, zero);
+        output[base + i + 128u] = lob_mul(lob_mul(x2, scale, zero), w2, zero);
+        output[base + i + 192u] = lob_mul(lob_mul(x3, scale, zero), w3, zero);
+        i = i + 256u;
+    }
     loop {
         if (i >= n) {
             break;
         }
-        output[base + i] = lob_mul(
-            lob_mul(input[base + i], scale, params.p[15]), weight[base + i], params.p[15]);
+        output[base + i] = lob_mul(lob_mul(input[base + i], scale, zero), weight[base + i], zero);
         i = i + 64u;
     }
 }

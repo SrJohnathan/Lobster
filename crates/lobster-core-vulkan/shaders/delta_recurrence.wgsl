@@ -87,8 +87,40 @@ fn main(
         return;
     }
     // Primeira passagem: projeção da linha sobre `k` (uma raia por thread).
+    // Oito passos por iteração: as cargas saem adiantadas e a latência da
+    // memória não fica no caminho crítico; a ordem dos FMA não muda.
     var acc = 0.0;
     var index = lane;
+    loop {
+        if (index + 56u >= head_dim) {
+            break;
+        }
+        let s0 = state[base + index];
+        let s1 = state[base + index + 8u];
+        let s2 = state[base + index + 16u];
+        let s3 = state[base + index + 24u];
+        let s4 = state[base + index + 32u];
+        let s5 = state[base + index + 40u];
+        let s6 = state[base + index + 48u];
+        let s7 = state[base + index + 56u];
+        let k0 = k[source + index];
+        let k1 = k[source + index + 8u];
+        let k2 = k[source + index + 16u];
+        let k3 = k[source + index + 24u];
+        let k4 = k[source + index + 32u];
+        let k5 = k[source + index + 40u];
+        let k6 = k[source + index + 48u];
+        let k7 = k[source + index + 56u];
+        acc = lob_bar(fma(s0, k0, acc), zero);
+        acc = lob_bar(fma(s1, k1, acc), zero);
+        acc = lob_bar(fma(s2, k2, acc), zero);
+        acc = lob_bar(fma(s3, k3, acc), zero);
+        acc = lob_bar(fma(s4, k4, acc), zero);
+        acc = lob_bar(fma(s5, k5, acc), zero);
+        acc = lob_bar(fma(s6, k6, acc), zero);
+        acc = lob_bar(fma(s7, k7, acc), zero);
+        index = index + 64u;
+    }
     loop {
         if (index >= head_dim) {
             break;
@@ -120,6 +152,60 @@ fn main(
     // Segunda passagem: atualiza a linha e projeta sobre `q`.
     var read = 0.0;
     index = lane;
+    loop {
+        if (index + 56u >= head_dim) {
+            break;
+        }
+        let s0 = state[base + index];
+        let s1 = state[base + index + 8u];
+        let s2 = state[base + index + 16u];
+        let s3 = state[base + index + 24u];
+        let s4 = state[base + index + 32u];
+        let s5 = state[base + index + 40u];
+        let s6 = state[base + index + 48u];
+        let s7 = state[base + index + 56u];
+        let k0 = k[source + index];
+        let k1 = k[source + index + 8u];
+        let k2 = k[source + index + 16u];
+        let k3 = k[source + index + 24u];
+        let k4 = k[source + index + 32u];
+        let k5 = k[source + index + 40u];
+        let k6 = k[source + index + 48u];
+        let k7 = k[source + index + 56u];
+        let q0 = q[source + index];
+        let q1 = q[source + index + 8u];
+        let q2 = q[source + index + 16u];
+        let q3 = q[source + index + 24u];
+        let q4 = q[source + index + 32u];
+        let q5 = q[source + index + 40u];
+        let q6 = q[source + index + 48u];
+        let q7 = q[source + index + 56u];
+        let u0 = lob_bar(fma(s0, decay, lob_mul(delta, k0, zero)), zero);
+        let u1 = lob_bar(fma(s1, decay, lob_mul(delta, k1, zero)), zero);
+        let u2 = lob_bar(fma(s2, decay, lob_mul(delta, k2, zero)), zero);
+        let u3 = lob_bar(fma(s3, decay, lob_mul(delta, k3, zero)), zero);
+        let u4 = lob_bar(fma(s4, decay, lob_mul(delta, k4, zero)), zero);
+        let u5 = lob_bar(fma(s5, decay, lob_mul(delta, k5, zero)), zero);
+        let u6 = lob_bar(fma(s6, decay, lob_mul(delta, k6, zero)), zero);
+        let u7 = lob_bar(fma(s7, decay, lob_mul(delta, k7, zero)), zero);
+        state[base + index] = u0;
+        state[base + index + 8u] = u1;
+        state[base + index + 16u] = u2;
+        state[base + index + 24u] = u3;
+        state[base + index + 32u] = u4;
+        state[base + index + 40u] = u5;
+        state[base + index + 48u] = u6;
+        state[base + index + 56u] = u7;
+        read = lob_bar(fma(u0, q0, read), zero);
+        read = lob_bar(fma(u1, q1, read), zero);
+        read = lob_bar(fma(u2, q2, read), zero);
+        read = lob_bar(fma(u3, q3, read), zero);
+        read = lob_bar(fma(u4, q4, read), zero);
+        read = lob_bar(fma(u5, q5, read), zero);
+        read = lob_bar(fma(u6, q6, read), zero);
+        read = lob_bar(fma(u7, q7, read), zero);
+        index = index + 64u;
+    }
     loop {
         if (index >= head_dim) {
             break;
