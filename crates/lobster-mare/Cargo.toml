@@ -1,0 +1,10 @@
+[package]
+name = "lobster-mare"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Maré: arquitetura de LLM nativa em orçamento de bytes (desenho e configuração do protótipo Maré-1)"
+license = "MIT"
+publish = false
+
+[dependencies]
