@@ -214,21 +214,26 @@ impl Context {
     /// espera ativa por um intervalo curto antes de recorrer à espera bloqueante.
     ///
     /// A espera ativa reduz a latência típica de operações pequenas; o limite
-    /// de giros evita consumo indefinido de CPU quando a GPU demora.
+    /// de tempo (e não de giros) acompanha a duração real dos kernels: os
+    /// commits do Qwen4 levam ~1 ms e o limite de 200 mil giros expirava antes,
+    /// caindo na espera bloqueante (~1,5 ms de latência extra por commit).
+    /// O limite evita consumo indefinido de CPU quando a GPU demora.
     pub(crate) fn wait_fence(
         &self,
         op: &'static str,
         fence: vk::Fence,
     ) -> Result<(), BackendError> {
-        let mut spins = 0u32;
+        let limite = fence_spin_limit();
+        let inicio = std::time::Instant::now();
+        let mut giros = 0u32;
         loop {
             // SAFETY: `fence` foi criado por `self.device` e pertence a este
             // contexto; a consulta de status não altera o estado do fence.
             match unsafe { self.device.get_fence_status(fence) } {
                 Ok(true) => return Ok(()),
-                Ok(false) if spins < 200_000 => {
+                Ok(false) if giros & 0x3f != 0 || inicio.elapsed() < limite => {
                     std::hint::spin_loop();
-                    spins += 1;
+                    giros = giros.wrapping_add(1);
                 }
                 Ok(false) => {
                     // SAFETY: `fence` é um handle válido e a espera bloqueante
@@ -245,4 +250,19 @@ impl Context {
             }
         }
     }
+}
+
+/// Limite de espera ativa no fence antes de recorrer à espera bloqueante.
+///
+/// `LOBSTER_VULKAN_SPIN_MS` sobrepõe o padrão (5 ms).
+fn fence_spin_limit() -> std::time::Duration {
+    static LIMITE: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *LIMITE.get_or_init(|| {
+        let ms = std::env::var("LOBSTER_VULKAN_SPIN_MS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| *v >= 0.0)
+            .unwrap_or(5.0);
+        std::time::Duration::from_secs_f64(ms / 1000.0)
+    })
 }

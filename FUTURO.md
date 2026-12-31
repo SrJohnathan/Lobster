@@ -140,17 +140,19 @@ Arquivos locais observados: `E:\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`
 e `...-00002-of-00002.gguf`. Plano detalhado (MoE, multi-shard e arquitetura
 `qwen4exp`) em [docs/qwen4-moe.md](docs/qwen4-moe.md).
 
-**Estado:** entregue no escopo inicial, em CPU. O motor carrega os dois shards,
-executa o tronco completo (hyper-connections, delta net, QSA, PLE e MoE) e
-gera texto no arquivo real; `inspect`, `bench`, `generate`, `chat` e servidor
-aceitam o primeiro shard. Paridade: primeiro token greedy igual ao llama.cpp
-em 5 de 5 prompts e o mesmo top-4 em 15 posições de um texto real. Falta:
+**Estado:** entregue no escopo inicial, em CPU, e com o caminho híbrido
+Vulkan em andamento (F1–F4 de [docs/qwen4-moe.md](docs/qwen4-moe.md)). O
+motor carrega os dois shards, executa o tronco completo (hyper-connections,
+delta net, QSA, PLE e MoE), gera texto no arquivo real; `inspect`, `bench`,
+`generate`, `chat` e servidor aceitam o primeiro shard. Template Qwen4,
+prefill em lote por chunks, kernels vetorizados (Q8_0, Q5_K, IQ4_XS) e o
+plano híbrido (delta net, HC, QSA, KV q4_0, roteador e especialista
+compartilhado da MoE e cabeça na GPU, com oculto e logits idênticos bit a
+bit ao CPU) já estão feitos; o decode híbrido está em ~12 tok/s. Falta:
 
-- template Qwen4 com bloco de raciocínio e ferramentas (hoje o `chat` usa
-  fallback ChatML);
-- prefill em lote com atenções vetorizadas (hoje é um token por vez);
-- kernels vetorizados de Q5_K e IQ4_XS e cache de especialistas (o decode é
-  escalar, ~1,5 tok/s contra 7,4 do llama.cpp);
+- F5–F6 do plano `docs/qwen4-moe.md` (meta de 17 tok/s com especialistas na
+  VRAM livre, reuso de KV entre turnos no servidor);
+- PLE e especialistas roteados da MoE no dispositivo Vulkan;
 - pico de memória residente medido do mesmo jeito nos dois motores.
 
 ## Fase 12 — Reuso do Core para áudio/imagem generativos

@@ -102,7 +102,11 @@ pub(super) fn prepare_readbacks(
     let mut entries = Vec::with_capacity(plan.readback_requests.len());
     for request in &plan.readback_requests {
         let tensor = plan.tensor(request.tensor, OP)?;
-        let size = tensor.len.saturating_mul(4) as u64;
+        let size = if tensor.dtype.is_quantized() {
+            tensor.size
+        } else {
+            tensor.len.saturating_mul(4) as u64
+        };
         total = total
             .checked_add(size)
             .ok_or_else(|| exec_error(OP, "readbacks excedem u64".to_owned()))?;
@@ -115,11 +119,13 @@ pub(super) fn prepare_readbacks(
     let mut jobs = Vec::with_capacity(entries.len());
     let mut offset = 0u64;
     for (tensor, buffer, len, size) in entries {
+        let slot_size = usize::try_from(size)
+            .map_err(|_| exec_error(OP, "readback excede usize".to_owned()))?;
         slots.push(ReadbackSlot {
             tensor,
             staging_index,
             offset,
-            size: size as usize,
+            size: slot_size,
             len,
         });
         jobs.push(PreparedCopy {

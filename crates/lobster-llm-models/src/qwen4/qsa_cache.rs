@@ -215,6 +215,49 @@ impl QsaCache {
         self.head_dim
     }
 
+    /// Retorna os tensores K/V no formato de armazenamento do cache, sem desquantizá-los.
+    pub(super) fn kv_tensors(&self) -> (&Tensor, &Tensor) {
+        (&self.keys, &self.values)
+    }
+
+    /// Tensores K/V mutáveis, para o host restaurar o estado lido do dispositivo.
+    pub(super) fn kv_tensors_mut(&mut self) -> (&mut Tensor, &mut Tensor) {
+        (&mut self.keys, &mut self.values)
+    }
+
+    /// Indica se o cache K/V usa o formato q4_0 esperado pelo plano Vulkan.
+    pub(super) fn supports_device_q4_0(&self) -> bool {
+        self.keys.dtype() == DType::Q4_0 && self.values.dtype() == DType::Q4_0
+    }
+
+    /// Todas as chaves cruas do indexador em F32 (`[capacity, indexer_dim]`).
+    pub(super) fn raw_values(&self) -> Vec<f32> {
+        let mut values = vec![0.0f32; self.index_raw.len()];
+        self.index_raw.read_into(0, &mut values);
+        values
+    }
+
+    /// Todas as chaves agrupadas do indexador em F32 (`[max_blocks, indexer_dim]`).
+    pub(super) fn pooled_values(&self) -> Vec<f32> {
+        let mut values = vec![0.0f32; self.index_pooled.len()];
+        self.index_pooled.read_into(0, &mut values);
+        values
+    }
+
+    /// Substitui as chaves cruas e agrupadas do indexador pelo estado lido do
+    /// dispositivo (o armazenamento F16 compacto, se ativo, arredonda como nas
+    /// escritas normais).
+    pub(super) fn restore_index(&mut self, raw: &[f32], pooled: &[f32]) -> Result<(), ModelError> {
+        if raw.len() != self.index_raw.len() || pooled.len() != self.index_pooled.len() {
+            return Err(ModelError::InvalidConfig(
+                "estado do indexador com dimensão inválida",
+            ));
+        }
+        self.index_raw.write(0, raw);
+        self.index_pooled.write(0, pooled);
+        Ok(())
+    }
+
     /// Quantidade máxima de blocos completos.
     pub(super) fn max_blocks(&self) -> usize {
         self.index_pooled.len() / self.indexer_dim

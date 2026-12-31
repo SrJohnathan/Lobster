@@ -8,7 +8,11 @@
 //! - as métricas do cache Vulkan (acertos, misses, expulsões) e a paridade de
 //!   top-1 entre os dois caminhos.
 //!
-//! Uso: `cargo run --release -p lobster-llm-runtime --example qwen4_hybrid_probe -- <shard1> [prompt] [passos] [threads]`
+//! Uso: `cargo run --release -p lobster-llm-runtime --example qwen4_hybrid_probe -- <shard1> [prompt] [passos] [threads] [ctx]`
+//!
+//! A F3 usa KV q4_0 no cache do host e no dispositivo; `ctx` (padrão 128)
+//! dimensiona os buffers residentes — com `ctx=131072` a sonda mede a memória
+//! do dispositivo com contexto de 128k.
 
 use std::time::Instant;
 
@@ -17,6 +21,7 @@ use lobster_core_cpu::CpuBackend;
 use lobster_core_tensor::{DType, Shape, Tensor};
 use lobster_core_vulkan::VulkanBackend;
 use lobster_llm_gguf::GgufSet;
+use lobster_llm_models::KvCacheDtype;
 use lobster_llm_models::qwen4::{Qwen4Cache, Qwen4Model};
 
 /// Mediana e (mínimo, máximo) de uma amostra em milissegundos.
@@ -92,6 +97,7 @@ fn main() {
     let prompt_n: usize = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(16);
     let passos: usize = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(8);
     let threads: usize = args.get(4).and_then(|v| v.parse().ok()).unwrap_or(4);
+    let ctx: usize = args.get(5).and_then(|v| v.parse().ok()).unwrap_or(128);
 
     let set = GgufSet::open(shard1).expect("abrir shards");
     let model = Qwen4Model::from_gguf(&set).expect("modelo");
@@ -115,8 +121,12 @@ fn main() {
     let prompt: Vec<u32> = (0..prompt_n)
         .map(|i| ((i * 7 + 1) % n_vocab) as u32)
         .collect();
-    let mut cache_hib = Qwen4Cache::new(&config, 128).expect("cache híbrido");
-    let mut cache_cpu = Qwen4Cache::new(&config, 128).expect("cache cpu");
+    let mut cache_hib =
+        Qwen4Cache::new_with_dtypes(&config, ctx, KvCacheDtype::Q4_0, KvCacheDtype::Q4_0)
+            .expect("cache híbrido");
+    let mut cache_cpu =
+        Qwen4Cache::new_with_dtypes(&config, ctx, KvCacheDtype::Q4_0, KvCacheDtype::Q4_0)
+            .expect("cache cpu");
     let t = Instant::now();
     let oculto_hib = model
         .forward_tokens_hybrid(&cpu, &gpu, &prompt, &mut cache_hib)
@@ -203,14 +213,22 @@ fn main() {
     );
     let pos_decode = gpu.metrics();
     println!(
-        "metrics decode: acertos {} | misses {} | expulsoes {} | despachos {} | despacho+sync {:.1} ms | upload {:.1} ms | download {:.1} ms",
+        "metrics decode: acertos {} | misses {} | expulsoes {} | despachos {} | syncs {} | despacho+sync {:.1} ms | upload {:.1} ms | download {:.1} ms",
         pos_decode.weight_cache_hits,
         pos_decode.weight_cache_misses,
         pos_decode.weight_cache_evictions,
         pos_decode.dispatches,
+        pos_decode.syncs,
         pos_decode.dispatch_ns as f64 / 1e6,
         pos_decode.upload_ns as f64 / 1e6,
         pos_decode.download_ns as f64 / 1e6,
+    );
+    println!(
+        "memoria do dispositivo (ctx {ctx}): {:.0} MiB | pico {:.0} MiB | pesos {:.0} MiB | buffers {}",
+        pos_decode.device_memory_bytes as f64 / 1048576.0,
+        pos_decode.peak_device_memory_bytes as f64 / 1048576.0,
+        pos_decode.weight_cache_bytes as f64 / 1048576.0,
+        pos_decode.buffers_allocated,
     );
 
     // Cabeça: logits do último estado oculto do caminho CPU.

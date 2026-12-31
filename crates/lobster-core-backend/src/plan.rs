@@ -97,6 +97,26 @@ pub trait DevicePlan {
         valid_positions: usize,
     ) -> Result<(DeviceTensorId, DeviceTensorId), BackendError>;
 
+    /// Anexa K/V q4_0 compactados sem desquantizá-los no dispositivo.
+    ///
+    /// `keys` e `values` devem ter a mesma forma `[n_heads, capacity, head_dim]`;
+    /// `valid_positions` indica o prefixo inicial que já contém dados válidos.
+    /// Retorna IDs dos buffers persistentes ou erro para forma, dtype ou backend
+    /// não suportados.
+    fn attach_kv_cache_q4_0(
+        &mut self,
+        _cache_id: u64,
+        _layer: usize,
+        keys: &Tensor,
+        _values: &Tensor,
+        _valid_positions: usize,
+    ) -> Result<(DeviceTensorId, DeviceTensorId), BackendError> {
+        Err(BackendError::UnsupportedDType {
+            op: "device_plan.attach_kv_cache_q4_0",
+            dtype: keys.dtype(),
+        })
+    }
+
     /// Copia uma linha da tabela de embedding para o tensor `output`.
     fn embedding(
         &mut self,
@@ -120,6 +140,22 @@ pub trait DevicePlan {
         input: DeviceTensorId,
         output: DeviceTensorId,
     ) -> Result<(), BackendError>;
+
+    /// Registra `output = weight * input` para peso denso F32 somando na mesma
+    /// ordem do kernel AVX2 do CPU (8 acumuladores em FMA com passo 8 e
+    /// redução fixa), para que o resultado seja idêntico bit a bit ao caminho
+    /// CPU quando o backend oferece o kernel. Usado pelo roteador do MoE, cuja
+    /// seleção de especialistas depende de logits exatos.
+    ///
+    /// A implementação padrão delega para [`mat_vec`](Self::mat_vec).
+    fn mat_vec_dense_exact(
+        &mut self,
+        weight: &Tensor,
+        input: DeviceTensorId,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        self.mat_vec(weight, input, output)
+    }
 
     /// Registra `output = weight * input` (lote de vetores).
     fn mat_mul(
@@ -705,6 +741,205 @@ pub trait DevicePlan {
         Err(BackendError::ExecutionFailed {
             op: "attach_delta_state",
             detail: "backend não mantém estado recorrente no plano".to_owned(),
+        })
+    }
+
+    /// Registra RMSNorm por cabeça com gama compartilhada entre cabeças.
+    ///
+    /// `input` e `output` têm `heads * head_dim` valores F32; `weight` tem
+    /// `head_dim` gamas F32. A soma dos quadrados é linear na ordem das
+    /// dimensões, com divisão e recíproco de raiz determinísticos (o mesmo de
+    /// `qwen4::math::rms_norm_heads_in_place`). A implementação padrão
+    /// retorna erro.
+    fn rms_norm_heads(
+        &mut self,
+        _input: DeviceTensorId,
+        _weight: &Tensor,
+        _head_dim: usize,
+        _epsilon: f32,
+        _output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "rms_norm_heads",
+            detail: "backend não implementa RMSNorm por cabeça no plano".to_owned(),
+        })
+    }
+
+    /// Registra RoPE tabular sobre as primeiras `rope_dim` dimensões.
+    ///
+    /// `input` é `[n_heads, head_dim]` ou `[lote, n_heads, head_dim]`; `table`
+    /// é um tensor F32 do plano com forma `[lote, rope_dim]`, com
+    /// `cos[0..half]` seguido de `sin[0..half]` por linha
+    /// (`half = rope_dim / 2`). Os pares girados são `(i, i + half)` dentro
+    /// das primeiras `rope_dim` dimensões; as demais não mudam. A
+    /// implementação padrão retorna erro.
+    fn rope_table_partial(
+        &mut self,
+        _input: DeviceTensorId,
+        _table: DeviceTensorId,
+        _rope_dim: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "rope_table_partial",
+            detail: "backend não implementa RoPE tabular parcial no plano".to_owned(),
+        })
+    }
+
+    /// Grava K e V F32 (`[n_kv, head_dim]`) no cache q4_0 na posição dada.
+    ///
+    /// `keys` e `values` são tensores residentes q4_0 de forma
+    /// `[n_kv, capacity, head_dim]`; `k` e `v` têm `n_kv * head_dim` valores
+    /// F32. A quantização é a mesma de `q4_0::quantize_block`. A
+    /// implementação padrão retorna erro.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_write_q4_0(
+        &mut self,
+        _keys: DeviceTensorId,
+        _values: DeviceTensorId,
+        _k: DeviceTensorId,
+        _v: DeviceTensorId,
+        _n_kv: usize,
+        _head_dim: usize,
+        _capacity: usize,
+        _position: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "kv_write_q4_0",
+            detail: "backend não escreve KV q4_0 no plano".to_owned(),
+        })
+    }
+
+    /// Registra `output[i] = input[i] * sigmoid(gate[i])` elemento a elemento.
+    ///
+    /// `input`, `gate` e `output` têm a mesma quantidade de valores F32;
+    /// `output` pode ser o próprio `input`. A implementação padrão retorna
+    /// erro.
+    fn sigmoid_mul(
+        &mut self,
+        _input: DeviceTensorId,
+        _gate: DeviceTensorId,
+        _output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "sigmoid_mul",
+            detail: "backend não implementa gate sigmoide no plano".to_owned(),
+        })
+    }
+
+    /// Pontua `blocks` blocos do indexador QSA.
+    ///
+    /// `query` tem `n_heads * dim` valores F32; `pooled` tem as chaves
+    /// agrupadas por bloco em linhas de `dim`; `scores` recebe `blocks`
+    /// valores F32 com `sum_h max(dot(query[h], pooled[b]), 0) * scale`. A
+    /// implementação padrão retorna erro.
+    #[allow(clippy::too_many_arguments)]
+    fn indexer_score(
+        &mut self,
+        _query: DeviceTensorId,
+        _pooled: DeviceTensorId,
+        _n_heads: usize,
+        _dim: usize,
+        _blocks: usize,
+        _scale: f32,
+        _scores: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "indexer_score",
+            detail: "backend não pontua blocos do indexador no plano".to_owned(),
+        })
+    }
+
+    /// Fecha um bloco do indexador: média das `kpool` chaves cruas do bloco,
+    /// RMSNorm com `weight` e RoPE tabular (`table`) na linha `block` de
+    /// `pooled`.
+    ///
+    /// `raw` tem as chaves cruas `[capacity, dim]`; `weight` tem `dim` gamas
+    /// F32; `table` tem `rope_dim` valores (`cos[0..half]`, `sin[0..half]`);
+    /// `pooled` tem as chaves agrupadas `[max_blocks, dim]`. A implementação
+    /// padrão retorna erro.
+    #[allow(clippy::too_many_arguments)]
+    fn indexer_pool(
+        &mut self,
+        _raw: DeviceTensorId,
+        _weight: &Tensor,
+        _table: DeviceTensorId,
+        _pooled: DeviceTensorId,
+        _dim: usize,
+        _kpool: usize,
+        _first: usize,
+        _block: usize,
+        _rope_dim: usize,
+        _epsilon: f32,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "indexer_pool",
+            detail: "backend não agrupa chaves do indexador no plano".to_owned(),
+        })
+    }
+
+    /// Atenção GQA sobre células selecionadas lendo K/V q4_0 residentes.
+    ///
+    /// `query` e `output` têm `n_heads * head_dim` valores F32; `keys` e
+    /// `values` são tensores q4_0 `[n_kv, capacity, head_dim]`; `cells` tem
+    /// `n_cells` índices u32 (armazenados em um tensor F32 do plano). A
+    /// implementação padrão retorna erro.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_selected_q4_0(
+        &mut self,
+        _query: DeviceTensorId,
+        _keys: DeviceTensorId,
+        _values: DeviceTensorId,
+        _cells: DeviceTensorId,
+        _n_heads: usize,
+        _n_kv: usize,
+        _head_dim: usize,
+        _capacity: usize,
+        _scale: f32,
+        _output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "attention_selected_q4_0",
+            detail: "backend não atende células selecionadas no plano".to_owned(),
+        })
+    }
+
+    /// Anexa o estado QSA persistente de uma camada: K/V q4_0 e as chaves
+    /// cruas/agrupadas do indexador em F32.
+    ///
+    /// `keys` e `values` têm forma `[n_kv, capacity, head_dim]` em q4_0;
+    /// `raw` tem `capacity * index_dim` valores e `pooled` tem
+    /// `max_blocks * index_dim` valores F32 (linhas de `index_dim`,
+    /// `max_blocks = ceil(capacity / kpool)`). Quando `upload` é verdadeiro,
+    /// as `valid_positions` primeiras posições de K/V/cruas e os
+    /// `valid_positions / kpool` primeiros blocos agrupados são enviados ao
+    /// dispositivo; quando falso, os buffers existentes são reutilizados sem
+    /// ler o host (erro se ausentes). Retorna os IDs de chaves, valores,
+    /// chaves cruas e chaves agrupadas. A implementação padrão retorna erro.
+    #[allow(clippy::too_many_arguments)]
+    fn attach_qsa_state(
+        &mut self,
+        _cache_id: u64,
+        _layer: usize,
+        _keys: &Tensor,
+        _values: &Tensor,
+        _raw: &[f32],
+        _pooled: &[f32],
+        _index_dim: usize,
+        _kpool: usize,
+        _valid_positions: usize,
+        _upload: bool,
+    ) -> Result<
+        (
+            DeviceTensorId,
+            DeviceTensorId,
+            DeviceTensorId,
+            DeviceTensorId,
+        ),
+        BackendError,
+    > {
+        Err(BackendError::ExecutionFailed {
+            op: "attach_qsa_state",
+            detail: "backend não mantém estado QSA no plano".to_owned(),
         })
     }
 }

@@ -135,8 +135,8 @@ pub(super) fn upload_region_bytes(
             name: "byte_offset/bytes",
         });
     }
-    let size = u64::try_from(bytes.len())
-        .map_err(|_| exec_error(OP, "região excede u64".to_owned()))?;
+    let size =
+        u64::try_from(bytes.len()).map_err(|_| exec_error(OP, "região excede u64".to_owned()))?;
     let target = plan.tensor(tensor, OP)?;
     let end = byte_offset
         .checked_add(size)
@@ -317,12 +317,7 @@ pub(super) fn read_output(
             "commit precisa ser chamado antes".to_owned(),
         ));
     }
-    if output.dtype().is_quantized() {
-        return Err(BackendError::UnsupportedDType {
-            op: OP,
-            dtype: output.dtype(),
-        });
-    }
+    let target_dtype = plan.tensor(tensor, OP)?.dtype;
     let slot = plan
         .readbacks
         .iter()
@@ -344,6 +339,29 @@ pub(super) fn read_output(
     let data =
         plan.context
             .read_staging_regions(OP, &plan.stagings[staging_index], &[(offset, size)])?;
-    write_dense_from_f32_bytes(output, &data[0]);
+    if target_dtype.is_quantized() {
+        let output_dtype = output.dtype();
+        if output_dtype != target_dtype {
+            return Err(BackendError::UnsupportedDType {
+                op: OP,
+                dtype: output_dtype,
+            });
+        }
+        let destination = output
+            .as_bytes_mut()
+            .ok_or(BackendError::UnsupportedDType {
+                op: OP,
+                dtype: output_dtype,
+            })?;
+        if destination.len() != data[0].len() {
+            return Err(BackendError::ShapeMismatch {
+                op: OP,
+                detail: "storage de saída difere do tensor residente".to_owned(),
+            });
+        }
+        destination.copy_from_slice(&data[0]);
+    } else {
+        write_dense_from_f32_bytes(output, &data[0]);
+    }
     Ok(())
 }

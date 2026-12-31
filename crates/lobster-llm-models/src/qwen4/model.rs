@@ -104,22 +104,26 @@ impl Qwen4Model {
         Ok(())
     }
 
-    /// Tensores que o caminho híbrido mantém na GPU: nas camadas delta net, os
-    /// mixers HC (`down`, `up`, injeção e norma), as projeções `qkv`/`z`,
-    /// `beta`/`alpha` e saída, os vetores da conv, `dt`, `ssm_a` e norma com
-    /// gate; mais a cabeça HC final (`down`, `up`, norma) e a saída
+    /// Tensores que o caminho híbrido mantém na GPU: os mixers HC (`down`,
+    /// `up`, injeção e norma) e os pesos de atenção de todas as camadas —
+    /// projeções `qkv`/`z`, `beta`/`alpha`, saída, conv, `dt`, `ssm_a` e norma
+    /// com gate nas delta net; `q`/`k`/`v`/saída, normas e indexador nas QSA
+    /// —, mais a cabeça HC final (`down`, `up`, norma) e a saída
     /// (`output.weight` ou `token_embd`).
-    ///
-    /// Os mixers das camadas QSA ficam de fora: essas camadas rodam inteiras
-    /// no CPU até a F3.
     pub(crate) fn dense_gpu_weights(&self) -> Vec<&Tensor> {
         let mut out = Vec::new();
         for block in &self.weights.blocks {
-            if let super::blocks::AttentionWeights::Delta(layer) = &block.attn {
-                block.attn_mix.push_plan_weights(&mut out);
-                block.ffn_mix.push_plan_weights(&mut out);
-                layer.push_plan_weights(&mut out);
+            block.attn_mix.push_plan_weights(&mut out);
+            block.ffn_mix.push_plan_weights(&mut out);
+            match &block.attn {
+                super::blocks::AttentionWeights::Delta(layer) => {
+                    layer.push_plan_weights(&mut out);
+                }
+                super::blocks::AttentionWeights::Qsa(layer) => {
+                    layer.push_plan_weights(&mut out);
+                }
             }
+            block.ffn.push_plan_weights(&mut out);
         }
         self.weights.head.push_plan_weights(&mut out);
         out.push(
@@ -131,9 +135,9 @@ impl Qwen4Model {
         out
     }
 
-    /// Pré-carrega os pesos do caminho híbrido: `gpu` recebe os densos
-    /// grandes da delta net e a cabeça; `cpu` prepara o restante (repack na
-    /// carga). O CPU recebe a lista linear completa, inclusive os pesos que a
+    /// Pré-carrega os pesos do caminho híbrido: `gpu` recebe os pesos do
+    /// plano (delta net, QSA, roteador e especialista compartilhado da MoE e
+    /// cabeça); `cpu` prepara o restante (repack na carga). O CPU recebe a lista linear completa, inclusive os pesos que a
     /// GPU usa no decode: o prefill em lote roda no CPU e precisa do mesmo
     /// kernel empacotado do caminho só-CPU para manter paridade exata (o
     /// decode usa o kernel Q8_0 da GPU, que espelha o empacotado).

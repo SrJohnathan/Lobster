@@ -125,6 +125,62 @@ pub(super) fn mat_vec(
     product(plan, "mat_vec", weight, input, output, false)
 }
 
+/// Registra `output = weight * input` para peso denso F32 somando na ordem do
+/// `dot_f32` AVX2 do CPU (shader `dot_f32_rows`). Pesos não F32 seguem o
+/// caminho comum de [`mat_vec`].
+pub(super) fn mat_vec_dense_exact(
+    plan: &mut VulkanPlan<'_>,
+    weight: &Tensor,
+    input: DeviceTensorId,
+    output: DeviceTensorId,
+) -> Result<(), BackendError> {
+    const OP: &str = "mat_vec_dense_exact";
+    if weight.dtype() != DType::F32 {
+        return mat_vec(plan, weight, input, output);
+    }
+    expect_rank(weight, OP, 2, "2 ([linhas, colunas])")?;
+    let dims = weight.shape().dims();
+    let (rows, cols) = (dims[0], dims[1]);
+    if rows == 0 || cols == 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "shape",
+        });
+    }
+    plan.expect_f32_shape(input, OP, &[cols])?;
+    plan.expect_f32_shape(output, OP, &[rows])?;
+    let rows_u32 = to_u32(OP, rows, "linhas")?;
+    let cols_u32 = to_u32(OP, cols, "colunas")?;
+    let groups_x = rows_u32.div_ceil(4);
+    if groups_x > plan.context.max_work_group_counts[0] {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "linhas",
+        });
+    }
+    let mut params = [0u32; 16];
+    params[0] = rows_u32;
+    params[1] = cols_u32;
+    let (weight_buffer, weight_size) = plan.context.resolve_weight(OP, weight)?;
+    let input_buffer = plan.tensor(input, OP)?.buffer;
+    let input_size = plan.tensor(input, OP)?.size;
+    let output_buffer = plan.tensor(output, OP)?.buffer;
+    let output_size = plan.tensor(output, OP)?.size;
+    plan.push_dispatch(
+        OP,
+        ShaderKind::DotF32Rows,
+        [groups_x, 1, 1],
+        params,
+        [
+            weight_buffer,
+            input_buffer,
+            output_buffer,
+            plan.context.dummy_buffer,
+        ],
+        [weight_size, input_size, output_size, 4],
+    )
+}
+
 /// Registra um produto matriz-matriz em lote.
 pub(super) fn mat_mul(
     plan: &mut VulkanPlan<'_>,

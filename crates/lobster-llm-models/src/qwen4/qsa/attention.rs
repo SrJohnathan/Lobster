@@ -173,7 +173,7 @@ fn selected_f32(
             let base = (kv * capacity + position) * head_dim;
             let value = &values[base..base + head_dim];
             for (slot, &v) in out_head.iter_mut().zip(value) {
-                *slot += weight * v;
+                *slot = weight.mul_add(v, *slot);
             }
         }
     }

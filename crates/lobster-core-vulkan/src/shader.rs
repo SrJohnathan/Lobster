@@ -48,11 +48,19 @@ pub(crate) enum ShaderKind {
     DeltaGates,
     DeltaRecurrence,
     GatedNormHeads,
+    RmsNormHeads,
+    RopeTablePartial,
+    KvWriteQ4_0,
+    SigmoidMul,
+    IndexerScore,
+    IndexerPool,
+    AttentionSelectedQ4_0,
+    DotF32Rows,
 }
 
 impl ShaderKind {
     /// Quantidade total de pipelines compilados na criação do backend.
-    pub(crate) const COUNT: usize = 40;
+    pub(crate) const COUNT: usize = 48;
 
     /// Quantidade de operandos por despacho (bindings 1..=8); o binding 0 é
     /// sempre o bloco de parâmetros.
@@ -103,6 +111,14 @@ impl ShaderKind {
         Self::DeltaGates,
         Self::DeltaRecurrence,
         Self::GatedNormHeads,
+        Self::RmsNormHeads,
+        Self::RopeTablePartial,
+        Self::KvWriteQ4_0,
+        Self::SigmoidMul,
+        Self::IndexerScore,
+        Self::IndexerPool,
+        Self::AttentionSelectedQ4_0,
+        Self::DotF32Rows,
     ];
 
     /// Índice estável no array de pipelines e de módulos SPIR-V.
@@ -148,6 +164,14 @@ impl ShaderKind {
             Self::DeltaGates => 37,
             Self::DeltaRecurrence => 38,
             Self::GatedNormHeads => 39,
+            Self::RmsNormHeads => 40,
+            Self::RopeTablePartial => 41,
+            Self::KvWriteQ4_0 => 42,
+            Self::SigmoidMul => 43,
+            Self::IndexerScore => 44,
+            Self::IndexerPool => 45,
+            Self::AttentionSelectedQ4_0 => 46,
+            Self::DotF32Rows => 47,
         }
     }
 
@@ -194,6 +218,14 @@ impl ShaderKind {
             Self::DeltaGates => "delta_gates",
             Self::DeltaRecurrence => "delta_recurrence",
             Self::GatedNormHeads => "gated_norm_heads",
+            Self::RmsNormHeads => "rms_norm_heads",
+            Self::RopeTablePartial => "rope_table_partial",
+            Self::KvWriteQ4_0 => "kv_write_q4_0",
+            Self::SigmoidMul => "sigmoid_mul",
+            Self::IndexerScore => "indexer_score",
+            Self::IndexerPool => "indexer_pool",
+            Self::AttentionSelectedQ4_0 => "attention_selected_q4_0",
+            Self::DotF32Rows => "dot_f32_rows",
         }
     }
 
@@ -265,6 +297,18 @@ impl ShaderKind {
             Self::DeltaRecurrence => (0b0011_1111, 0b0100_0001),
             // Entrada, gate e gama lidos; saída no slot 3.
             Self::GatedNormHeads => (0b0111, 0b1000),
+            // Entrada e gama lidas (slots 0 e 1); saída no slot 2.
+            Self::RmsNormHeads | Self::SigmoidMul | Self::IndexerScore => (0b0011, 0b0100),
+            // Dados rotacionados no lugar (slot 0) com tabela no slot 1.
+            Self::RopeTablePartial => (0b0011, 0b0001),
+            // K/V F32 lidos (slots 0 e 1); caches q4_0 escritos (slots 2 e 3).
+            Self::KvWriteQ4_0 => (0b0011, 0b1100),
+            // Chave crua, gama e tabela lidas; chave agrupada no slot 3.
+            Self::IndexerPool => (0b0111, 0b1000),
+            // Query, K, V e células lidos; saída no slot 4.
+            Self::AttentionSelectedQ4_0 => (0b0000_1111, 0b0001_0000),
+            // Peso e entrada lidos; saída no slot 2.
+            Self::DotF32Rows => (0b0011, 0b0100),
         }
     }
 }

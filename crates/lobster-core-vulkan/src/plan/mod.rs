@@ -16,6 +16,7 @@ mod kv;
 mod prepare;
 mod product;
 mod q8_0;
+mod qsa;
 mod record;
 mod rope;
 mod tensor;
@@ -61,6 +62,7 @@ pub(crate) struct DeviceKvLayer {
     pub(crate) keys: BufferAlloc,
     pub(crate) values: BufferAlloc,
     pub(crate) dims: Vec<usize>,
+    pub(crate) dtype: DType,
 }
 
 /// Buffers persistentes do estado recorrente (delta net) de um cache.
@@ -77,6 +79,28 @@ pub(crate) struct DeviceDeltaLayer {
     pub(crate) state: BufferAlloc,
     pub(crate) history_len: usize,
     pub(crate) state_len: usize,
+}
+
+/// Buffers persistentes do estado QSA (KV q4_0 e chaves do indexador) de um
+/// cache.
+pub(crate) struct DeviceQsaCache {
+    pub(crate) layers: std::collections::HashMap<usize, DeviceQsaLayer>,
+    pub(crate) bytes: u64,
+    pub(crate) last_use: u64,
+}
+
+/// Buffers persistentes de uma camada QSA: K/V em q4_0 e chaves cruas e
+/// agrupadas do indexador em F32.
+pub(crate) struct DeviceQsaLayer {
+    pub(crate) keys: BufferAlloc,
+    pub(crate) values: BufferAlloc,
+    pub(crate) raw: BufferAlloc,
+    pub(crate) pooled: BufferAlloc,
+    pub(crate) n_kv: usize,
+    pub(crate) capacity: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) index_dim: usize,
+    pub(crate) max_blocks: usize,
 }
 
 /// Região de cópia entre dois buffers do dispositivo.
@@ -209,6 +233,19 @@ pub(super) fn push_persistent_tensor(
     len: usize,
     op: &'static str,
 ) -> Result<DeviceTensorId, BackendError> {
+    push_persistent_tensor_with_dtype(plan, buffer, size, shape, len, DType::F32, op)
+}
+
+/// Registra um tensor persistente preservando seu dtype de armazenamento.
+pub(super) fn push_persistent_tensor_with_dtype(
+    plan: &mut VulkanPlan<'_>,
+    buffer: vk::Buffer,
+    size: u64,
+    shape: Shape,
+    len: usize,
+    dtype: DType,
+    op: &'static str,
+) -> Result<DeviceTensorId, BackendError> {
     let id = DeviceTensorId::from_raw(
         u32::try_from(plan.tensors.len())
             .map_err(|_| exec_error(op, "quantidade de tensores excede u32".to_owned()))?,
@@ -218,7 +255,7 @@ pub(super) fn push_persistent_tensor(
         size,
         owned: None,
         shape,
-        dtype: DType::F32,
+        dtype,
         len,
     });
     Ok(id)

@@ -1,5 +1,6 @@
 //! Carga e validação dos pesos da camada QSA.
 
+use lobster_core_tensor::{Shape, Tensor};
 use lobster_llm_gguf::GgufSet;
 
 use super::super::config::Qwen4Config;
@@ -116,6 +117,8 @@ impl QsaLayer {
                 "indexador da camada QSA inválido",
             ));
         }
+        let q_norm_tensor = Tensor::from_f32(Shape::new(vec![head_dim]), q_norm.clone())?;
+        let k_norm_tensor = Tensor::from_f32(Shape::new(vec![head_dim]), k_norm.clone())?;
         Ok(Self {
             layer,
             n_embd: config.n_embd,
@@ -132,6 +135,8 @@ impl QsaLayer {
             output,
             q_norm,
             k_norm,
+            q_norm_tensor,
+            k_norm_tensor,
             indexer,
         })
     }

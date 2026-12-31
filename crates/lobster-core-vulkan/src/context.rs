@@ -142,6 +142,8 @@ impl Context {
             device_kv_cache_bytes: 0,
             device_delta_caches: std::collections::HashMap::new(),
             device_delta_cache_bytes: 0,
+            device_qsa_caches: std::collections::HashMap::new(),
+            device_qsa_cache_bytes: 0,
             device_kv_clock: 0,
             memory_properties,
             memory_flags,

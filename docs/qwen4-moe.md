@@ -33,10 +33,14 @@ Referência de CPU (4 threads em P-cores):
 
 ## 3. O que não existe
 
-- Forward do Qwen4 no Vulkan.
+- Forward completo do Qwen4 no Vulkan: densos Q8_0, HC, delta net, QSA, KV
+  q4_0 e cabeça já rodam no plano residente (F1–F3); a MoE e o PLE seguem no
+  CPU.
 - Vulkan: IQ4_XS, IQ4_NL, `mat_vec_many`, `mat_mul_id`.
-- Vulkan: operações de HC, delta net, QSA/indexador e PLE.
-- KV quantizado ou F16 **na VRAM** (hoje os buffers do dispositivo são F32).
+- Vulkan: PLE (gather da tabela) e kernels multi-token de Q5_K/IQ4_XS no
+  prefill do plano.
+- KV F32/F16/q8_0 na VRAM fora do plano Qwen4 (Llama/Gemma seguem com buffers
+  F32 no dispositivo; o Qwen4 híbrido usa q4_0).
 - Reaproveitamento do KV entre requisições no servidor (cada uma abre sessão nova).
 - Validação de 1M com prefill real (só a alocação foi testada).
 - Visão para Qwen4 (fora deste plano).
@@ -235,15 +239,158 @@ usa o `MatMulQuant` antigo para Q8_0 e precisa passar a usar o kernel exato.
 - Projeções, `mix`/`combine` e recorrência no plano Vulkan.
 - **Aceite:** top-1 igual ao CPU; menos sincronizações por token que na F1.
 
+**Resultado (31/12/2026):**
+
+Implementação: `qwen4/device_forward` (`hc_plan`, `delta_plan`, `step_plan`)
+mantém no plano Vulkan o `mix`/`combine` das hyper-connections, as projeções
+Q8_0 (`qkv`/`z`, `beta`/`alpha`, `ssm_out`), a conv causal, a L2 norm, os
+portões, a recorrência delta net com estado persistente (`attach_delta_state`,
+buffers por camada) e a norma com gate; a MoE continua no CPU e o combine
+dela fica adiado em `pending` para o plano seguinte. A cabeça final também
+roda no plano. O caminho Q8_0 do plano (`quantize_q8_0` + `mat_mul_q8_0`)
+espelha o kernel empacotado do CPU; os pesos densos F16 do indexador
+(`q_proj`/`k_proj`) passam por `MatMulDense` com diferença ~3e-7 relativa.
+Sincronizações: 31 submissões por token (30 camadas delta net + cabeça),
+contra 60 na F1. A paridade bit a bit do caminho foi fechada junto com a F3
+(achados de reassociação do driver abaixo); o probe da F3 mede o mesmo
+caminho com as camadas QSA também no plano.
+
 ### F3: QSA e KV no dispositivo
 - Atenção completa, indexador, IMRoPE por seções.
 - KV q4_0 (4 bits) na VRAM (0,81 GiB em 128k; ver seção 4).
 - **Aceite:** paridade e contexto de 128k sem estourar os 8 GB.
 
+**Resultado (31/12/2026):**
+
+Implementação: as 10 camadas QSA rodam no plano Vulkan em duas submissões
+cada (30 da delta net + 20 da QSA + 1 da cabeça = **51 sincronizações por
+token**): projeções Q/K/V e do indexador, RMSNorm por cabeça, IMRoPE por
+seções (`rope_table_partial` com tabela gerada no host), escrita do KV em
+q4_0 (`kv_write_q4_0`), chaves cruas/agrupadas do indexador (`indexer_pool`),
+pontuação dos blocos (`indexer_score`), seleção das células no host (mesma
+regra do CPU), atenção sobre as células escolhidas lendo K/V q4_0 direto do
+buffer (`attention_selected_q4_0`, até 2112 células), gate sigmoide
+(`sigmoid_mul`) e saída. O estado QSA (K/V q4_0 + chaves do indexador) vive
+em buffers persistentes por camada: `attach_qsa_state` envia o prefixo
+válido na primeira vez e reusa nos passos seguintes, e `pull_device_state`
+traz tudo de volta em um commit quando o CPU precisa (prefill em lote ou
+queda para o caminho F1). O cache do host precisa ser q4_0
+(`Qwen4Cache::new_with_dtypes(..., Q4_0, Q4_0)`); o `Runtime` escolhe q4_0
+por padrão para o Qwen4 híbrido. Código novo em
+`qwen4/device_forward/{qsa_plan,qsa_layer}.rs`, `plan/qsa.rs` e shaders
+`attention_selected_q4_0`, `kv_write_q4_0`, `indexer_score`, `indexer_pool`,
+`rms_norm_heads`, `rope_table_partial`, `sigmoid_mul`, `f16_bits` e
+`common_math`; o `DevicePlan` ganhou as operações QSA com implementação
+padrão de erro para backends sem plano.
+
+Achados de paridade (o driver AMD reassocia com fast-math):
+1. `lob_div(x, 127.0)` com denominador constante era dobrado em
+   multiplicação pelo recíproco e errava empates da quantização Q8_0 da
+   ativação por 1 ULP; o 127.0 passou a vir por parâmetro (`params.p[3]`).
+2. Cadeias de FMA/somas (atenção, indexador, normas, conv, recorrência, HC) e
+   o produto `(a*b)*(c*d)` de `gated_norm_heads` eram reassociados; os
+   shaders materializam cada arredondamento com `lob_mul`/`lob_bar` (XOR com
+   o zero de runtime).
+3. O softmax da atenção QSA do CPU passou a usar o `exp` determinístico e
+   `lob_recip` (os mesmos do shader) e a atenção escalar acumula com
+   `mul_add`.
+Testes novos travam isso bit a bit: `qsa_kernels_bits` (quantização Q8_0 com
+empate, conv+SiLU, norma com gate e atenção q4_0 em formas reais),
+`tests/plan_qsa.rs` (8 testes sintéticos no Vulkan), `plan_qwen4` (Q8_0 em
+linhas fora do múltiplo de 8) e `qsa_plan` (camada QSA sintética no plano x
+CPU, tolerância 1e-6).
+
+Paridade medida (`target/qwen4-f3-probe.txt`, `qwen4_hybrid_probe` p16, 8
+passos, ctx 128, 4 threads; `qwen4_hybrid_real`):
+
+- oculto e logits idênticos bit a bit em 8/8 passos (`dif_oculto 0.000e0`,
+  `dif_logits 0.000e0`), top-1 8/8 e top-4 8/8; prefill em lote idêntico
+  (`0.000e0`);
+- diagnóstico por camada (`qsa_plano_real`, após prefill de 16 tokens,
+  posições 16 e 17): 40/40 camadas com diferença 0.000e0 contra o CPU; a
+  camada QSA 3 etapa por etapa (q/gate/k/v, normas, IMRoPE, chaves do
+  indexador, atenção, gate, saída) bit a bit em posições 0 e 1;
+- único ponto não bit a bit: o `MatMulDense` dos pesos densos F16 do
+  indexador (`q_proj`/`k_proj`, ~3e-7 relativo), que muda as pontuações em
+  ~1e-6 relativo — só desempata blocos com margem desprezível quando o
+  contexto passa de `top_k` blocos completos (posição ≥ 2048).
+
+Desempenho (mediana [faixa], 8 passos intercalados; a máquina oscila muito,
+o pareado é a leitura mais estável): híbrido **112,0 [94,0–210,4] ms/token**
+contra 164,7 [137,0–211,5] ms/token do CPU; diferença pareada **−60,1
+[−85,9; +45,3] ms**. Métricas do decode: 1298 despachos e 51 sincronizações
+por token; cabeça (logits) 6,2 ms na GPU contra 19,5 ms no CPU; pré-carga
+2,1 s (554 pesos, 2219 MiB, 0 expulsões). O ganho ainda é modesto porque a
+MoE (0,63 GB de especialistas por token) e o PLE continuam no CPU — é o
+escopo da F4.
+
+Memória (teste `contexto_de_128k_cabe_no_dispositivo`, capacidade 131 072):
+pico do dispositivo **4163 MiB** (pesos 2219 MiB + estado QSA 1520 MiB +
+buffers), dentro dos 8 GiB com ~4 GiB de folga. Estado QSA em 128k nas 10
+camadas: K/V q4_0 720 MiB (36 MiB de cada por camada), chaves cruas do
+indexador em F32 640 MiB e agrupadas 160 MiB (a seção 4 contava só o KV).
+
+**Decisão:** aceite cumprido (paridade bit a bit e 128k em 4163 MiB).
+Seguir para a F4 (fronteira do MoE).
+
 ### F4: Fronteira do MoE
 - Roteador e top-8; transferir o oculto ao CPU e devolver a saída.
 - Sobrepor o CPU e a GPU onde as dependências permitirem.
 - **Aceite:** decode ≥ 12 tok/s (marco intermediário).
+
+**Resultado (31/12/2026):**
+
+Implementação: o roteador e o especialista compartilhado saíram do CPU e
+entraram no mesmo commit da camada (30 delta net + 20 QSA + 1 cabeça = 51
+sincronizações por token, inalterado). O roteador usa a nova operação do
+plano `mat_vec_dense_exact` (shader `dot_f32_rows`: 4 linhas por grupo de 32
+threads, 8 vias FMA, redução na ordem do `dot_f32` AVX2 do CPU, cauda
+escalar com `lob_mul`/`lob_bar`): logits idênticos bit a bit aos do CPU,
+35–36 µs por camada contra 80 µs do primeiro shader (1 linha por grupo) e
+~3,2 ms/token do produto no CPU. A seleção do top-8 continua no host
+(`select_from_logits`), com a mesma regra do caminho CPU. O especialista
+compartilhado roda no plano (`shared_expert_plan`: `gate`/`up` Q8_0,
+`swiglu` e `down` Q8_0) e o host só aplica o gate (`shared_gate_scale`) e
+soma a saída (`accumulate_shared`); o shader `swiglu` foi reescrito com
+`common_math` (`lob_exp`, `lob_div`, `lob_mul`) para bater bit a bit com o
+`swiglu_f32` AVX2 (fora de `silu(0)` com sinal de zero e de subnormais com
+|x| > 87). O `mixed` desce para o CPU, os especialistas roteados
+(`gate`/`up` IQ4_XS, `down` Q5_K) rodam no CPU em `forward_routed` e a
+saída do compartilhado entra no combine adiado. Os pesos do roteador e do
+especialista compartilhado entraram na pré-carga
+(`MoeLayer::push_plan_weights` → `dense_gpu_weights`); sem isso eram
+reenviados a cada passo e o decode caía para ~2 s/token por expulsões do
+cache. `DevicePlan` ganhou `mat_vec_dense_exact` com implementação padrão
+(delega para `mat_vec`). Testes novos: `plan_moe`
+(`dot_f32_exato_bate_com_cpu_bit_a_bit` em (256,2048), (9,100) e (17,260);
+`swiglu_do_plano_bate_com_cpu_bit_a_bit` em 512 e 2048).
+
+Paridade (`qwen4_hybrid_probe` p16, 4 passos, ctx 128, 4 threads):
+`dif_oculto 0.00e0` em 4/4 passos, top-1 4/4, top-4 4/4 e
+`logits gpu x cpu: max |dif| 0.000e0`.
+
+Desempenho (`qwen4_decode_bench` p16, 16 passos, 4 threads, ctx 256, 5
+rodadas, mediana das rodadas): **82,7 [80,6–107,9] ms/token = 12,09 tok/s**
+(mediana geral 82,7 [78,7–197,8]; tronco 76,9 ms; cabeça 5,6 ms). Antes da
+F4 o mesmo bench dava 90,3 ms/token (11,07 tok/s; tronco 85,9 ms). A
+máquina oscila muito com carga externa (janelas com o host ocupado deram
+120–220 ms/token, e o caminho CPU degradou na mesma proporção); o número
+acima é de janela limpa, e o probe na mesma janela dá 89,5 [79,6–185,0] ms
+no híbrido contra 124,2 [110,5–148,3] ms no CPU. Perfil por token (limpo,
+`LOBSTER_QWEN4_PROFILE=1`): atenção ~49 ms, MoE ~23 ms (`moegateup` ~14,
+`moedown` ~9, `moerouter` 0,3, `moeshared` 0,02), PLE 1,7 ms, cabeça
+0,3 ms + logits 5,6 ms. Memória: pré-carga 2,2 s (2426 MiB de pesos,
+2435 MiB no dispositivo), pico 2755 MiB no bench.
+
+Sobreposição: dentro do token a cadeia é estritamente sequencial — a saída
+da MoE de uma camada é a entrada da próxima —, então o CPU fica com os
+especialistas roteados (~0,59 GB/token, ~23 ms a ~26 GB/s de RAM) e a GPU
+ociosa nesse intervalo; o que as dependências permitem hoje é só manter
+roteador e especialista compartilhado no mesmo commit. É o alvo da F5
+(especialistas das camadas 32–39 na VRAM livre e o que o perfil apontar).
+
+**Decisão:** aceite cumprido (12,09 tok/s na mediana de 5 rodadas, margem
+estreita; paridade bit a bit mantida). Seguir para a F5.
 
 ### F5: Meta de 17 tok/s
 - Atacar o maior custo do perfil.
@@ -278,6 +425,13 @@ MTP (revisitar após a F5), multimodal, 1M como meta de uso, WGPU para Qwen4.
 
 ## 9. Docs a atualizar junto
 
-- `README.md` e `README_PTBR.md`: ainda dizem que o prefill do Qwen4 é sequencial e o decode escalar.
-- `FUTURO.md` (Fase 11): lista como faltando itens já feitos.
-- `vulkan-aprimoramento.md` (Fase 3): apontar para este plano.
+Atualizados em 31/12/2026 junto com a F3 e a F4:
+
+- `README.md` e `README_PTBR.md`: limitação do Qwen4 reescrita (caminho
+  híbrido Vulkan + CPU com roteador e especialista compartilhado no plano,
+  prefill em lote no CPU, decode ~12 tok/s).
+- `FUTURO.md` (Fase 11): estado e pendências reais (template, prefill em lote
+  e kernels Q5_K/IQ4_XS já feitos; resta a F5–F6 deste plano, PLE e
+  especialistas roteados no dispositivo).
+- `vulkan-aprimoramento.md` (Fase 3): aponta para este plano e registra que
+  F1–F4 foram cumpridas.

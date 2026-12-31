@@ -12,18 +12,15 @@ use super::hsum_ps;
 /// Requer AVX2/FMA.
 #[target_feature(enable = "avx2,fma")]
 unsafe fn lob_div_ps(a: __m256, b: __m256) -> __m256 {
-    // SAFETY: AVX2/FMA garantidos pelo atributo da função.
-    unsafe {
-        let one = _mm256_set1_ps(1.0);
-        let y0 = _mm256_div_ps(one, b);
-        let r0 = _mm256_fnmadd_ps(y0, b, one);
-        let y1 = _mm256_fmadd_ps(r0, y0, y0);
-        let r1 = _mm256_fnmadd_ps(y1, b, one);
-        let y = _mm256_fmadd_ps(r1, y1, y1);
-        let q0 = _mm256_mul_ps(a, y);
-        let r = _mm256_fnmadd_ps(q0, b, a);
-        _mm256_fmadd_ps(r, y, q0)
-    }
+    let one = _mm256_set1_ps(1.0);
+    let y0 = _mm256_div_ps(one, b);
+    let r0 = _mm256_fnmadd_ps(y0, b, one);
+    let y1 = _mm256_fmadd_ps(r0, y0, y0);
+    let r1 = _mm256_fnmadd_ps(y1, b, one);
+    let y = _mm256_fmadd_ps(r1, y1, y1);
+    let q0 = _mm256_mul_ps(a, y);
+    let r = _mm256_fnmadd_ps(q0, b, a);
+    _mm256_fmadd_ps(r, y, q0)
 }
 
 /// Conv causal depthwise (kernel 4) + SiLU em AVX2/FMA.
@@ -148,10 +145,7 @@ pub(in crate::qwen4) unsafe fn gated_norm_heads(
             index += 8;
         }
         // SAFETY: AVX2/FMA garantidos pelo atributo da função.
-        let mean = super::super::math::lob_div(
-            unsafe { hsum_ps(acc) },
-            head_dim as f32,
-        );
+        let mean = super::super::math::lob_div(unsafe { hsum_ps(acc) }, head_dim as f32);
         let scale_v = _mm256_set1_ps(super::super::math::lob_inv_sqrt(mean + epsilon));
         let mut index = 0usize;
         while index + 8 <= head_dim {

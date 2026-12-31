@@ -16,11 +16,25 @@ use super::qsa_cache::QsaCache;
 
 mod attention;
 mod batch;
+mod imrope;
 mod indexer;
 mod load;
 
 use indexer::Indexer;
 pub(crate) use indexer::IndexerWeights;
+
+/// Gera a tabela de fatores IMRoPE `[cos[0..half], sin[0..half]]` para o
+/// kernel tabular parcial do plano Vulkan.
+///
+/// Erros: `rope_dim` ímpar/zero, `theta` inválido ou seções que excedem `usize`.
+pub(crate) fn imrope_table(
+    rope_dim: usize,
+    sections: [usize; 4],
+    positions: [usize; 4],
+    theta: f32,
+) -> Result<Vec<f32>, ModelError> {
+    imrope::table(rope_dim, sections, positions, theta)
+}
 
 /// Camada de atenção completa (QSA) de um bloco do tronco Qwen4.
 pub struct QsaLayer {
@@ -39,6 +53,9 @@ pub struct QsaLayer {
     pub(super) output: Tensor,
     pub(super) q_norm: Vec<f32>,
     pub(super) k_norm: Vec<f32>,
+    /// As mesmas gamas como tensores F32 `[head_dim]` para o plano Vulkan.
+    pub(super) q_norm_tensor: Tensor,
+    pub(super) k_norm_tensor: Tensor,
     pub(super) indexer: Indexer,
 }
 
@@ -90,6 +107,15 @@ impl QsaLayer {
         out.push(&self.v);
         out.push(&self.output);
         self.indexer.push_linear_weights(out);
+    }
+
+    /// Acrescenta os pesos que o plano Vulkan resolve nesta camada: as
+    /// projeções lineares e as gamas das normas de Q e K.
+    pub(crate) fn push_plan_weights<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
+        self.push_linear_weights(out);
+        out.push(&self.q_norm_tensor);
+        out.push(&self.k_norm_tensor);
+        self.indexer.push_plan_weights(out);
     }
 
     /// Executa um token na camada QSA com seleção do indexador.

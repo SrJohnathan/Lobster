@@ -223,10 +223,15 @@ impl Runtime {
         // (caminho híbrido); o tronco (PLE, HC, MoE, QSA) fica no CPU, que usa
         // `threads`.
         let mut cpu_trunk = None;
+        let mut kv_default = KvCacheDtype::F32;
         if backend == BackendKind::Vulkan && matches!(model, Model::Qwen4(_)) {
             let cpu = create_backend(BackendKind::Cpu, threads, None)?;
             model.preload_hybrid(cpu.as_ref(), selected.as_ref())?;
             cpu_trunk = Some(cpu);
+            // As camadas QSA do Qwen4 híbrido mantêm K/V em q4_0 no
+            // dispositivo (e o mesmo formato no host, para o prefill em lote);
+            // o padrão F32 cai no caminho F1 só-CPU.
+            kv_default = KvCacheDtype::Q4_0;
         } else {
             model.preload(selected.as_ref())?;
         }
@@ -247,8 +252,8 @@ impl Runtime {
             vision_backend: VisionBackend::Auto,
             vision_gpu: None,
             batch_logical: None,
-            kv_keys_dtype: KvCacheDtype::F32,
-            kv_values_dtype: KvCacheDtype::F32,
+            kv_keys_dtype: kv_default,
+            kv_values_dtype: kv_default,
         })
     }
 
@@ -365,7 +370,8 @@ impl Runtime {
     /// Cria uma sessão vazia com KV cache de capacidade `capacity`.
     ///
     /// O cache usa os tipos definidos por
-    /// [`set_kv_cache_dtypes`](Self::set_kv_cache_dtypes) (F32 por padrão).
+    /// [`set_kv_cache_dtypes`](Self::set_kv_cache_dtypes) (F32 por padrão;
+    /// q4_0 no Qwen4 híbrido com Vulkan).
     ///
     /// # Errors
     ///

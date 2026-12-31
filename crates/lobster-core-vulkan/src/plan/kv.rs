@@ -3,17 +3,18 @@
 use std::collections::HashMap;
 
 use lobster_core_backend::{BackendError, DeviceTensorId};
-use lobster_core_tensor::{Shape, Tensor};
+use lobster_core_tensor::{DType, Shape, Tensor};
 
 use crate::device::Context;
 use crate::host::dense_to_f32_bytes;
 use crate::memory::exec_error;
 use crate::plan::{
-    DeviceKvCache, DeviceKvLayer, PendingUpload, VulkanPlan, push_persistent_tensor, shape_len,
+    DeviceKvCache, DeviceKvLayer, PendingUpload, VulkanPlan, push_persistent_tensor,
+    push_persistent_tensor_with_dtype, shape_len,
 };
 
-/// Limite de bytes mantidos nos caches K/V persistentes (512 MiB).
-const KV_CACHE_BUDGET_BYTES: u64 = 512 << 20;
+/// Limite de bytes mantidos nos caches K/V persistentes (1 GiB).
+const KV_CACHE_BUDGET_BYTES: u64 = 1 << 30;
 
 /// Obtém ou cria os buffers persistentes de K/V de uma camada do cache.
 pub(super) fn attach_kv_cache(
@@ -70,11 +71,14 @@ pub(super) fn attach_kv_cache(
                 layer.values.buffer,
                 layer.values.size,
                 layer.dims.clone(),
+                layer.dtype,
             )
         });
     let (keys_buffer, keys_size, values_buffer, values_size) =
-        if let Some((keys_buffer, keys_size, values_buffer, values_size, stored_dims)) = existing {
-            if stored_dims != dims {
+        if let Some((keys_buffer, keys_size, values_buffer, values_size, stored_dims, dtype)) =
+            existing
+        {
+            if stored_dims != dims || dtype != DType::F32 {
                 return Err(BackendError::ShapeMismatch {
                     op: OP,
                     detail: format!(
@@ -144,6 +148,7 @@ pub(super) fn attach_kv_cache(
                         keys: keys_alloc,
                         values: values_alloc,
                         dims: dims.clone(),
+                        dtype: DType::F32,
                     },
                 );
             }
@@ -157,6 +162,188 @@ pub(super) fn attach_kv_cache(
     let shape = Shape::new(dims);
     let keys_id = push_persistent_tensor(plan, keys_buffer, keys_size, shape.clone(), len, OP)?;
     let values_id = push_persistent_tensor(plan, values_buffer, values_size, shape, len, OP)?;
+    Ok((keys_id, values_id))
+}
+
+/// Obtém ou cria buffers persistentes que mantêm K/V em blocos q4_0.
+pub(super) fn attach_kv_cache_q4_0(
+    plan: &mut VulkanPlan<'_>,
+    cache_id: u64,
+    layer: usize,
+    keys: &Tensor,
+    values: &Tensor,
+    valid_positions: usize,
+) -> Result<(DeviceTensorId, DeviceTensorId), BackendError> {
+    const OP: &str = "device_plan.attach_kv_cache_q4_0";
+    if keys.dtype() != DType::Q4_0 || values.dtype() != DType::Q4_0 {
+        return Err(BackendError::UnsupportedDType {
+            op: OP,
+            dtype: if keys.dtype() != DType::Q4_0 {
+                keys.dtype()
+            } else {
+                values.dtype()
+            },
+        });
+    }
+    let dims = keys.shape().dims().to_vec();
+    if dims.len() != 3 || values.shape().dims() != dims {
+        return Err(BackendError::ShapeMismatch {
+            op: OP,
+            detail: format!(
+                "cache K/V q4_0 precisa de forma 3D igual, obtido {:?} e {:?}",
+                keys.shape().dims(),
+                values.shape().dims()
+            ),
+        });
+    }
+    if dims.contains(&0) || dims[2] % 32 != 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "shape",
+        });
+    }
+    if valid_positions > dims[1] {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "valid_positions",
+        });
+    }
+    let keys_data = keys.as_bytes().ok_or(BackendError::UnsupportedDType {
+        op: OP,
+        dtype: keys.dtype(),
+    })?;
+    let values_data = values.as_bytes().ok_or(BackendError::UnsupportedDType {
+        op: OP,
+        dtype: values.dtype(),
+    })?;
+    if keys_data.len() != values_data.len() {
+        return Err(BackendError::ShapeMismatch {
+            op: OP,
+            detail: "tamanhos compactados de K e V diferem".to_owned(),
+        });
+    }
+    let len = shape_len(keys.shape(), OP)?;
+    let keys_size = u64::try_from(keys_data.len())
+        .map_err(|_| exec_error(OP, "tamanho do KV excede u64".to_owned()))?;
+    let values_size = u64::try_from(values_data.len())
+        .map_err(|_| exec_error(OP, "tamanho do KV excede u64".to_owned()))?;
+    let clock = plan.context.device_kv_clock.saturating_add(1).max(1);
+    plan.context.device_kv_clock = clock;
+    let existing = plan
+        .context
+        .device_kv_caches
+        .get(&cache_id)
+        .and_then(|cache| cache.layers.get(&layer))
+        .map(|stored| {
+            (
+                stored.keys.buffer,
+                stored.keys.size,
+                stored.values.buffer,
+                stored.values.size,
+                stored.dims.clone(),
+                stored.dtype,
+            )
+        });
+    let (keys_buffer, stored_keys_size, values_buffer, stored_values_size) = if let Some((
+        keys_buffer,
+        stored_keys_size,
+        values_buffer,
+        stored_values_size,
+        stored_dims,
+        dtype,
+    )) = existing
+    {
+        if stored_dims != dims || dtype != DType::Q4_0 {
+            return Err(BackendError::ShapeMismatch {
+                op: OP,
+                detail: "cache persistente existente tem forma ou dtype incompatível".to_owned(),
+            });
+        }
+        if let Some(cache) = plan.context.device_kv_caches.get_mut(&cache_id) {
+            cache.last_use = clock;
+        }
+        (
+            keys_buffer,
+            stored_keys_size,
+            values_buffer,
+            stored_values_size,
+        )
+    } else {
+        let keys_alloc = plan.context.allocate_persistent(OP, keys_size)?;
+        let values_alloc = match plan.context.allocate_persistent(OP, values_size) {
+            Ok(alloc) => alloc,
+            Err(err) => {
+                plan.context.release_alloc(keys_alloc);
+                return Err(err);
+            }
+        };
+        if valid_positions > 0 {
+            plan.uploads.push(PendingUpload {
+                target: keys_alloc.buffer,
+                size: keys_size,
+                target_offset: 0,
+                data: keys_data.to_vec(),
+            });
+            plan.uploads.push(PendingUpload {
+                target: values_alloc.buffer,
+                size: values_size,
+                target_offset: 0,
+                data: values_data.to_vec(),
+            });
+        }
+        let layer_bytes = keys_alloc.size.saturating_add(values_alloc.size);
+        let handles = (
+            keys_alloc.buffer,
+            keys_alloc.size,
+            values_alloc.buffer,
+            values_alloc.size,
+        );
+        let cache = plan
+            .context
+            .device_kv_caches
+            .entry(cache_id)
+            .or_insert_with(|| DeviceKvCache {
+                layers: HashMap::new(),
+                bytes: 0,
+                last_use: clock,
+            });
+        cache.last_use = clock;
+        cache.bytes = cache.bytes.saturating_add(layer_bytes);
+        cache.layers.insert(
+            layer,
+            DeviceKvLayer {
+                keys: keys_alloc,
+                values: values_alloc,
+                dims: dims.clone(),
+                dtype: DType::Q4_0,
+            },
+        );
+        plan.context.device_kv_cache_bytes = plan
+            .context
+            .device_kv_cache_bytes
+            .saturating_add(layer_bytes);
+        plan.context.evict_kv_caches(cache_id);
+        handles
+    };
+    let shape = Shape::new(dims);
+    let keys_id = push_persistent_tensor_with_dtype(
+        plan,
+        keys_buffer,
+        stored_keys_size,
+        shape.clone(),
+        len,
+        DType::Q4_0,
+        OP,
+    )?;
+    let values_id = push_persistent_tensor_with_dtype(
+        plan,
+        values_buffer,
+        stored_values_size,
+        shape,
+        len,
+        DType::Q4_0,
+        OP,
+    )?;
     Ok((keys_id, values_id))
 }
 

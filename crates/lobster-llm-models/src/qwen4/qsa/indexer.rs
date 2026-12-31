@@ -34,6 +34,9 @@ pub(crate) struct Indexer {
     k_proj: Tensor,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
+    /// As gamas das normas do indexador como tensores F32 `[dim]` para o plano.
+    q_norm_tensor: Tensor,
+    k_norm_tensor: Tensor,
 }
 
 impl Indexer {
@@ -42,6 +45,59 @@ impl Indexer {
     pub(crate) fn push_linear_weights<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
         out.push(&self.q_proj);
         out.push(&self.k_proj);
+    }
+
+    /// Acrescenta os pesos que o plano Vulkan resolve no indexador: as
+    /// projeções e as gamas das normas de consulta e de chave.
+    pub(crate) fn push_plan_weights<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
+        self.push_linear_weights(out);
+        out.push(&self.q_norm_tensor);
+        out.push(&self.k_norm_tensor);
+    }
+
+    /// Quantidade de cabeças da consulta do indexador.
+    pub(crate) fn n_heads(&self) -> usize {
+        self.n_heads
+    }
+
+    /// Quantidade máxima de blocos completos atendidos (`top_k / compress_ratio`).
+    pub(crate) fn top_blocks(&self) -> usize {
+        self.top_blocks
+    }
+
+    /// Dimensão rotacionada pelo RoPE no indexador.
+    pub(crate) fn rope_dim(&self) -> usize {
+        self.rope_dim
+    }
+
+    /// Base do RoPE do indexador.
+    pub(crate) fn theta(&self) -> f32 {
+        self.theta
+    }
+
+    /// Epsilon das normas do indexador.
+    pub(crate) fn rms_epsilon(&self) -> f32 {
+        self.rms_epsilon
+    }
+
+    /// Projeção das consultas `[n_heads * dim, n_embd]`.
+    pub(crate) fn q_proj(&self) -> &Tensor {
+        &self.q_proj
+    }
+
+    /// Projeção das chaves `[dim, n_embd]`.
+    pub(crate) fn k_proj(&self) -> &Tensor {
+        &self.k_proj
+    }
+
+    /// Gama da norma das consultas `[dim]` como tensor F32.
+    pub(crate) fn q_norm_tensor(&self) -> &Tensor {
+        &self.q_norm_tensor
+    }
+
+    /// Gama da norma das chaves `[dim]` como tensor F32.
+    pub(crate) fn k_norm_tensor(&self) -> &Tensor {
+        &self.k_norm_tensor
     }
 }
 
@@ -102,6 +158,8 @@ impl Indexer {
         {
             return Err(ModelError::InvalidConfig("pesos do indexador inválidos"));
         }
+        let q_norm_tensor = Tensor::from_f32(Shape::new(vec![dim]), weights.q_norm.clone())?;
+        let k_norm_tensor = Tensor::from_f32(Shape::new(vec![dim]), weights.k_norm.clone())?;
         Ok(Self {
             n_heads,
             dim,
@@ -114,16 +172,18 @@ impl Indexer {
             k_proj: weights.k_proj,
             q_norm: weights.q_norm,
             k_norm: weights.k_norm,
+            q_norm_tensor,
+            k_norm_tensor,
         })
     }
 
     /// Dimensão das chaves (`indexer.key_length`).
-    pub(super) fn dim(&self) -> usize {
+    pub(crate) fn dim(&self) -> usize {
         self.dim
     }
 
     /// Tamanho do bloco de compressão (`compress_ratio`).
-    pub(super) fn kpool(&self) -> usize {
+    pub(crate) fn kpool(&self) -> usize {
         self.kpool
     }
 

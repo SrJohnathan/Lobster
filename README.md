@@ -244,8 +244,11 @@ Measurements and details are in [docs/q8-llama-gap.md](docs/q8-llama-gap.md),
 ## Limitations
 
 - The project is alpha; APIs and file layouts may change.
-- Qwen4 is experimental: prefill is sequential and decode is scalar, so speed
-  is below llama.cpp.
+- Qwen4 is experimental: the CPU path uses chunked batch prefill and
+  vectorized decode, and with Vulkan it runs the hybrid plan (delta net, HC,
+  QSA, KV q4_0, MoE router and shared expert, and head on the GPU; routed
+  experts and PLE on the CPU). Decode is ~12 tok/s; the 17 tok/s target of
+  [docs/qwen4-moe.md](docs/qwen4-moe.md) is still pending.
 - Gemma 4 support covers the dense E2B text and image path; audio, MoE and
   other Gemma 4 variants are not implemented.
 - GPU paths depend on available Vulkan/WGPU devices and drivers; CPU is always

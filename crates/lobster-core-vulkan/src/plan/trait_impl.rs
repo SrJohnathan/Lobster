@@ -4,7 +4,7 @@ use lobster_core_backend::{BackendError, DevicePlan, DeviceTensorId, RopeParams}
 use lobster_core_tensor::{DType, Shape, Tensor};
 
 use crate::plan::{
-    VulkanPlan, attention, delta, elementwise, epilogue, group, hc, kv, product, record, rope,
+    VulkanPlan, attention, delta, elementwise, epilogue, group, hc, kv, product, qsa, record, rope,
     tensor,
 };
 
@@ -45,6 +45,17 @@ impl DevicePlan for VulkanPlan<'_> {
         kv::attach_kv_cache(self, cache_id, layer, keys, values, valid_positions)
     }
 
+    fn attach_kv_cache_q4_0(
+        &mut self,
+        cache_id: u64,
+        layer: usize,
+        keys: &Tensor,
+        values: &Tensor,
+        valid_positions: usize,
+    ) -> Result<(DeviceTensorId, DeviceTensorId), BackendError> {
+        kv::attach_kv_cache_q4_0(self, cache_id, layer, keys, values, valid_positions)
+    }
+
     fn embedding(
         &mut self,
         table: &Tensor,
@@ -70,6 +81,15 @@ impl DevicePlan for VulkanPlan<'_> {
         output: DeviceTensorId,
     ) -> Result<(), BackendError> {
         product::mat_vec(self, weight, input, output)
+    }
+
+    fn mat_vec_dense_exact(
+        &mut self,
+        weight: &Tensor,
+        input: DeviceTensorId,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        product::mat_vec_dense_exact(self, weight, input, output)
     }
 
     fn mat_mul(
@@ -482,5 +502,133 @@ impl DevicePlan for VulkanPlan<'_> {
         upload: bool,
     ) -> Result<(DeviceTensorId, DeviceTensorId), BackendError> {
         delta::attach_delta_state(self, cache_id, layer, history, state, upload)
+    }
+
+    fn rms_norm_heads(
+        &mut self,
+        input: DeviceTensorId,
+        weight: &Tensor,
+        head_dim: usize,
+        epsilon: f32,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        qsa::rms_norm_heads(self, input, weight, head_dim, epsilon, output)
+    }
+
+    fn rope_table_partial(
+        &mut self,
+        input: DeviceTensorId,
+        table: DeviceTensorId,
+        rope_dim: usize,
+    ) -> Result<(), BackendError> {
+        qsa::rope_table_partial(self, input, table, rope_dim)
+    }
+
+    fn kv_write_q4_0(
+        &mut self,
+        keys: DeviceTensorId,
+        values: DeviceTensorId,
+        k: DeviceTensorId,
+        v: DeviceTensorId,
+        n_kv: usize,
+        head_dim: usize,
+        capacity: usize,
+        position: usize,
+    ) -> Result<(), BackendError> {
+        qsa::kv_write_q4_0(self, keys, values, k, v, n_kv, head_dim, capacity, position)
+    }
+
+    fn sigmoid_mul(
+        &mut self,
+        input: DeviceTensorId,
+        gate: DeviceTensorId,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        qsa::sigmoid_mul(self, input, gate, output)
+    }
+
+    fn indexer_score(
+        &mut self,
+        query: DeviceTensorId,
+        pooled: DeviceTensorId,
+        n_heads: usize,
+        dim: usize,
+        blocks: usize,
+        scale: f32,
+        scores: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        qsa::indexer_score(self, query, pooled, n_heads, dim, blocks, scale, scores)
+    }
+
+    fn indexer_pool(
+        &mut self,
+        raw: DeviceTensorId,
+        weight: &Tensor,
+        table: DeviceTensorId,
+        pooled: DeviceTensorId,
+        dim: usize,
+        kpool: usize,
+        first: usize,
+        block: usize,
+        rope_dim: usize,
+        epsilon: f32,
+    ) -> Result<(), BackendError> {
+        qsa::indexer_pool(
+            self, raw, weight, table, pooled, dim, kpool, first, block, rope_dim, epsilon,
+        )
+    }
+
+    fn attention_selected_q4_0(
+        &mut self,
+        query: DeviceTensorId,
+        keys: DeviceTensorId,
+        values: DeviceTensorId,
+        cells: DeviceTensorId,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        capacity: usize,
+        scale: f32,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        qsa::attention_selected_q4_0(
+            self, query, keys, values, cells, n_heads, n_kv, head_dim, capacity, scale, output,
+        )
+    }
+
+    fn attach_qsa_state(
+        &mut self,
+        cache_id: u64,
+        layer: usize,
+        keys: &Tensor,
+        values: &Tensor,
+        raw: &[f32],
+        pooled: &[f32],
+        index_dim: usize,
+        kpool: usize,
+        valid_positions: usize,
+        upload: bool,
+    ) -> Result<
+        (
+            DeviceTensorId,
+            DeviceTensorId,
+            DeviceTensorId,
+            DeviceTensorId,
+        ),
+        BackendError,
+    > {
+        qsa::attach_qsa_state(
+            self,
+            cache_id,
+            layer,
+            keys,
+            values,
+            raw,
+            pooled,
+            index_dim,
+            kpool,
+            valid_positions,
+            upload,
+        )
     }
 }

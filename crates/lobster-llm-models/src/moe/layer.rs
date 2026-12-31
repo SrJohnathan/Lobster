@@ -194,6 +194,85 @@ impl MoeLayer {
         }
     }
 
+    /// Escala do especialista compartilhado: `sigmoid(dot(input, gate_inp))`.
+    ///
+    /// Retorna `None` quando a camada não tem especialista compartilhado.
+    #[must_use]
+    pub fn shared_gate_scale(&self, input: &[f32]) -> Option<f32> {
+        let shared = self.shared.as_ref()?;
+        let gate_input: f32 = input.iter().zip(&shared.gate_inp).map(|(a, b)| a * b).sum();
+        Some(sigmoid(gate_input))
+    }
+
+    /// Soma `scale * down[i]` em `output` (contribuição do compartilhado).
+    ///
+    /// Mantém a mesma expressão do caminho CPU para que o resultado seja
+    /// idêntico bit a bit quando `down` vem do dispositivo.
+    pub fn accumulate_shared(&self, output: &mut [f32], down: &[f32], scale: f32) {
+        for (slot, value) in output.iter_mut().zip(down) {
+            *slot += scale * value;
+        }
+    }
+
+    /// Preenche `scratch.selected` a partir dos logits do roteador.
+    ///
+    /// Aplica o mesmo softmax, top-k e normalização de pesos do caminho CPU;
+    /// `logits` precisa ter `n_expert` valores (ex.: lidos do dispositivo).
+    pub fn select_from_logits(&self, logits: &[f32], scratch: &mut MoeScratch) {
+        self.apply_selection(
+            logits,
+            &mut scratch.probs,
+            &mut scratch.order,
+            &mut scratch.selected,
+        );
+    }
+
+    // Softmax, top-k e normalização dos pesos sobre logits já calculados.
+    fn apply_selection(
+        &self,
+        logits: &[f32],
+        probs: &mut Vec<f32>,
+        order: &mut Vec<usize>,
+        selected: &mut Vec<(usize, f32)>,
+    ) {
+        softmax_into(logits, probs);
+        select_top_k(probs, self.n_expert_used, order, selected);
+        finalize_weights(selected, self.weight_scale);
+    }
+
+    /// Executa apenas os especialistas roteados já selecionados em
+    /// `scratch.selected` (gate/up, SwiGLU, down e acúmulo ponderado).
+    ///
+    /// Zera `output` antes de acumular e não toca no roteador nem no
+    /// especialista compartilhado; o chamador deve preencher a seleção com
+    /// [`Self::select_from_logits`] e somar o compartilhado depois com
+    /// [`Self::accumulate_shared`]. Erros: dimensões, workspace ou backend
+    /// incompatíveis.
+    pub fn forward_routed(
+        &self,
+        backend: &dyn Backend,
+        input: &[f32],
+        output: &mut [f32],
+        scratch: &mut MoeScratch,
+    ) -> Result<(), ModelError> {
+        self.prepare(input, output, scratch)?;
+        self.routed(backend, output, scratch)
+    }
+
+    /// Acrescenta os pesos que o plano Vulkan usa no decode híbrido: roteador
+    /// (denso F32) e especialista compartilhado (`gate`, `up` e `down` Q8_0).
+    ///
+    /// As pilhas de especialistas roteados ficam de fora: cada token lê apenas
+    /// `n_expert_used` deles e o caminho híbrido os executa no CPU.
+    pub(crate) fn push_plan_weights<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
+        out.push(&self.router);
+        if let Some(shared) = &self.shared {
+            out.push(&shared.gate);
+            out.push(&shared.up);
+            out.push(&shared.down);
+        }
+    }
+
     /// Executa a camada MoE para um token.
     ///
     /// `input` e `output` têm `n_embd` valores F32; `scratch` precisa ser
@@ -206,6 +285,56 @@ impl MoeLayer {
         backend: &dyn Backend,
         input: &[f32],
         output: &mut [f32],
+        scratch: &mut MoeScratch,
+    ) -> Result<(), ModelError> {
+        self.prepare(input, output, scratch)?;
+        {
+            let _timer = Timer::start(Section::MoeRouter);
+            backend.mat_vec(&self.router, &scratch.x, &mut scratch.logits)?;
+            let logits = scratch
+                .logits
+                .as_f32()
+                .ok_or(ModelError::InvalidConfig("logits MoE devem ser F32"))?;
+            self.apply_selection(
+                logits,
+                &mut scratch.probs,
+                &mut scratch.order,
+                &mut scratch.selected,
+            );
+        }
+        self.routed(backend, output, scratch)?;
+        if let (Some(shared), Some(shared_scratch)) = (&self.shared, scratch.shared.as_mut()) {
+            let _timer = Timer::start(Section::MoeShared);
+            let mut products: [(&Tensor, &mut Tensor); 2] = [
+                (&shared.gate, &mut shared_scratch.gate),
+                (&shared.up, &mut shared_scratch.up),
+            ];
+            backend.mat_vec_group(&scratch.x, &mut products)?;
+            backend.swiglu(
+                &shared_scratch.gate,
+                &shared_scratch.up,
+                &mut shared_scratch.act,
+            )?;
+            backend.mat_vec(&shared.down, &shared_scratch.act, &mut shared_scratch.down)?;
+            let down = shared_scratch
+                .down
+                .as_f32()
+                .ok_or(ModelError::InvalidConfig("saída MoE deve ser F32"))?;
+            let scale = self
+                .shared_gate_scale(input)
+                .ok_or(ModelError::InvalidConfig(
+                    "especialista compartilhado ausente",
+                ))?;
+            self.accumulate_shared(output, down, scale);
+        }
+        Ok(())
+    }
+
+    /// Valida entrada/saída e copia `input` para o `x` do workspace.
+    fn prepare(
+        &self,
+        input: &[f32],
+        output: &[f32],
         scratch: &mut MoeScratch,
     ) -> Result<(), ModelError> {
         if input.len() != self.n_embd || output.len() != self.n_embd {
@@ -223,22 +352,16 @@ impl MoeLayer {
             .as_f32_mut()
             .ok_or(ModelError::InvalidConfig("entrada MoE deve ser F32"))?
             .copy_from_slice(input);
-        {
-            let _timer = Timer::start(Section::MoeRouter);
-            backend.mat_vec(&self.router, &scratch.x, &mut scratch.logits)?;
-            let logits = scratch
-                .logits
-                .as_f32()
-                .ok_or(ModelError::InvalidConfig("logits MoE devem ser F32"))?;
-            softmax_into(logits, &mut scratch.probs);
-            select_top_k(
-                &scratch.probs,
-                self.n_expert_used,
-                &mut scratch.order,
-                &mut scratch.selected,
-            );
-            finalize_weights(&mut scratch.selected, self.weight_scale);
-        }
+        Ok(())
+    }
+
+    /// Gate/up, SwiGLU e down dos especialistas roteados em `scratch.selected`.
+    fn routed(
+        &self,
+        backend: &dyn Backend,
+        output: &mut [f32],
+        scratch: &mut MoeScratch,
+    ) -> Result<(), ModelError> {
         let used = scratch.selected.len();
         // Gate e up de todos os especialistas escolhidos usam a mesma entrada:
         // um único `mat_vec_group` deixa o backend distribuir o trabalho, em
@@ -265,13 +388,6 @@ impl MoeLayer {
                 products.push((up_weight, up_out));
             }
             backend.mat_vec_group(&scratch.x, &mut products)?;
-            if let (Some(shared), Some(shared_scratch)) = (&self.shared, scratch.shared.as_mut()) {
-                let mut shared_products: [(&Tensor, &mut Tensor); 2] = [
-                    (&shared.gate, &mut shared_scratch.gate),
-                    (&shared.up, &mut shared_scratch.up),
-                ];
-                backend.mat_vec_group(&scratch.x, &mut shared_products)?;
-            }
         }
         output.fill(0.0);
         {
@@ -306,24 +422,6 @@ impl MoeLayer {
                 for (slot, value) in output.iter_mut().zip(down) {
                     *slot += weight * value;
                 }
-            }
-        }
-        if let (Some(shared), Some(shared_scratch)) = (&self.shared, scratch.shared.as_mut()) {
-            let _timer = Timer::start(Section::MoeShared);
-            let gate_input: f32 = input.iter().zip(&shared.gate_inp).map(|(a, b)| a * b).sum();
-            let scale = sigmoid(gate_input);
-            backend.swiglu(
-                &shared_scratch.gate,
-                &shared_scratch.up,
-                &mut shared_scratch.act,
-            )?;
-            backend.mat_vec(&shared.down, &shared_scratch.act, &mut shared_scratch.down)?;
-            let down = shared_scratch
-                .down
-                .as_f32()
-                .ok_or(ModelError::InvalidConfig("saída MoE deve ser F32"))?;
-            for (slot, value) in output.iter_mut().zip(down) {
-                *slot += scale * value;
             }
         }
         Ok(())

@@ -55,6 +55,9 @@ pub struct Qwen4Cache {
     /// Por camada: `true` quando o estado delta net do dispositivo é a cópia
     /// válida (o host está desatualizado); `false` quando o host manda.
     delta_device: Vec<bool>,
+    /// Por camada: `true` quando o estado QSA (KV q4_0 e indexador) do
+    /// dispositivo é a cópia válida; `false` quando o host manda.
+    qsa_device: Vec<bool>,
 }
 
 impl std::fmt::Debug for Qwen4Cache {
@@ -204,6 +207,7 @@ impl Qwen4Cache {
             ple_cache,
             device_id: NEXT_QWEN4_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             delta_device: vec![false; config.n_layers],
+            qsa_device: vec![false; config.n_layers],
         })
     }
 
@@ -327,6 +331,7 @@ impl Qwen4Cache {
         }
         self.len = len;
         self.delta_device.fill(false);
+        self.qsa_device.fill(false);
         Ok(())
     }
 
@@ -343,6 +348,7 @@ impl Qwen4Cache {
         }
         // O host zerado é a verdade; o próximo passo no dispositivo reenvia.
         self.delta_device.fill(false);
+        self.qsa_device.fill(false);
     }
 
     /// Avança uma posição após processar um token inteiro.
@@ -447,5 +453,33 @@ impl Qwen4Cache {
     /// Marca o host como cópia válida de todas as camadas delta net.
     pub(super) fn mark_delta_host_valid(&mut self) {
         self.delta_device.fill(false);
+    }
+
+    /// Indica se as cópias no host dos estados QSA estão atualizadas.
+    pub(super) fn qsa_host_valid(&self) -> bool {
+        !self.qsa_device.iter().any(|&on_device| on_device)
+    }
+
+    /// Indica se o estado QSA desta camada só existe no dispositivo.
+    pub(super) fn qsa_layer_on_device(&self, layer: usize) -> bool {
+        self.qsa_device.get(layer).copied().unwrap_or(false)
+    }
+
+    /// Marca o estado QSA desta camada como válido só no dispositivo.
+    pub(super) fn mark_qsa_layer_on_device(&mut self, layer: usize) {
+        if let Some(slot) = self.qsa_device.get_mut(layer) {
+            *slot = true;
+        }
+    }
+
+    /// Marca o host como cópia válida de todas as camadas QSA.
+    pub(super) fn mark_qsa_host_valid(&mut self) {
+        self.qsa_device.fill(false);
+    }
+
+    /// Indica se o host é a cópia válida de todo o estado recorrente (delta
+    /// net e QSA) — falso quando alguma camada só existe no dispositivo.
+    pub(super) fn device_state_host_valid(&self) -> bool {
+        self.delta_host_valid() && self.qsa_host_valid()
     }
 }

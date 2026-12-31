@@ -2,7 +2,9 @@
 //!
 //! Verifica o critério de paridade da seção 6 de `docs/qwen4-moe.md`: top-1
 //! igual em ≥ 90% das posições, conjunto de top-4 igual em 100% e toda troca
-//! de top-1 com margem menor que 1,0 logit.
+//! de top-1 com margem menor que 1,0 logit. Desde a F3 o cache usa KV q4_0 no
+//! host e no dispositivo (camadas QSA no plano); o teste de 128k confere que a
+//! memória do dispositivo cabe nos 8 GB.
 //!
 //! Requer `LOBSTER_QWEN4_SHARD1` e GPU Vulkan; execute com
 //! `LOBSTER_QWEN4_SHARD1=<shard1> cargo test -p lobster-llm-models --release --test qwen4_hybrid_real -- --ignored --nocapture`.
@@ -12,6 +14,7 @@ use std::path::PathBuf;
 use lobster_core_cpu::CpuBackend;
 use lobster_core_vulkan::VulkanBackend;
 use lobster_llm_gguf::GgufSet;
+use lobster_llm_models::KvCacheDtype;
 use lobster_llm_models::qwen4::{Qwen4Cache, Qwen4Model};
 
 // Caminho do primeiro shard indicado pela variável de ambiente.
@@ -60,8 +63,12 @@ fn hibrido_bate_com_cpu_no_qwen4_real() {
     let prompt: Vec<u32> = (0..4u32)
         .map(|i| (i * 7 + 1) % config.n_vocab as u32)
         .collect();
-    let mut cache_hib = Qwen4Cache::new(&config, 64).expect("cache híbrido");
-    let mut cache_cpu = Qwen4Cache::new(&config, 64).expect("cache CPU");
+    let mut cache_hib =
+        Qwen4Cache::new_with_dtypes(&config, 64, KvCacheDtype::Q4_0, KvCacheDtype::Q4_0)
+            .expect("cache híbrido");
+    let mut cache_cpu =
+        Qwen4Cache::new_with_dtypes(&config, 64, KvCacheDtype::Q4_0, KvCacheDtype::Q4_0)
+            .expect("cache CPU");
     let oculto_hib = model
         .forward_tokens_hybrid(&cpu, &gpu, &prompt, &mut cache_hib)
         .expect("prefill híbrido");
@@ -138,4 +145,52 @@ fn hibrido_bate_com_cpu_no_qwen4_real() {
             "troca de top-1 no passo {passo} com margem {margem}"
         );
     }
+}
+
+#[test]
+#[ignore = "requer os dois shards reais (LOBSTER_QWEN4_SHARD1) e a GPU Vulkan"]
+fn contexto_de_128k_cabe_no_dispositivo() {
+    let set = GgufSet::open(shard1_path()).expect("abrir os shards");
+    let model = Qwen4Model::from_gguf(&set).expect("carregar o modelo");
+    let config = model.config().clone();
+    let n_embd = config.n_embd;
+    let cpu = CpuBackend::with_threads(4).expect("backend CPU");
+    let gpu = VulkanBackend::new().expect("backend Vulkan");
+    model.preload_hybrid(&cpu, &gpu).expect("pré-carga híbrida");
+
+    let capacity = 131_072usize;
+    let mut cache =
+        Qwen4Cache::new_with_dtypes(&config, capacity, KvCacheDtype::Q4_0, KvCacheDtype::Q4_0)
+            .expect("cache q4_0 de 128k");
+    // Dois tokens de prefill no CPU e um passo de decode no plano: o passo
+    // aloca o estado QSA persistente das 10 camadas na capacidade de 128k.
+    let prompt = [1u32, 2];
+    let oculto = model
+        .forward_tokens_hybrid(&cpu, &gpu, &prompt, &mut cache)
+        .expect("prefill curto");
+    let logits = model
+        .logits(&cpu, ultimo_oculto(&oculto, n_embd))
+        .expect("logits");
+    let token = argmax(&logits) as u32;
+    model
+        .forward_tokens_hybrid(&cpu, &gpu, &[token], &mut cache)
+        .expect("decode no plano");
+    let metrics = gpu.metrics();
+    println!(
+        "128k: dispositivo {:.0} MiB | pico {:.0} MiB | pesos {:.0} MiB | buffers {} | despachos {}",
+        metrics.device_memory_bytes as f64 / 1048576.0,
+        metrics.peak_device_memory_bytes as f64 / 1048576.0,
+        metrics.weight_cache_bytes as f64 / 1048576.0,
+        metrics.buffers_allocated,
+        metrics.dispatches,
+    );
+    assert_eq!(cache.len(), prompt.len() + 1);
+    // Critério da F3: o pico de memória do dispositivo (pesos residentes,
+    // estado QSA de 128k e buffers de trabalho) cabe nos 8 GB da placa.
+    let oito_gib = 8u64 * 1024 * 1024 * 1024;
+    assert!(
+        metrics.peak_device_memory_bytes < oito_gib,
+        "pico de memória do dispositivo {:.0} MiB excede 8 GiB",
+        metrics.peak_device_memory_bytes as f64 / 1048576.0
+    );
 }

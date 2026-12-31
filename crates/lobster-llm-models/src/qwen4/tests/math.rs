@@ -85,3 +85,25 @@ fn imrope_escolhe_eixo_por_secao() {
         assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
     }
 }
+
+#[test]
+fn lob_div_e_lob_recip_reproduzem_o_ieee() {
+    use crate::qwen4::math::{lob_div, lob_recip};
+    let mut estado = 0x243f_6a88_85a3_08d3u64;
+    let mut rand = move || {
+        estado = estado
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (estado >> 40) as f32 / (1u64 << 24) as f32
+    };
+    for _ in 0..200_000 {
+        let a = rand() * 10.0;
+        let x = rand() * 100.0 + 1e-6;
+        assert_eq!(
+            lob_div(a, 127.0).to_bits(),
+            (a / 127.0).to_bits(),
+            "div {a}"
+        );
+        assert_eq!(lob_recip(x).to_bits(), (1.0 / x).to_bits(), "recip {x}");
+    }
+}

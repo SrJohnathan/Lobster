@@ -109,10 +109,7 @@ pub(super) fn lob_inv_sqrt(a: f32) -> f32 {
 /// `input`, `weight` e `out` têm o mesmo comprimento; a média dos quadrados é
 /// calculada em `f32` na ordem linear, como na referência escalar.
 pub(super) fn rms_norm_into(input: &[f32], weight: &[f32], epsilon: f32, out: &mut [f32]) {
-    let mean = lob_div(
-        input.iter().map(|v| v * v).sum::<f32>(),
-        input.len() as f32,
-    );
+    let mean = lob_div(input.iter().map(|v| v * v).sum::<f32>(), input.len() as f32);
     let scale = lob_inv_sqrt(mean + epsilon);
     for ((slot, &value), &gamma) in out.iter_mut().zip(input).zip(weight) {
         *slot = value * scale * gamma;
@@ -169,10 +166,7 @@ pub(super) fn rms_norm_heads_in_place(
     epsilon: f32,
 ) {
     for head in values.chunks_exact_mut(head_dim) {
-        let mean = lob_div(
-            head.iter().map(|v| v * v).sum::<f32>(),
-            head_dim as f32,
-        );
+        let mean = lob_div(head.iter().map(|v| v * v).sum::<f32>(), head_dim as f32);
         let scale = lob_inv_sqrt(mean + epsilon);
         for (slot, &gamma) in head.iter_mut().zip(weight) {
             *slot = *slot * scale * gamma;
@@ -181,6 +175,10 @@ pub(super) fn rms_norm_heads_in_place(
 }
 
 /// Softmax estável no lugar (subtrai o máximo antes de exponenciar).
+///
+/// Usa o `exp` determinístico e o `lob_recip` (os mesmos de
+/// `attention_selected_q4_0.wgsl`), para a atenção QSA do plano Vulkan bater
+/// bit a bit com a do CPU.
 pub(super) fn softmax_in_place(values: &mut [f32]) {
     if values.is_empty() {
         return;
@@ -188,10 +186,10 @@ pub(super) fn softmax_in_place(values: &mut [f32]) {
     let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f32;
     for value in values.iter_mut() {
-        *value = (*value - max).exp();
+        *value = exp(*value - max);
         sum += *value;
     }
-    let inv = 1.0 / sum;
+    let inv = lob_recip(sum);
     for value in values.iter_mut() {
         *value *= inv;
     }

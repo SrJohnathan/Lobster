@@ -215,13 +215,13 @@ impl Qwen4Model {
                 }
                 cache.advance()?;
             } else {
-                // O lote roda no CPU e lê o estado delta net do host; se o
+                // O lote roda no CPU e lê o estado recorrente do host; se o
                 // último passo foi no plano, traz o estado do dispositivo.
                 if let Some(gpu) = gpu {
-                    super::device_forward::pull_delta_state(self, gpu, cache)?;
-                } else if !cache.delta_host_valid() {
+                    super::device_forward::pull_device_state(self, gpu, cache)?;
+                } else if !cache.device_state_host_valid() {
                     return Err(ModelError::InvalidConfig(
-                        "estado delta net só existe no dispositivo; use o caminho híbrido",
+                        "estado recorrente só existe no dispositivo; use o caminho híbrido",
                     ));
                 }
                 let out = self.step_batch(backend, part, cache, collect_h_nextn)?;
@@ -305,10 +305,10 @@ impl Qwen4Model {
                 return Ok(());
             }
             // Caminho F1: a atenção delta net roda no CPU e lê o host.
-            super::device_forward::pull_delta_state(self, gpu, cache)?;
-        } else if !cache.delta_host_valid() {
+            super::device_forward::pull_device_state(self, gpu, cache)?;
+        } else if !cache.device_state_host_valid() {
             return Err(ModelError::InvalidConfig(
-                "estado delta net só existe no dispositivo; use o caminho híbrido",
+                "estado recorrente só existe no dispositivo; use o caminho híbrido",
             ));
         }
         let _embed = Timer::start(Section::Embed);

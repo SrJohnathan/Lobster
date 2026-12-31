@@ -90,6 +90,7 @@ pub(super) fn product(
     params[0] = cols_u32;
     params[1] = batch_u32;
     params[2] = chunks_u32;
+    params[3] = 127.0f32.to_bits();
     plan.push_dispatch(
         op,
         ShaderKind::QuantizeQ8_0,
