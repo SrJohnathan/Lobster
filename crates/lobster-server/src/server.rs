@@ -18,6 +18,7 @@ use serde_json::json;
 use crate::api;
 use crate::http;
 use crate::params;
+use crate::prefix::PrefixCache;
 
 /// Configuração do servidor HTTP.
 #[derive(Debug, Clone)]
@@ -146,6 +147,8 @@ pub(crate) struct ServerState {
     pub(crate) api_key: Option<String>,
     pub(crate) max_concurrency: usize,
     pub(crate) active_requests: AtomicUsize,
+    /// Prefixo do último prompt de chat para reuso entre turnos.
+    pub(crate) prefix: PrefixCache,
 }
 
 // Decrementa o contador de requisições ativas ao sair do escopo.
@@ -222,6 +225,7 @@ pub fn serve(config: ServerConfig) -> Result<(), ServerError> {
         api_key: config.api_key.clone(),
         max_concurrency: config.max_concurrency,
         active_requests: AtomicUsize::new(0),
+        prefix: PrefixCache::new(),
     });
     let address = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&address).map_err(|source| ServerError::Io {

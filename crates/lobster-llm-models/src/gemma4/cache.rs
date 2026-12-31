@@ -146,6 +146,26 @@ impl Gemma4Cache {
         self.written = 0;
     }
 
+    /// Encurta o cache para as `len` primeiras posições.
+    ///
+    /// O prefixo K/V `0..len` continua válido, inclusive nas camadas que
+    /// compartilham KV; as posições seguintes ficam inertes e serão
+    /// sobrescritas pelas próximas escritas.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro se `len` exceder a capacidade do cache.
+    pub fn truncate(&mut self, len: usize) -> Result<(), ModelError> {
+        if len > self.capacity {
+            return Err(ModelError::InvalidConfig(
+                "truncamento do cache KV além da capacidade",
+            ));
+        }
+        self.len = len;
+        self.written = self.written.max(len);
+        Ok(())
+    }
+
     // Verifica a geometria antes de reutilizar o cache.
     pub(super) fn matches(&self, config: &Gemma4Config) -> bool {
         self.dimensions == config.layers

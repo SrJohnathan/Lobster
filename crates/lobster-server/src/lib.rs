@@ -14,6 +14,7 @@ mod chat_vision;
 mod completions;
 mod http;
 mod params;
+mod prefix;
 mod server;
 mod timings;
 

@@ -169,7 +169,9 @@ Campos aceitos incluem `messages`/`prompt`, `model`, `max_tokens` (ou
 `presence_penalty`, `seed`, `stop`, `logprobs`/`top_logprobs` e `stream`. O
 `content` do chat pode ser uma string ou uma lista de partes (`text` e
 `image_url` com data URL base64 PNG/JPEG; uma imagem por requisição, exige
-`--mmproj`).
+`--mmproj`). No chat de texto, o servidor guarda o prefixo da sessão do último
+prompt e o reusa quando a requisição seguinte o estende, de modo que um novo
+turno processa só os tokens novos (incluindo o estado recorrente do Qwen4).
 
 Exemplo:
 

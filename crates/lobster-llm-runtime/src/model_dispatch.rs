@@ -3,7 +3,7 @@
 use lobster_core_backend::Backend;
 use lobster_core_tensor::Tensor;
 use lobster_llm_gguf::{GgufFile, GgufSet};
-use lobster_llm_models::qwen4::{Qwen4Cache, Qwen4Model};
+use lobster_llm_models::qwen4::{Qwen4Cache, Qwen4Model, Qwen4RecurrentSnapshot};
 use lobster_llm_models::{
     Gemma4Cache, Gemma4Model, KvCache, KvCacheDtype, LlamaConfig, LlamaModel, ModelError,
 };
@@ -18,6 +18,16 @@ pub(crate) enum Cache {
     Llama(Box<KvCache>),
     Gemma4(Box<Gemma4Cache>),
     Qwen4(Box<Qwen4Cache>),
+}
+
+/// Estado necessário para voltar o cache a um prefixo já processado.
+///
+/// O KV das posições anteriores ao prefixo não é copiado: ele permanece no
+/// próprio cache da sessão e só as posições seguintes são sobrescritas. Para
+/// o Qwen4, o estado recorrente (delta net e PLE) também é guardado.
+pub(crate) struct CachePrefix {
+    len: usize,
+    qwen4: Option<Qwen4RecurrentSnapshot>,
 }
 
 impl Model {
@@ -256,6 +266,46 @@ impl Cache {
             Self::Llama(c) => c.reset(),
             Self::Gemma4(c) => c.reset(),
             Self::Qwen4(c) => c.reset(),
+        }
+    }
+
+    /// Copia o estado necessário para reutilizar o prefixo atual.
+    ///
+    /// Para o Qwen4, o host precisa ser a cópia válida do estado recorrente
+    /// (o chamador sincroniza o dispositivo antes).
+    pub(crate) fn snapshot_prefix(&self) -> Result<CachePrefix, ModelError> {
+        match self {
+            Self::Llama(c) => Ok(CachePrefix {
+                len: c.len(),
+                qwen4: None,
+            }),
+            Self::Gemma4(c) => Ok(CachePrefix {
+                len: c.len(),
+                qwen4: None,
+            }),
+            Self::Qwen4(c) => Ok(CachePrefix {
+                len: c.len(),
+                qwen4: Some(c.snapshot_recurrent()),
+            }),
+        }
+    }
+
+    /// Volta o cache ao prefixo guardado, descartando o restante da sequência.
+    ///
+    /// O KV do prefixo continua no cache; para o Qwen4 o estado recorrente é
+    /// restaurado e o estado do dispositivo é marcado como inválido para ser
+    /// reenviado no próximo passo do plano.
+    pub(crate) fn restore_prefix(&mut self, prefix: &CachePrefix) -> Result<(), ModelError> {
+        match (self, prefix.qwen4.as_ref()) {
+            (Self::Qwen4(cache), Some(recurrent)) => cache.restore_recurrent(recurrent, prefix.len),
+            (Self::Qwen4(_), None) => Err(ModelError::InvalidConfig(
+                "prefixo sem estado recorrente para cache Qwen4",
+            )),
+            (Self::Llama(cache), None) => cache.truncate(prefix.len),
+            (Self::Gemma4(cache), None) => cache.truncate(prefix.len),
+            (_, Some(_)) => Err(ModelError::InvalidConfig(
+                "prefixo recorrente de outro modelo",
+            )),
         }
     }
 }

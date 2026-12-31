@@ -22,6 +22,7 @@ Base: commit `4a7c86c` (30/12/2026), lido no código e nos docs. Nada foi compil
 | KV `f32`/`q8_0`/`q4_0`, chaves do indexador em F16 | Pronto no host |
 | `--batch`/`--ubatch`, CLI e servidor | Pronto |
 | Cache de repack dos especialistas | Opcional, sem ganho medido |
+| Reuso de prefixo entre turnos no servidor | Pronto (F6): sessão encurtada ao fim do prompt anterior |
 | Vulkan: Q5_K, `mat_vec_group`, `mat_mul_group`, plano residente (Gemma 4) | Base reaproveitável |
 
 Referência de CPU (4 threads em P-cores):
@@ -41,7 +42,6 @@ Referência de CPU (4 threads em P-cores):
   prefill do plano.
 - KV F32/F16/q8_0 na VRAM fora do plano Qwen4 (Llama/Gemma seguem com buffers
   F32 no dispositivo; o Qwen4 híbrido usa q4_0).
-- Reaproveitamento do KV entre requisições no servidor (cada uma abre sessão nova).
 - Validação de 1M com prefill real (só a alocação foi testada).
 - Visão para Qwen4 (fora deste plano).
 
@@ -452,6 +452,49 @@ sobre todos os blocos entra no token — fica para a validação de uso real.
 
 A F6 não depende da GPU: o reaproveitamento pode começar antes, no CPU.
 
+**Resultado (31/12/2026):**
+
+Implementação: a sessão do runtime ganhou instantâneo de prefixo
+(`Runtime::snapshot_prefix`/`restore_prefix`, `SessionPrefix`). O instantâneo
+guarda o comprimento e, no Qwen4, o estado recorrente (delta net e PLE); o KV
+do prefixo continua no próprio cache da sessão e as posições seguintes são
+sobrescritas. No Qwen4 híbrido, `snapshot_prefix` traz o estado do dispositivo
+antes da cópia com `Qwen4Model::sync_cache_to_host`; `restore_prefix` restaura
+o estado recorrente e invalida as cópias do dispositivo para o próximo passo
+reenviar o host. Llama e Gemma 4 ganharam `truncate` no cache para o mesmo
+reuso sem estado recorrente.
+
+O servidor (`lobster-server/src/prefix.rs`) guarda a última sessão de texto
+pré-preenchida, os tokens do prompt e o instantâneo do fim do prompt. Quando o
+novo prompt começa por esses tokens (turno seguinte do mesmo chat), o handler
+restaura a sessão e manda ao runtime só o sufixo; o instantâneo da nova sessão
+é tomado depois do prefill e antes da geração. Requisições com imagem e
+prompts sem o prefixo guardado seguem com sessão nova. O `prefill` de texto
+no handler passou a ser feito antes da geração (`generate_prefilled`), tanto
+em JSON quanto em SSE.
+
+No caminho híbrido, o prefill em lote já rodava no CPU (`step_batch`) depois de
+`pull_device_state`; foi coberto por teste novo de lote depois de um decode no
+plano. O teste de contexto longo adicionado (`qwen4_hybrid_real`, opt-in) usa
+capacidade de 131 072, prefill em lote de 4096 tokens (ajustável por
+`LOBSTER_QWEN4_PARTIAL_TOKENS`), simula três passos de geração no plano,
+restaura o instantâneo do fim do prefixo e faz o prefill parcial do sufixo,
+comparando com o prefill completo de referência.
+
+Testes executados no ambiente sem os shards reais (portanto sem GPU):
+`cargo test -p lobster-llm-models --test qwen4_prefix` (sintético, aprovado),
+`cargo test -p lobster-llm-runtime --test prefix` (Llama sintético, aprovado),
+`cargo test -p lobster-server --lib` (regra de escolha do prefixo e testes
+existentes, 19 aprovados). Os dois testes opt-in novos de
+`qwen4_hybrid_real` compilam, mas ficaram pendentes de execução por exigirem
+`LOBSTER_QWEN4_SHARD1` e GPU Vulkan.
+
+**Decisão:** aceite cumprido no caminho de sessão/servidor: o segundo turno
+restaura o prefixo do prompt anterior e manda ao motor apenas o sufixo (o
+teste de runtime confere `session.len()` e logits idênticos ao prefill
+completo). A validação no servidor real com os shards do Qwen4 em contexto de
+128k fica para quando o ambiente tiver os shards e a GPU.
+
 ## 6. Paridade
 
 - Top-1 igual em pelo menos 90% das posições.
@@ -487,3 +530,11 @@ Atualizados junto com a F5 (31/12/2026):
 - `FUTURO.md` (Fase 11): F5 cumprida sem especialistas na VRAM; resta a F6 e
   a medição em contexto longo.
 - `vulkan-aprimoramento.md` (Fase 3): F1–F5 cumpridas, decode ~17 tok/s.
+
+Atualizados junto com a F6 (31/12/2026):
+
+- `README.md` e `README_PTBR.md`: servidor reusa o prefixo do último turno de
+  chat; decode híbrido segue ~17 tok/s (ctx 256).
+- `FUTURO.md` (Fase 11): F6 cumprida (reuso de prefixo no servidor, prefill em
+  lote no híbrido coberto por teste e teste opt-in de prefill parcial em 128k).
+- `vulkan-aprimoramento.md` (Fase 3): F1–F6 cumpridas.

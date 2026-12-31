@@ -13,3 +13,6 @@ Thumbs.db
 
 # Dados locais do agente (memória do workspace)
 .workbuddy-ai/
+
+# Script local de execução do Qwen4 em 128k (não versionar)
+/scripts/sp1.ps1

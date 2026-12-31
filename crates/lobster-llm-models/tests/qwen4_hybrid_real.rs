@@ -194,3 +194,151 @@ fn contexto_de_128k_cabe_no_dispositivo() {
         metrics.peak_device_memory_bytes as f64 / 1048576.0
     );
 }
+
+#[test]
+#[ignore = "requer os dois shards reais (LOBSTER_QWEN4_SHARD1) e a GPU Vulkan"]
+fn prefill_em_lote_depois_do_decode_bate_com_cpu() {
+    let set = GgufSet::open(shard1_path()).expect("abrir os shards");
+    let model = Qwen4Model::from_gguf(&set).expect("carregar o modelo");
+    let config = model.config().clone();
+    let n_embd = config.n_embd;
+    let cpu = CpuBackend::with_threads(4).expect("backend CPU");
+    let gpu = VulkanBackend::new().expect("backend Vulkan");
+    model.preload_hybrid(&cpu, &gpu).expect("pré-carga híbrida");
+
+    let prompt: Vec<u32> = (0..8u32)
+        .map(|i| (i * 7 + 1) % config.n_vocab as u32)
+        .collect();
+    let mut cache_hib =
+        Qwen4Cache::new_with_dtypes(&config, 64, KvCacheDtype::Q4_0, KvCacheDtype::Q4_0)
+            .expect("cache híbrido");
+    let mut cache_cpu =
+        Qwen4Cache::new_with_dtypes(&config, 64, KvCacheDtype::Q4_0, KvCacheDtype::Q4_0)
+            .expect("cache CPU");
+    let oculto_hib = model
+        .forward_tokens_hybrid(&cpu, &gpu, &prompt, &mut cache_hib)
+        .expect("prefill híbrido");
+    let oculto_cpu = model
+        .forward_tokens(&cpu, &prompt, &mut cache_cpu)
+        .expect("prefill CPU");
+    assert_eq!(oculto_hib, oculto_cpu, "prefill em lote no CPU");
+
+    // Decode pelo plano: o estado recorrente e o KV q4_0 passam a existir só
+    // no dispositivo.
+    let logits = model
+        .logits(&cpu, ultimo_oculto(&oculto_cpu, n_embd))
+        .expect("logits do prefill");
+    let token = argmax(&logits) as u32;
+    let passo_hib = model
+        .forward_tokens_hybrid(&cpu, &gpu, &[token], &mut cache_hib)
+        .expect("decode híbrido");
+    let passo_cpu = model
+        .forward_tokens(&cpu, &[token], &mut cache_cpu)
+        .expect("decode CPU");
+    for (index, (a, b)) in passo_hib.iter().zip(&passo_cpu).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "decode divergente na posição {index}: {a} vs {b}"
+        );
+    }
+
+    // Lote de prefill no caminho híbrido depois do decode: traz o estado do
+    // dispositivo ao host e roda o lote no CPU, como em um novo turno.
+    let lote: Vec<u32> = [9u32, 10, 11, 12]
+        .into_iter()
+        .map(|i| i % config.n_vocab as u32)
+        .collect();
+    let lote_hib = model
+        .forward_tokens_hybrid(&cpu, &gpu, &lote, &mut cache_hib)
+        .expect("prefill em lote depois do decode");
+    let lote_cpu = model
+        .forward_tokens(&cpu, &lote, &mut cache_cpu)
+        .expect("prefill em lote CPU");
+    assert_eq!(lote_hib.len(), lote_cpu.len());
+    for (index, (a, b)) in lote_hib.iter().zip(&lote_cpu).enumerate() {
+        let tolerance = 2e-4 * (1.0 + b.abs());
+        assert!(
+            (a - b).abs() <= tolerance,
+            "lote divergente na posição {index}: {a} vs {b}"
+        );
+    }
+    assert_eq!(cache_hib.len(), cache_cpu.len());
+}
+
+#[test]
+#[ignore = "requer os dois shards reais (LOBSTER_QWEN4_SHARD1) e a GPU Vulkan"]
+fn prefill_parcial_em_contexto_longo_reaproveita_prefixo() {
+    let set = GgufSet::open(shard1_path()).expect("abrir os shards");
+    let model = Qwen4Model::from_gguf(&set).expect("carregar o modelo");
+    let config = model.config().clone();
+    let n_embd = config.n_embd;
+    let cpu = CpuBackend::with_threads(4).expect("backend CPU");
+    let gpu = VulkanBackend::new().expect("backend Vulkan");
+    model.preload_hybrid(&cpu, &gpu).expect("pré-carga híbrida");
+
+    let prefixo = std::env::var("LOBSTER_QWEN4_PARTIAL_TOKENS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(4096);
+    let sufixo = 4usize;
+    let capacidade = 131_072usize;
+    assert!(prefixo + sufixo <= capacidade);
+    let tokens: Vec<u32> = (0..prefixo + sufixo)
+        .map(|i| ((i * 37 + 1) % config.n_vocab) as u32)
+        .collect();
+    let (prefixo_tokens, sufixo_tokens) = tokens.split_at(prefixo);
+
+    let mut cache_ref =
+        Qwen4Cache::new_with_dtypes(&config, capacidade, KvCacheDtype::Q4_0, KvCacheDtype::Q4_0)
+            .expect("cache referência");
+    let ref_oculto = model
+        .forward_tokens_hybrid(&cpu, &gpu, &tokens, &mut cache_ref)
+        .expect("prefill completo de referência");
+
+    let mut cache =
+        Qwen4Cache::new_with_dtypes(&config, capacidade, KvCacheDtype::Q4_0, KvCacheDtype::Q4_0)
+            .expect("cache reutilizável");
+    let prefixo_oculto = model
+        .forward_tokens_hybrid(&cpu, &gpu, prefixo_tokens, &mut cache)
+        .expect("prefill do prefixo");
+    let snapshot = cache.snapshot_recurrent();
+    assert_eq!(cache.len(), prefixo);
+    let logits = model
+        .logits(&cpu, ultimo_oculto(&prefixo_oculto, n_embd))
+        .expect("logits do prefixo");
+    let mut token = argmax(&logits) as u32;
+    // Simula a geração do primeiro turno no plano (estado só no dispositivo).
+    for _ in 0..3 {
+        let oculto = model
+            .forward_tokens_hybrid(&cpu, &gpu, &[token], &mut cache)
+            .expect("decode do primeiro turno");
+        let logits = model
+            .logits(&gpu, ultimo_oculto(&oculto, n_embd))
+            .expect("logits do decode");
+        token = argmax(&logits) as u32;
+    }
+    cache
+        .restore_recurrent(&snapshot, prefixo)
+        .expect("restaurar o prefixo");
+    assert_eq!(cache.len(), prefixo);
+    let sufixo_oculto = model
+        .forward_tokens_hybrid(&cpu, &gpu, sufixo_tokens, &mut cache)
+        .expect("prefill do sufixo");
+    assert_eq!(cache.len(), tokens.len());
+    let esperado = &ref_oculto[prefixo * n_embd..];
+    assert_eq!(sufixo_oculto.len(), esperado.len());
+    for (index, (a, b)) in sufixo_oculto.iter().zip(esperado).enumerate() {
+        let tolerance = 2e-4 * (1.0 + b.abs());
+        assert!(
+            (a - b).abs() <= tolerance,
+            "sufixo divergente na posição {index}: {a} vs {b}"
+        );
+    }
+    let m = gpu.metrics();
+    println!(
+        "prefill parcial: {prefixo}+{sufixo} tokens | capacidade {capacidade} | dispositivo {:.0} MiB | pico {:.0} MiB",
+        m.device_memory_bytes as f64 / 1048576.0,
+        m.peak_device_memory_bytes as f64 / 1048576.0,
+    );
+}

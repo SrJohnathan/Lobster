@@ -28,7 +28,7 @@ pub use chat_jinja::render_jinja;
 pub use error::RuntimeError;
 pub use lobster_llm_models::KvCacheDtype;
 pub use lobster_llm_vision::{Gemma4Vision, LlavaVision};
-pub use runtime::{Runtime, Session};
+pub use runtime::{Runtime, Session, SessionPrefix};
 pub use sampling::{GenerationConfig, SampledToken, Sampler, SamplingParams};
 pub use stop::StopSequences;
 pub use timings::{GenerationTimer, GenerationTimings};

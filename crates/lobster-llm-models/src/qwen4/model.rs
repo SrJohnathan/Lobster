@@ -153,6 +153,25 @@ impl Qwen4Model {
         Ok(())
     }
 
+    /// Traz ao cache do host o estado que só existe no plano Vulkan.
+    ///
+    /// No caminho híbrido, depois de um passo pelo plano, o estado delta net
+    /// e o estado QSA (KV q4_0 e chaves do indexador) ficam no dispositivo.
+    /// Este método lê tudo em um único commit. É no-op quando o host já é a
+    /// cópia válida. Em backend sem plano, devolve erro se houver estado só
+    /// no dispositivo.
+    ///
+    /// # Errors
+    ///
+    /// Propaga erro de backend, de plano ausente ou de leitura do estado.
+    pub fn sync_cache_to_host(
+        &self,
+        gpu: &dyn Backend,
+        cache: &mut super::Qwen4Cache,
+    ) -> Result<(), ModelError> {
+        super::device_forward::pull_device_state(self, gpu, cache)
+    }
+
     /// Calcula os logits `[n_vocab]` a partir de um estado oculto F32.
     ///
     /// Usa `output.weight` ou, se ausente, reutiliza `token_embd.weight`.

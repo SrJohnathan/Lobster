@@ -390,6 +390,28 @@ impl KvCache {
         self.written = 0;
     }
 
+    /// Encurta o cache para as `len` primeiras posições.
+    ///
+    /// As posições `0..len` continuam válidas (o prefixo K/V não é alterado);
+    /// as posições seguintes ficam inertes e serão sobrescritas pelas próximas
+    /// escritas. `written` não diminui, então a desquantização continua
+    /// limitada às posições já escritas.
+    ///
+    /// # Errors
+    ///
+    /// Retorna [`ModelError::ContextLengthExceeded`] se `len` exceder a
+    /// capacidade do cache.
+    pub fn truncate(&mut self, len: usize) -> Result<(), ModelError> {
+        if len > self.capacity {
+            return Err(ModelError::ContextLengthExceeded {
+                capacity: self.capacity,
+            });
+        }
+        self.len = len;
+        self.written = self.written.max(len);
+        Ok(())
+    }
+
     /// Verifica se o cache foi alocado para a configuração informada.
     #[must_use]
     pub fn matches(&self, config: &LlamaConfig) -> bool {

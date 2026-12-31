@@ -366,11 +366,14 @@ pendência.
 ### Fase 3 — Qwen4 35B-A3B (híbrido)
 
 **Status (31/12/2026):** o plano detalhado (fases F0–F6) e os números estão
-em [qwen4-moe.md](qwen4-moe.md). F1–F5 cumpridas: densos Q8_0, HC, delta
+em [qwen4-moe.md](qwen4-moe.md). F1–F6 cumpridas: densos Q8_0, HC, delta
 net, QSA/indexador, KV q4_0 na VRAM, cabeça, roteador e especialista
 compartilhado da MoE rodam no plano residente com paridade bit a bit com o
 CPU (decode ~17 tok/s em ctx 256, sem MTP); especialistas roteados e PLE
-seguem no CPU. Os itens 1–5 abaixo ficam como registro do levantamento inicial.
+seguem no CPU. A F6 acrescentou o reuso de prefixo entre turnos no servidor
+(estado recorrente do Qwen4 incluído) e o teste opt-in de prefill parcial em
+128k, ainda não executado neste ambiente. Os itens 1–5 abaixo ficam como
+registro do levantamento inicial.
 
 1. **Tipos faltantes:** Q5_K, IQ4_XS e IQ4_NL em `quant_format_id`, shaders
    de produto e embedding; BF16/F16 (converter no preload para F32 ou ler

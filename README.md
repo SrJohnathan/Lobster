@@ -165,6 +165,9 @@ Supported request fields include `messages`/`prompt`, `model`, `max_tokens`
 `presence_penalty`, `seed`, `stop`, `logprobs`/`top_logprobs` and `stream`.
 Chat `content` may be a string or an array of parts (`text` and `image_url`
 with a base64 PNG/JPEG data URL; one image per request, requires `--mmproj`).
+For text chat, the server keeps the last prompt's session prefix and reuses it
+when the next request extends that prompt, so a new turn only processes the
+new tokens (including the Qwen4 recurrent state).
 
 Example:
 

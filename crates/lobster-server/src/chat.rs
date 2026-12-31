@@ -36,6 +36,33 @@ pub(crate) fn handle(
         request.max_tokens,
         &mut session,
     )?;
+    // O caminho de imagem já pré-preenche a sessão; no texto, reusa o prefixo
+    // do turno anterior quando o novo prompt o estende e depois pré-preenche
+    // só o sufixo. O instantâneo fica no fim do prompt, antes da geração.
+    let mut snapshot = None;
+    if !has_image {
+        let (mut reused, prefix_len) = match state.prefix.take_matching(&prompt_ids) {
+            Some(mut matched) => {
+                state
+                    .runtime
+                    .restore_prefix(&mut matched.session, &matched.snapshot)
+                    .map_err(|err| ApiError::Internal(err.to_string()))?;
+                (matched.session, matched.prefix_len)
+            }
+            None => (session, 0),
+        };
+        state
+            .runtime
+            .forward(&mut reused, &prompt_ids[prefix_len..])
+            .map_err(|err| ApiError::Internal(err.to_string()))?;
+        session = reused;
+        snapshot = Some(
+            state
+                .runtime
+                .snapshot_prefix(&mut session)
+                .map_err(|err| ApiError::Internal(err.to_string()))?,
+        );
+    }
     let config = GenerationConfig {
         max_new_tokens: request.max_tokens,
         sampling: request.sampling.clone(),
@@ -56,11 +83,11 @@ pub(crate) fn handle(
             != lobster_llm_runtime::ReasoningEffort::Off;
 
     if request.stream {
-        return stream_chat(
+        let result = stream_chat(
             state,
             &mut session,
             &prompt_ids,
-            has_image,
+            true,
             &config,
             &mut stops,
             &id,
@@ -74,6 +101,10 @@ pub(crate) fn handle(
             timer,
             stream,
         );
+        if let Some(snapshot) = snapshot {
+            state.prefix.store(prompt_ids.clone(), session, snapshot);
+        }
+        return result;
     }
 
     let mut generated = Vec::new();
@@ -83,7 +114,7 @@ pub(crate) fn handle(
             state,
             &mut session,
             &prompt_ids,
-            has_image,
+            true,
             &config,
             request.top_logprobs,
             |sampled| {
@@ -99,7 +130,7 @@ pub(crate) fn handle(
             state,
             &mut session,
             &prompt_ids,
-            has_image,
+            true,
             &config,
             |token| {
                 generated.push(token);
@@ -108,6 +139,9 @@ pub(crate) fn handle(
             },
         )
         .map_err(|err| ApiError::Internal(err.to_string()))?;
+    }
+    if let Some(snapshot) = snapshot {
+        state.prefix.store(prompt_ids.clone(), session, snapshot);
     }
     let logprobs = if request.logprobs {
         json!({"content": chat_logprobs(state, &sampled_tokens)})

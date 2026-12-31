@@ -13,8 +13,11 @@ use crate::model_dispatch::{Cache, Model};
 use crate::sampling::{GenerationConfig, SampledToken, Sampler};
 use crate::vision::VisionBackend;
 
+mod prefix;
 mod speculative;
 mod vision_runtime;
+
+pub use prefix::SessionPrefix;
 
 /// Motor de inferência para um modelo carregado e o backend escolhido.
 ///
