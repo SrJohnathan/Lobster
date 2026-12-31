@@ -134,7 +134,8 @@ mod tests {
         let stride = row_stride_bytes(chunks);
         assert_eq!(stride % 4, 0);
         for row in 0..rows {
-            let tail = &packed[row * stride + chunks * BLOCK_BYTES..][..stride - chunks * BLOCK_BYTES];
+            let tail =
+                &packed[row * stride + chunks * BLOCK_BYTES..][..stride - chunks * BLOCK_BYTES];
             assert!(tail.iter().all(|&b| b == 0));
         }
     }

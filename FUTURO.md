@@ -141,17 +141,18 @@ e `...-00002-of-00002.gguf`. Plano detalhado (MoE, multi-shard e arquitetura
 `qwen4exp`) em [docs/qwen4-moe.md](docs/qwen4-moe.md).
 
 **Estado:** entregue no escopo inicial, em CPU, e com o caminho híbrido
-Vulkan em andamento (F1–F4 de [docs/qwen4-moe.md](docs/qwen4-moe.md)). O
+Vulkan em andamento (F1–F5 de [docs/qwen4-moe.md](docs/qwen4-moe.md)). O
 motor carrega os dois shards, executa o tronco completo (hyper-connections,
 delta net, QSA, PLE e MoE), gera texto no arquivo real; `inspect`, `bench`,
 `generate`, `chat` e servidor aceitam o primeiro shard. Template Qwen4,
 prefill em lote por chunks, kernels vetorizados (Q8_0, Q5_K, IQ4_XS) e o
 plano híbrido (delta net, HC, QSA, KV q4_0, roteador e especialista
 compartilhado da MoE e cabeça na GPU, com oculto e logits idênticos bit a
-bit ao CPU) já estão feitos; o decode híbrido está em ~12 tok/s. Falta:
+bit ao CPU) já estão feitos; o decode híbrido está em ~17 tok/s (ctx 256,
+meta da F5 de `docs/qwen4-moe.md` cumprida sem especialistas na VRAM). Falta:
 
-- F5–F6 do plano `docs/qwen4-moe.md` (meta de 17 tok/s com especialistas na
-  VRAM livre, reuso de KV entre turnos no servidor);
+- F6 do plano `docs/qwen4-moe.md` (reuso de KV entre turnos no servidor) e a
+  medição do decode em contexto longo (128k);
 - PLE e especialistas roteados da MoE no dispositivo Vulkan;
 - pico de memória residente medido do mesmo jeito nos dois motores.
 

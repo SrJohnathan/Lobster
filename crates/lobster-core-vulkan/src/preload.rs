@@ -155,7 +155,11 @@ impl Context {
     }
 
     /// Libera os buffers de uma pré-carga que falhou (nada foi inserido).
-    fn abort_preload(&mut self, pending: Vec<PendingWeight<'_>>, done: Vec<(WeightKey, BufferAlloc)>) {
+    fn abort_preload(
+        &mut self,
+        pending: Vec<PendingWeight<'_>>,
+        done: Vec<(WeightKey, BufferAlloc)>,
+    ) {
         let mut freed = release_pending(&self.device, &mut self.slabs, pending);
         for (_, alloc) in done {
             freed = freed.saturating_add(alloc.memory_bytes);

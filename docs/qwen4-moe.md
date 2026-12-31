@@ -399,6 +399,51 @@ estreita; paridade bit a bit mantida). Seguir para a F5.
 - **Aceite:** decode ≥ 17 tok/s, sem MTP, mediana de 5 rodadas. Condicionada
   ao ganho de MoE do CPU definido no portão da F0 (≤ 36 ms/token).
 
+**Resultado (31/12/2026):**
+
+O maior custo do perfil da F4 era a atenção (~49 ms), e foi ela que cedeu.
+Três mudanças, nesta ordem:
+
+1. **Kernel Q8_0 do plano ~2× mais rápido** (`5ade6e9`): ativação quantizada
+   em layout transposto por palavra, leituras de peso sem ramificação e
+   rodadas de 32 blocos (1088 B/linha, dentro do L1). Medido: Q8_0
+   12288×2048 de 206 µs para ~108–160 µs (166 GB/s em regime); decode de
+   82,7 para 71,5 ms/token (**13,99 tok/s**).
+2. **Desenrolos `rms_norm_grouped` (28→8 µs) e `delta_recurrence`
+   (51→23 µs)** (`230a323`). Com os dois itens, janela limpa do mesmo bench:
+   mediana 60,1 ms/token = **16,63 tok/s** (rodadas limpas 59,9–60,4).
+3. **QSA em uma submissão por camada** (`72aa839`, com correção de compilação:
+   faltava declarar `mod qsa_commit` e um tipo `Qwen4Block` inexistente era
+   `TrunkBlock`): quando todos os blocos completos do indexador cabem no
+   `top_k` (`blocks <= top_blocks`), a seleção é a identidade sobre o prefixo
+   e a camada roda em uma submissão (`qsa_commit::single`); acima disso,
+   duas (`two`), como antes. Sincronizações por token: **51 → 41**
+   (3365 syncs em 80 tokens medidos contra 4165 antes).
+
+Paridade (`qwen4_hybrid_probe` p16, 8 passos, ctx 128, no modo `single`):
+oculto e logits idênticos bit a bit (`dif_oculto 0.00e0`,
+`max |dif| 0.000e0`), top-1 8/8, top-4 8/8.
+
+Desempenho (`qwen4_decode_bench` p16/g16, 4 threads, ctx 256, 5 rodadas,
+duas execuções completas): mediana das rodadas **58,3 ms/token = 17,16 tok/s**
+e **57,2 ms/token = 17,49 tok/s** (mediana geral 59,1/57,6 ms; tronco ~54 ms;
+cabeça 3,3 ms). A rodada 0 sai sistematicamente mais lenta (73–75 ms); as
+rodadas 1–4 ficam em 55–62 ms. Com 6 threads no CPU: sem ganho (58,4 ms) —
+a MoE roteada não é limitada pelo número de threads nesse ponto. Perfil por
+token (com `LOBSTER_QWEN4_PROFILE=1`, que infla o total): atenção ~25 ms,
+MoE ~23,5 ms (`gateup` ~15, `down` ~9,5), PLE ~1,6 ms, cabeça ~3,3 ms;
+despacho+sync ~31,5 ms/token incluindo a execução na GPU. Pico de memória
+no bench: 2755 MiB.
+
+**Decisão:** aceite cumprido no bench herdado da F4 (ctx 256), com margem
+estreita (~2–3% sobre os 58,8 ms): janelas com carga externa derrubam a
+mediana para ~14–15 tok/s, como já ocorria na F4. Os especialistas das
+camadas 32–39 **não** foram para a VRAM: não foram necessários para a meta
+e o `gate`/`up` deles é IQ4_XS, que o Vulkan ainda não tem (§3). O decode
+em contexto de 128k não foi re-medido nesta fase (só a alocação, na F3);
+acima de `top_blocks` a QSA volta às duas submissões e o custo do indexador
+sobre todos os blocos entra no token — fica para a validação de uso real.
+
 ### F6: Uso real
 - Reaproveitar o prefixo do KV entre turnos no servidor (inclui o estado recorrente da delta net).
 - Prefill em lote no caminho híbrido.
@@ -435,3 +480,10 @@ Atualizados em 31/12/2026 junto com a F3 e a F4:
   especialistas roteados no dispositivo).
 - `vulkan-aprimoramento.md` (Fase 3): aponta para este plano e registra que
   F1–F4 foram cumpridas.
+
+Atualizados junto com a F5 (31/12/2026):
+
+- `README.md` e `README_PTBR.md`: decode híbrido ~17 tok/s (ctx 256).
+- `FUTURO.md` (Fase 11): F5 cumprida sem especialistas na VRAM; resta a F6 e
+  a medição em contexto longo.
+- `vulkan-aprimoramento.md` (Fase 3): F1–F5 cumpridas, decode ~17 tok/s.

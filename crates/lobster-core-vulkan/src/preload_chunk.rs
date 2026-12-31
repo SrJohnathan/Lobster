@@ -61,7 +61,11 @@ impl<'a> ChunkUploader<'a> {
     }
 
     /// Envia um bloco: espera a fence do slot, escreve o staging e submete.
-    fn flush(&mut self, regions: &[(u64, u64, &[u8])], jobs: &[CopyJob]) -> Result<(), BackendError> {
+    fn flush(
+        &mut self,
+        regions: &[(u64, u64, &[u8])],
+        jobs: &[CopyJob],
+    ) -> Result<(), BackendError> {
         let slot = self.slot;
         if self.pending[slot] {
             self.context.wait_fence(self.op, self.fences[slot])?;

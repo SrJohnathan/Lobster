@@ -15,7 +15,7 @@ use lobster_core_backend::Backend;
 
 use crate::error::ModelError;
 
-use super::super::blocks::AttentionWeights;
+use super::super::blocks::{AttentionWeights, TrunkBlock};
 use super::super::cache::Qwen4Cache;
 use super::super::hc;
 use super::super::model::Qwen4Model;
@@ -112,7 +112,7 @@ pub(super) fn run(
 fn finish_moe(
     cpu: &dyn Backend,
     index: usize,
-    block: &super::super::blocks::Qwen4Block,
+    block: &TrunkBlock,
     workspace: &mut Qwen4Workspace,
     downloaded: Downloaded,
     next_needs_host: bool,

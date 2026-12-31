@@ -322,10 +322,7 @@ impl Context {
         if tensor.dtype() != lobster_core_tensor::DType::Q8_0 {
             return self.resolve_weight(op, tensor);
         }
-        let key = (
-            tensor.content_id(),
-            crate::cache::LAYOUT_Q8_0_PLANES,
-        );
+        let key = (tensor.content_id(), crate::cache::LAYOUT_Q8_0_PLANES);
         if let Some(found) = self.weight_cache.get(key) {
             self.metrics.weight_cache_hits = self.metrics.weight_cache_hits.saturating_add(1);
             self.metrics.weight_cache_bytes = self.weight_cache.bytes();
@@ -342,9 +339,9 @@ impl Context {
             }
         };
         let chunks = cols / crate::q8_0_layout::BLOCK_VALUES;
-        let raw = tensor.as_bytes().ok_or_else(|| {
-            exec_error(op, "peso Q8_0 sem bytes acessíveis".to_owned())
-        })?;
+        let raw = tensor
+            .as_bytes()
+            .ok_or_else(|| exec_error(op, "peso Q8_0 sem bytes acessíveis".to_owned()))?;
         if cols % crate::q8_0_layout::BLOCK_VALUES != 0 {
             return Err(exec_error(
                 op,
@@ -371,7 +368,10 @@ impl Context {
             self.release_alloc(alloc);
             return Err(err);
         }
-        self.metrics.upload_bytes = self.metrics.upload_bytes.saturating_add(packed.len() as u64);
+        self.metrics.upload_bytes = self
+            .metrics
+            .upload_bytes
+            .saturating_add(packed.len() as u64);
         let handle = alloc.buffer;
         let (evicted, freed) = self
             .weight_cache

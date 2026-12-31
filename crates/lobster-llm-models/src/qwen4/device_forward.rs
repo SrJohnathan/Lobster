@@ -5,14 +5,16 @@
 //! conv causal, L2 norm, portões, recorrência com estado persistente e norma
 //! com gate. As camadas QSA também rodam no plano (F3): projeções, RMSNorm por
 //! cabeça, IMRoPE por seções, KV q4_0 e indexador residentes, atenção sobre as
-//! células selecionadas, gate e saída — em duas submissões por camada, porque
-//! a seleção dos blocos do indexador acontece no host com as pontuações lidas
-//! do dispositivo. Da MoE (F4), o roteador (produto denso exato) e o
+//! células selecionadas, gate e saída — em uma submissão por camada quando
+//! todos os blocos completos do indexador cabem no `top_k` (seleção identidade
+//! sobre o prefixo) e em duas acima disso, quando a seleção dos blocos
+//! acontece no host com as pontuações lidas do dispositivo. Da MoE (F4), o roteador (produto denso exato) e o
 //! especialista compartilhado (Q8_0 + SwiGLU) rodam no plano; os especialistas
 //! roteados continuam no CPU e a cabeça final roda no plano.
 
 pub(crate) mod delta_plan;
 pub(crate) mod hc_plan;
+pub(crate) mod qsa_commit;
 pub(crate) mod qsa_layer;
 pub(crate) mod qsa_plan;
 mod state;

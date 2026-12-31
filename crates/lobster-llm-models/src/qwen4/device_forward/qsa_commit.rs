@@ -12,7 +12,6 @@ use lobster_core_backend::{Backend, DevicePlan, DeviceTensorId};
 
 use crate::error::ModelError;
 
-use super::super::blocks::AttentionWeights;
 use super::super::cache::Qwen4Cache;
 use super::super::model::Qwen4Model;
 use super::super::qsa::QsaLayer;
@@ -90,6 +89,7 @@ fn push_moe_tail(
 
 /// Camada QSA inteira em uma submissão (seleção identidade: atende o prefixo
 /// `0..=position`). Devolve os tensores lidos pelo host.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn single(
     model: &Qwen4Model,
     gpu: &dyn Backend,
@@ -176,6 +176,7 @@ pub(super) fn single(
 /// Camada QSA em duas submissões: a primeira termina com as pontuações dos
 /// blocos lidas pelo host; a segunda reusa os buffers persistentes da camada e
 /// atende as células escolhidas por [`qsa_plan::select_cells`].
+#[allow(clippy::too_many_arguments)]
 pub(super) fn two(
     model: &Qwen4Model,
     gpu: &dyn Backend,
