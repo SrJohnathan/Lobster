@@ -1,0 +1,10 @@
+[package]
+name = "lobster-train-tensor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Tensor engine do treinamento Maré"
+license = "MIT"
+publish = false
+
+[dependencies]

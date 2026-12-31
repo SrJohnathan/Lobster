@@ -1,0 +1,10 @@
+[package]
+name = "lobster-train-data"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Dados de treino do treinamento Maré"
+license = "MIT"
+publish = false
+
+[dependencies]

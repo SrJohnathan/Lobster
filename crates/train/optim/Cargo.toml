@@ -1,0 +1,10 @@
+[package]
+name = "lobster-train-optim"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Otimizador e loop de treino do treinamento Maré"
+license = "MIT"
+publish = false
+
+[dependencies]
