@@ -102,7 +102,7 @@ pub(super) fn commit(plan: &mut VulkanPlan<'_>) -> Result<(), BackendError> {
             for job in jobs {
                 let region = vk::BufferCopy::default()
                     .src_offset(job.staging_offset)
-                    .dst_offset(0)
+                    .dst_offset(job.target_offset)
                     .size(job.size);
                 context.device.cmd_copy_buffer(
                     context.plan_command_buffer,

@@ -25,6 +25,15 @@ impl DevicePlan for VulkanPlan<'_> {
         tensor::upload(self, tensor_id, source)
     }
 
+    fn upload_region_bytes(
+        &mut self,
+        tensor_id: DeviceTensorId,
+        byte_offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), BackendError> {
+        tensor::upload_region_bytes(self, tensor_id, byte_offset, bytes)
+    }
+
     fn attach_kv_cache(
         &mut self,
         cache_id: u64,

@@ -10,6 +10,7 @@ mod hibrido_real;
 mod math;
 mod paridade_real;
 mod plano_ops;
+mod projection_real;
 mod ple;
 mod ple_ref;
 mod qsa;

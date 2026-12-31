@@ -21,6 +21,7 @@ pub(super) fn alloc_hidden(
     plan.uploads.push(PendingUpload {
         target: buffer,
         size,
+        target_offset: 0,
         data: bytes.to_vec(),
     });
     Ok((buffer, size))
@@ -114,7 +115,41 @@ pub(super) fn upload(
     plan.uploads.push(PendingUpload {
         target: target_buffer,
         size: target_size,
+        target_offset: 0,
         data: bytes,
+    });
+    Ok(())
+}
+
+/// Enfileira bytes em uma região alinhada de um tensor residente.
+pub(super) fn upload_region_bytes(
+    plan: &mut VulkanPlan<'_>,
+    tensor: DeviceTensorId,
+    byte_offset: u64,
+    bytes: &[u8],
+) -> Result<(), BackendError> {
+    const OP: &str = "device_plan.upload_region_bytes";
+    if bytes.is_empty() || byte_offset % 4 != 0 || bytes.len() % 4 != 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "byte_offset/bytes",
+        });
+    }
+    let size = u64::try_from(bytes.len())
+        .map_err(|_| exec_error(OP, "região excede u64".to_owned()))?;
+    let target = plan.tensor(tensor, OP)?;
+    let end = byte_offset
+        .checked_add(size)
+        .ok_or_else(|| exec_error(OP, "offset excede u64".to_owned()))?;
+    if end > target.size {
+        return Err(exec_error(OP, "região fora do buffer do tensor".to_owned()));
+    }
+    let buffer = target.buffer;
+    plan.uploads.push(PendingUpload {
+        target: buffer,
+        size,
+        target_offset: byte_offset,
+        data: bytes.to_vec(),
     });
     Ok(())
 }

@@ -109,11 +109,13 @@ pub(super) fn attach_kv_cache(
                 plan.uploads.push(PendingUpload {
                     target: keys_alloc.buffer,
                     size: keys_alloc.size,
+                    target_offset: 0,
                     data: keys_bytes,
                 });
                 plan.uploads.push(PendingUpload {
                     target: values_alloc.buffer,
                     size: values_alloc.size,
+                    target_offset: 0,
                     data: values_bytes,
                 });
             }

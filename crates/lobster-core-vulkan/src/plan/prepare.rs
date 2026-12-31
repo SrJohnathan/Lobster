@@ -11,6 +11,7 @@ use crate::plan::{PLAN_MAX_DISPATCHES, PendingUpload, PlanCommand, ReadbackSlot,
 pub(super) struct PreparedCopy {
     pub(super) staging_offset: u64,
     pub(super) target: vk::Buffer,
+    pub(super) target_offset: u64,
     pub(super) size: u64,
 }
 
@@ -46,6 +47,7 @@ pub(super) fn prepare_params(
     plan.uploads.push(PendingUpload {
         target: buffer,
         size: bytes,
+        target_offset: 0,
         data,
     });
     Ok((buffer, dispatch_count))
@@ -74,6 +76,7 @@ pub(super) fn prepare_uploads(
         jobs.push(PreparedCopy {
             staging_offset: offset,
             target: upload.target,
+            target_offset: upload.target_offset,
             size: upload.size,
         });
         offset += upload.size;
@@ -122,6 +125,7 @@ pub(super) fn prepare_readbacks(
         jobs.push(PreparedCopy {
             staging_offset: offset,
             target: buffer,
+            target_offset: 0,
             size,
         });
         offset += size;

@@ -113,6 +113,7 @@ pub(super) enum PlanCommand {
 pub(super) struct PendingUpload {
     pub(super) target: vk::Buffer,
     pub(super) size: u64,
+    pub(super) target_offset: u64,
     pub(super) data: Vec<u8>,
 }
 

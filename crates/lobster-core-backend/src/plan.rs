@@ -61,6 +61,23 @@ pub trait DevicePlan {
     /// Envia o conteúdo de `source` para um tensor previamente alocado.
     fn upload(&mut self, tensor: DeviceTensorId, source: &Tensor) -> Result<(), BackendError>;
 
+    /// Enfileira uma atualização de bytes em uma região do tensor residente.
+    ///
+    /// `byte_offset` é relativo ao início do buffer do tensor. Backends devem
+    /// validar os limites e podem retornar erro quando o alinhamento solicitado
+    /// não puder ser representado pela API de transferência.
+    fn upload_region_bytes(
+        &mut self,
+        _tensor: DeviceTensorId,
+        _byte_offset: u64,
+        _bytes: &[u8],
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "upload_region_bytes",
+            detail: "backend não implementa upload parcial no plano".to_owned(),
+        })
+    }
+
     /// Obtém os tensores residentes do cache K/V de uma camada.
     ///
     /// O backend pode manter os buffers persistentes por `cache_id`, evitando
