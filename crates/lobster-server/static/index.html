@@ -3,7 +3,23 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="color-scheme" content="light" />
+    <meta name="color-scheme" content="dark" />
+    <!-- Tailwind (utilitários) e highlight.js (cores de código) via CDN.
+         Sem internet a página continua funcionando: o CSS próprio cobre o
+         layout e o highlight é opcional (guardado no JS). -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      tailwind.config = {
+        corePlugins: { preflight: false },
+        theme: { extend: {
+          colors: { lobster: "#ff7a00", lobsterlight: "#ffa040" },
+          fontFamily: { mono: ["Consolas", "Cascadia Mono", "JetBrains Mono", "Courier New", "monospace"] }
+        } }
+      };
+    </script>
+    <link rel="stylesheet"
+          href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css" />
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
     <link rel="icon" href="data:," />
     <title>Lobster Front — teste do lobster-server</title>
     <style>
@@ -247,6 +263,46 @@
       #sendBtn { min-width: 6.5rem; }
       .composer .hint { font-size: 12px; color: var(--muted); margin-top: 0.4rem; }
 
+      /* ---------- contexto / código / refinamentos ---------- */
+      ::selection { background: var(--amber); color: #000; }
+      ::-webkit-scrollbar { width: 10px; height: 10px; }
+      ::-webkit-scrollbar-thumb { background: var(--line-strong); border: 2px solid var(--paper); }
+      ::-webkit-scrollbar-thumb:hover { background: var(--amber); }
+      ::-webkit-scrollbar-track { background: transparent; }
+      .msg.assistant { border-left: 2px solid var(--line); padding-left: 0.9rem; }
+      .msg.assistant:hover { border-left-color: var(--amber); }
+      .msg .content { white-space: normal; }
+      .msg .content p { margin: 0 0 0.6rem; }
+      .msg .content p:last-child { margin-bottom: 0; }
+      .msg .content ul, .msg .content ol { margin: 0 0 0.6rem; padding-left: 1.4rem; }
+      .msg .content li { margin: 0.15rem 0; }
+      .code-block { border: 1px solid var(--line); background: var(--code-bg); margin: 0.6rem 0; }
+      .code-head {
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 0.25rem 0.6rem; border-bottom: 1px solid var(--line);
+        font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em;
+      }
+      .code-head button {
+        background: none; border: none; color: var(--muted); font-size: 11px;
+        min-height: 1.6rem; padding: 0.1rem 0.3rem; text-transform: none; letter-spacing: 0;
+      }
+      .code-head button:hover { color: var(--amber-dark); }
+      .msg .content .code-block pre { border: none; margin: 0; background: transparent; }
+      .msg .content pre code.hljs { background: transparent; padding: 0; }
+      .hljs-keyword, .hljs-selector-tag, .hljs-built_in { color: #ff7a00; }
+      .hljs-string, .hljs-regexp { color: #a8c686; }
+      .hljs-number, .hljs-literal { color: #ffa040; }
+      .hljs-title, .hljs-name, .hljs-section { color: #ffd9a0; }
+      .hljs-comment, .hljs-quote { color: #6f6a61; font-style: italic; }
+      .ctx-meter { height: 8px; border: 1px solid var(--line-strong); background: var(--paper); margin-top: 0.45rem; }
+      .ctx-fill { height: 100%; width: 0%; background: var(--amber); transition: width 0.25s ease; }
+      .ctx-fill.warn { background: #e8b34b; }
+      .ctx-fill.full { background: var(--err); }
+      .ctx-label { font-size: 12px; color: var(--muted); margin-top: 0.35rem; }
+      .ctx-label b { color: var(--amber-dark); }
+      input[type="number"]::-webkit-inner-spin-button,
+      input[type="number"]::-webkit-outer-spin-button { opacity: 1; }
+
       @media (max-width: 860px) {
         .layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
         aside, main { min-width: 0; }
@@ -325,6 +381,19 @@
               </div>
             </div>
             <div class="field">
+              <label for="contextSize">Contexto (tokens)</label>
+              <input id="contextSize" type="number" min="1024" max="1048576"
+                     step="1024" value="32768" class="text-right" />
+              <div class="ctx-meter" role="meter" aria-label="Uso estimado do contexto"
+                   aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="ctxMeter">
+                <div class="ctx-fill" id="ctxFill"></div>
+              </div>
+              <div class="ctx-label" id="ctxLabel">≈0 / 32.768 tok (0%)</div>
+              <div class="hint">Spinner do tamanho de contexto do servidor
+                (--context). A barra estima o uso pelo histórico; com
+                <code>timings</code> vira o valor real da última resposta.</div>
+            </div>
+            <div class="field">
               <label for="maxTokens">Max tokens</label>
               <input id="maxTokens" type="number" min="1" step="1" value="2048" />
               <div class="hint">Vazio = padrão do servidor.</div>
@@ -375,7 +444,10 @@
                         placeholder="Mensagem para o modelo…"></textarea>
               <button type="button" class="btn btn-primary" id="sendBtn">Enviar</button>
             </div>
-            <div class="hint">Enter envia · Shift+Enter quebra linha · Esc para a geração</div>
+            <div class="hint flex justify-between gap-4">
+              <span>Enter envia · Shift+Enter quebra linha · Esc para a geração</span>
+              <span id="ctxMini" class="text-lobsterlight whitespace-nowrap"></span>
+            </div>
           </div>
         </div>
       </main>
@@ -426,22 +498,65 @@
         return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
                 .replace(/"/g, "&quot;");
       }
-      // Markdown mínimo e seguro: escapa tudo primeiro, depois código cercado,
-      // código inline, negrito e títulos. O resto fica como texto.
+      // Markdown simples e seguro: escapa tudo primeiro, depois blocos de
+      // código cercados (com linguagem p/ highlight.js), código inline,
+      // negrito/itálico, títulos, listas e parágrafos.
+      function renderInline(escaped) {
+        return escaped
+          .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+          .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+          .replace(/(^|[^*])\*([^\s*][^*\n]*[^\s*]|[^\s*])\*/g, "$1<em>$2</em>");
+      }
       function renderMd(text) {
-        var parts = text.split(/```[^\n]*\n?/);
-        var html = "";
-        for (var i = 0; i < parts.length; i++) {
-          if (i % 2 === 1) {
-            html += "<pre><code>" + escapeHtml(parts[i].replace(/\n$/, "")) + "</code></pre>";
-          } else {
-            html += escapeHtml(parts[i])
-              .replace(/`([^`\n]+)`/g, "<code>$1</code>")
-              .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
-              .replace(/^#{1,4} (.+)$/gm, "<strong>$1</strong>");
-          }
+        var fence = /```([^\n`]*)\n([\s\S]*?)(?:```|$)/g;
+        var html = "", last = 0, m;
+        function prose(chunk) {
+          var blocks = chunk.split(/\n{2,}/), out = "";
+          blocks.forEach(function (block) {
+            var lines = block.split("\n").filter(function (l) { return l.trim() !== ""; });
+            if (!lines.length) return;
+            var listTag = null, buf = [];
+            function flushList() {
+              if (listTag) { out += "<" + listTag + ">" + buf.join("") + "</" + listTag + ">"; buf = []; listTag = null; }
+            }
+            lines.forEach(function (line) {
+              var ul = line.match(/^\s*[-*+]\s+(.*)$/);
+              var ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
+              var head = line.match(/^#{1,4}\s+(.*)$/);
+              if (ul || ol) {
+                var tag = ul ? "ul" : "ol";
+                if (listTag !== tag) { flushList(); listTag = tag; }
+                buf.push("<li>" + renderInline(escapeHtml((ul || ol)[1])) + "</li>");
+              } else {
+                flushList();
+                if (head) out += "<p><strong>" + renderInline(escapeHtml(head[1])) + "</strong></p>";
+                else out += "<p>" + renderInline(escapeHtml(line)) + "</p>";
+              }
+            });
+            flushList();
+          });
+          return out;
         }
+        while ((m = fence.exec(text)) !== null) {
+          html += prose(text.slice(last, m.index));
+          var lang = (m[1] || "").trim().split(/\s+/)[0].toLowerCase();
+          var safeLang = /^[a-z0-9_+#-]+$/.test(lang) ? lang : "";
+          html += '<div class="code-block"><div class="code-head"><span>' +
+            escapeHtml(safeLang || "código") +
+            '</span><button type="button" class="code-copy">copiar</button></div>' +
+            '<pre><code' + (safeLang ? ' class="language-' + safeLang + '"' : "") + ">" +
+            escapeHtml(m[2].replace(/\n$/, "")) + "</code></pre></div>";
+          last = m.index + m[0].length;
+          if (m[0].length === 0) fence.lastIndex++;
+        }
+        html += prose(text.slice(last));
         return html;
+      }
+      function highlightCode(root) {
+        if (!window.hljs) return;
+        root.querySelectorAll("pre code").forEach(function (el) {
+          try { hljs.highlightElement(el); } catch (e) { /* linguagem desconhecida */ }
+        });
       }
       function debounce(fn, ms) {
         var t = null;
@@ -693,7 +808,9 @@
 
         promptEl.value = "";
         autoGrow();
+        lastActualTokens = null;
         addUserMessage(text);
+        updateContextMeter();
         chatHistory.push({ role: "user", content: text });
 
         var view = addAssistantMessage(modelEl.value.trim());
@@ -734,6 +851,10 @@
         function finish(interrupted, errorMessage) {
           clearInterval(timer);
           render();
+          highlightCode(view.content);
+          if (timings) {
+            lastActualTokens = (timings.prompt_n || 0) + (timings.predicted_n || 0);
+          }
           view.root.classList.add("done");
           if (view.reasoningFold.open && contentText) view.reasoningFold.open = false;
           var wallMs = performance.now() - startedAt;
@@ -765,6 +886,7 @@
             if (!contentText && !reasoningText) view.root.remove();
             addErrorMessage(errorMessage);
           }
+          updateContextMeter();
           setGenerating(false);
           controller = null;
           promptEl.focus();
@@ -909,12 +1031,41 @@
         }
       }
 
+      /* ---------------- uso do contexto ---------------- */
+      var contextEl = $("contextSize"), ctxFill = $("ctxFill"),
+          ctxLabel = $("ctxLabel"), ctxMeter = $("ctxMeter"), ctxMini = $("ctxMini");
+      var lastActualTokens = null;  // prompt_n + predicted_n do último timings
+      function estTokens(text) {
+        return Math.ceil((text || "").length / 4);
+      }
+      function updateContextMeter() {
+        var limit = parseInt(contextEl.value, 10);
+        if (isNaN(limit) || limit <= 0) limit = 32768;
+        var used;
+        if (lastActualTokens != null) {
+          used = lastActualTokens + estTokens(promptEl.value);
+        } else {
+          used = estTokens(systemEl.value) + estTokens(promptEl.value);
+          chatHistory.forEach(function (m) { used += estTokens(m.content) + 4; });
+        }
+        var pct = Math.min(100, Math.round(used / limit * 100));
+        ctxFill.style.width = pct + "%";
+        ctxFill.className = "ctx-fill" + (pct >= 95 ? " full" : pct >= 80 ? " warn" : "");
+        ctxMeter.setAttribute("aria-valuenow", String(pct));
+        var exact = lastActualTokens != null && !promptEl.value;
+        ctxLabel.innerHTML = (exact ? "" : "≈") + "<b>" + fmtInt(used) + "</b> / " +
+          fmtInt(limit) + " tok (" + pct + "%)" +
+          (pct >= 95 ? " — contexto quase cheio" : "");
+        ctxMini.textContent = "ctx " + (exact ? "" : "≈") + fmtInt(used) + "/" +
+          fmtInt(limit) + " (" + pct + "%)";
+      }
+
       /* ---------------- eventos ---------------- */
       function autoGrow() {
         promptEl.style.height = "auto";
         promptEl.style.height = Math.min(promptEl.scrollHeight, window.innerHeight * 0.4) + "px";
       }
-      promptEl.addEventListener("input", autoGrow);
+      promptEl.addEventListener("input", function () { autoGrow(); updateContextMeter(); });
       promptEl.addEventListener("keydown", function (e) {
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
@@ -931,6 +1082,8 @@
       clearBtn.addEventListener("click", function () {
         if (generating) return;
         chatHistory = [];
+        lastActualTokens = null;
+        updateContextMeter();
         Array.prototype.slice.call(innerEl.querySelectorAll(".msg")).forEach(function (el) {
           el.remove();
         });
@@ -982,7 +1135,27 @@
         if (!document.hidden) checkHealth();
       });
 
+      contextEl.addEventListener("input", updateContextMeter);
+      contextEl.addEventListener("change", function () {
+        var v = parseInt(contextEl.value, 10);
+        if (isNaN(v)) v = 32768;
+        contextEl.value = Math.max(1024, Math.min(1048576, v));
+        updateContextMeter();
+      });
+      systemEl.addEventListener("input", function () {
+        lastActualTokens = null;
+        updateContextMeter();
+      });
+      // copiar bloco de código (delegação)
+      innerEl.addEventListener("click", function (e) {
+        var btn = e.target.closest ? e.target.closest(".code-copy") : null;
+        if (!btn) return;
+        var code = btn.closest(".code-block").querySelector("code");
+        if (code) copyText(code.textContent, btn);
+      });
+
       autoGrow();
+      updateContextMeter();
       checkHealth();
       promptEl.focus();
     </script>
