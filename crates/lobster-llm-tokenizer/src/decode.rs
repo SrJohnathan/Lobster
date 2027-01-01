@@ -16,6 +16,27 @@ const ESCAPED_SPACE: &str = "\u{2581}";
 /// desconhecidos e remove o espaço inicial do primeiro pedaço quando o modelo
 /// usa prefixo de espaço (apenas SPM).
 pub(crate) fn decode_bytes(tokenizer: &Tokenizer, ids: &[u32]) -> Result<Vec<u8>, TokenizerError> {
+    decode_bytes_with(tokenizer, ids, false)
+}
+
+/// Decodifica preservando o texto de tokens de controle e desconhecidos.
+///
+/// Usado no chat para manter marcadores como `response` e `[tool_call]` no
+/// texto entregue ao parser de raciocínio e ferramentas.
+pub(crate) fn decode_bytes_preserving_special(
+    tokenizer: &Tokenizer,
+    ids: &[u32],
+) -> Result<Vec<u8>, TokenizerError> {
+    decode_bytes_with(tokenizer, ids, true)
+}
+
+// Implementação comum; `preserve_special` mantém o texto dos tokens especiais
+// em vez de omiti-los, como em `llama_detokenize` com `remove_special = false`.
+fn decode_bytes_with(
+    tokenizer: &Tokenizer,
+    ids: &[u32],
+    preserve_special: bool,
+) -> Result<Vec<u8>, TokenizerError> {
     let mut ids = ids;
     let mut remove_space =
         matches!(&tokenizer.kind, TokenizerKind::Spm(config) if config.add_space_prefix);
@@ -35,7 +56,11 @@ pub(crate) fn decode_bytes(tokenizer: &Tokenizer, ids: &[u32]) -> Result<Vec<u8>
             .ok_or(TokenizerError::UnknownToken(id))?;
         let is_special = matches!(data.token_type, TokenType::Unknown | TokenType::Control);
         let mut piece = if is_special {
-            Vec::new()
+            if preserve_special {
+                data.text.as_bytes().to_vec()
+            } else {
+                Vec::new()
+            }
         } else {
             piece_bytes(&tokenizer.kind, id, data)?
         };

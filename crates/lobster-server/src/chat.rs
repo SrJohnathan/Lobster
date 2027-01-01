@@ -120,7 +120,7 @@ pub(crate) fn handle(
             |sampled| {
                 generated.push(sampled.token);
                 sampled_tokens.push(sampled.clone());
-                let text = state.tokenizer.decode(&generated).unwrap_or_default();
+                let text = decode_generated(state, &generated);
                 stops.find(&text).is_none()
             },
         )
@@ -134,7 +134,7 @@ pub(crate) fn handle(
             &config,
             |token| {
                 generated.push(token);
-                let text = state.tokenizer.decode(&generated).unwrap_or_default();
+                let text = decode_generated(state, &generated);
                 stops.find(&text).is_none()
             },
         )
@@ -148,10 +148,7 @@ pub(crate) fn handle(
     } else {
         serde_json::Value::Null
     };
-    let mut text = state
-        .tokenizer
-        .decode(&generated)
-        .map_err(|err| ApiError::Internal(err.to_string()))?;
+    let mut text = decode_generated(state, &generated);
     let stopped = if let Some(index) = stops.find(&text) {
         text.truncate(index);
         true
@@ -193,6 +190,16 @@ pub(crate) fn handle(
     });
     http::write_json(stream, 200, &response)?;
     Ok(())
+}
+
+// Decodifica texto gerado mantendo os marcadores de controle do Qwen4.
+fn decode_generated(state: &ServerState, ids: &[u32]) -> String {
+    let decoded = if state.template == lobster_llm_runtime::ChatTemplate::Qwen4 {
+        state.tokenizer.decode_preserving_special(ids)
+    } else {
+        state.tokenizer.decode(ids)
+    };
+    decoded.unwrap_or_default()
 }
 
 // Monta a lista `content` de logprobs do chat.
@@ -301,7 +308,7 @@ fn stream_chat(
     let mut process = |token: u32, sampled: Option<&SampledToken>| -> bool {
         timer.on_token();
         generated.push(token);
-        last_text = state.tokenizer.decode(&generated).unwrap_or_default();
+        last_text = decode_generated(state, &generated);
         let (delta, hit) = stops.process(&last_text);
         let token_logprobs = sampled.map(|s| stream_token_logprobs(state, s));
         if !delta.is_empty()

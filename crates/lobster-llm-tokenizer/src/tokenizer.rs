@@ -252,6 +252,18 @@ impl Tokenizer {
         String::from_utf8(bytes).map_err(|_| TokenizerError::InvalidUtf8)
     }
 
+    /// Decodifica ids preservando o texto de tokens de controle e desconhecidos.
+    ///
+    /// Diferente de [`decode`](Self::decode), mantém marcadores como
+    /// `response`, `[|im_start|]`, `[|im_end|]` e `[tool_call]` no texto.
+    /// BOS/EOS nas pontas continuam removidos quando configurados.
+    ///
+    /// Retorna [`TokenizerError::InvalidUtf8`] se os bytes não formarem UTF-8.
+    pub fn decode_preserving_special(&self, ids: &[u32]) -> Result<String, TokenizerError> {
+        let bytes = decode::decode_bytes_preserving_special(self, ids)?;
+        String::from_utf8(bytes).map_err(|_| TokenizerError::InvalidUtf8)
+    }
+
     /// Decodifica ids de token em bytes brutos, sem exigir UTF-8 válido.
     pub fn decode_bytes(&self, ids: &[u32]) -> Result<Vec<u8>, TokenizerError> {
         decode::decode_bytes(self, ids)

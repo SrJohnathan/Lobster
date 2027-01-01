@@ -47,7 +47,7 @@ pub(crate) fn prepare_prompt(
     } else {
         let prompt_ids = state
             .tokenizer
-            .encode(rendered, true)
+            .encode_with_special(rendered, true)
             .map_err(|err| ApiError::Internal(err.to_string()))?;
         if prompt_ids.is_empty() {
             return Err(ApiError::BadRequest(
@@ -111,4 +111,32 @@ where
             .generate_with_logprobs(session, prompt_ids, config, top_logprobs, on_token)
     }
     .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use lobster_llm_gguf::GgufFile;
+    use lobster_llm_tokenizer::Tokenizer;
+
+    #[test]
+    fn prompt_do_chat_reconhece_marcadores_de_controle() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../lobster-llm-tokenizer/tests/fixtures/qwen2/ggml-vocab-qwen2.gguf");
+        let gguf = GgufFile::open(path).expect("abrir fixture");
+        let tokenizer = Tokenizer::from_gguf(&gguf).expect("tokenizer");
+        let rendered = "<|im_start|>user\nOi<|im_end|>\n<|im_start|>assistant\n";
+        let ids = tokenizer
+            .encode_with_special(rendered, true)
+            .expect("encode");
+        let im_start = tokenizer
+            .encode_with_special("<|im_start|>", false)
+            .expect("encode")[0];
+        let im_end = tokenizer
+            .encode_with_special("<|im_end|>", false)
+            .expect("encode")[0];
+        assert_eq!(ids.iter().filter(|&&id| id == im_start).count(), 2);
+        assert_eq!(ids.iter().filter(|&&id| id == im_end).count(), 1);
+    }
 }

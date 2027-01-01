@@ -61,6 +61,11 @@ impl StopSequences {
     /// e `true` quando uma sequência de parada foi encontrada. O texto emitido
     /// é acumulado internamente; chamadas sucessivas são incrementais.
     pub fn process(&mut self, text: &str) -> (String, bool) {
+        // Uma decodificação parcial de UTF-8 pode devolver texto vazio ou mais
+        // curto que o anterior; não recuar o cursor de saída já emitido.
+        if text.len() < self.emitted {
+            return (String::new(), false);
+        }
         if self.stops.is_empty() {
             let delta = text.get(self.emitted..).unwrap_or_default().to_owned();
             self.emitted = text.len();

@@ -71,19 +71,21 @@ pub(super) fn selected(
         ));
     }
     if cache.is_quantized() {
-        // Desquantiza o cache inteiro para o caminho escalar; as posições
-        // selecionadas são um subconjunto, mas a leitura segue o layout
-        // `[n_kv, capacity, head_dim]` desquantizado.
-        let keys_cow = cache.keys();
-        let values_cow = cache.values();
-        let keys = keys_cow.as_f32().ok_or(ModelError::InvalidConfig(
-            "cache KV desquantizado deve ser F32",
-        ))?;
-        let values = values_cow.as_f32().ok_or(ModelError::InvalidConfig(
-            "cache KV desquantizado deve ser F32",
-        ))?;
+        // Desquantiza só as células selecionadas para evitar varrer a
+        // capacidade inteira (em 128k isso custa centenas de MiB por camada).
+        let keys = cache.selected_keys_f32(selected)?;
+        let values = cache.selected_values_f32(selected)?;
+        let compact: Vec<usize> = (0..selected.len()).collect();
         return selected_f32(
-            query, keys, values, selected, n_heads, n_kv, head_dim, capacity, scale,
+            query,
+            &keys,
+            &values,
+            &compact,
+            n_heads,
+            n_kv,
+            head_dim,
+            selected.len(),
+            scale,
         );
     }
     if cache.is_compact() {
@@ -183,6 +185,56 @@ fn selected_f32(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atencao_selecionada_q4_0_bate_com_f32() {
+        use crate::kv_cache::KvCacheDtype;
+
+        let (n_heads, n_kv, head_dim, capacity) = (4usize, 2usize, 32usize, 8usize);
+        let values = |seed: u64, count: usize| -> Vec<f32> {
+            let mut state = seed;
+            (0..count)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (((state >> 40) as u32) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * 0.4
+                })
+                .collect()
+        };
+        let mut wide =
+            QsaCache::new_with_compact(n_kv, head_dim, 8, 2, capacity, false).expect("cache F32");
+        let mut quantized = QsaCache::new_with_dtypes(
+            n_kv,
+            head_dim,
+            8,
+            2,
+            capacity,
+            KvCacheDtype::Q4_0,
+            KvCacheDtype::Q4_0,
+        )
+        .expect("cache Q4_0");
+        let keys = values(0xD4, n_kv * capacity * head_dim);
+        let vals = values(0xE5, n_kv * capacity * head_dim);
+        let row = n_kv * head_dim;
+        for position in 0..capacity {
+            let key_row = &keys[position * row..(position + 1) * row];
+            let value_row = &vals[position * row..(position + 1) * row];
+            wide.write_kv(position, key_row, value_row)
+                .expect("write F32");
+            quantized
+                .write_kv(position, key_row, value_row)
+                .expect("write Q4_0");
+        }
+        let query = values(0xF6, n_heads * head_dim);
+        let cells = [0usize, 2, 5, 7];
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let expected = selected(&query, &wide, &cells, n_heads, scale).expect("F32");
+        let actual = selected(&query, &quantized, &cells, n_heads, scale).expect("Q4_0");
+        for (a, e) in actual.iter().zip(&expected) {
+            assert!((a - e).abs() <= 0.1 * (1.0 + e.abs()), "{a} vs {e}");
+        }
+    }
 
     #[test]
     fn atencao_selecionada_compacta_bate_com_f32() {

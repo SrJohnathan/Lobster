@@ -37,6 +37,17 @@ fn multiplas_paradas_escolhe_a_mais_cedo_e_flush_emite_retido() {
 }
 
 #[test]
+fn texto_parcial_menor_nao_repete_o_ja_emitido() {
+    let mut stop = stops(&[]);
+    let (first, _) = stop.process("abc");
+    assert_eq!(first, "abc");
+    let (partial, _) = stop.process("");
+    assert_eq!(partial, "");
+    let (rest, _) = stop.process("abcdef");
+    assert_eq!(rest, "def");
+}
+
+#[test]
 fn valida_limite_de_quatro_paradas_e_ignora_vazias() {
     let many = StopSequences::new(["a", "b", "c", "d", "e"].iter().map(|s| (*s).to_owned()));
     assert!(matches!(many, Err(RuntimeError::InvalidSampling(_))));

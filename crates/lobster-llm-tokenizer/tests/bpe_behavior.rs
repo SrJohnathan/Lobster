@@ -67,6 +67,26 @@ fn decode_ignora_tokens_de_controle() {
 }
 
 #[test]
+fn decode_preservando_controle_mantem_marcadores_do_chat() {
+    let qwen2 = fixture_tokenizer("qwen2");
+    let im_start = qwen2
+        .encode_with_special("<|im_start|>", false)
+        .expect("encode");
+    let im_end = qwen2
+        .encode_with_special("<|im_end|>", false)
+        .expect("encode");
+    let oi = qwen2.encode("Oi", false).expect("encode");
+    let mut ids = im_start.clone();
+    ids.extend_from_slice(&oi);
+    ids.extend_from_slice(&im_end);
+    assert_eq!(qwen2.decode(&ids).expect("decode"), "Oi");
+    assert_eq!(
+        qwen2.decode_preserving_special(&ids).expect("decode"),
+        "<|im_start|>Oi<|im_end|>"
+    );
+}
+
+#[test]
 fn encode_with_special_reconhece_token_de_controle() {
     let gpt2 = fixture_tokenizer("gpt-2");
     assert_eq!(

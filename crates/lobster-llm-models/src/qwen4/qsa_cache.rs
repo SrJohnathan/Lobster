@@ -280,6 +280,29 @@ impl QsaCache {
         self.keys_dtype.is_quantized() || self.values_dtype.is_quantized()
     }
 
+    /// Lê só as células selecionadas de K como F32 compacto
+    /// `[n_kv, selected.len(), head_dim]`.
+    ///
+    /// Evita desquantizar a capacidade inteira do cache quando o indexador
+    /// atende poucas células.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro para célula fora da capacidade ou formato incompatível.
+    pub(super) fn selected_keys_f32(&self, selected: &[usize]) -> Result<Vec<f32>, ModelError> {
+        selected_rows_f32(&self.keys, selected, self.capacity, self.head_dim)
+    }
+
+    /// Lê só as células selecionadas de V como F32 compacto
+    /// `[n_kv, selected.len(), head_dim]`.
+    ///
+    /// # Errors
+    ///
+    /// Retorna o mesmo tipo de erro de [`Self::selected_keys_f32`].
+    pub(super) fn selected_values_f32(&self, selected: &[usize]) -> Result<Vec<f32>, ModelError> {
+        selected_rows_f32(&self.values, selected, self.capacity, self.head_dim)
+    }
+
     /// Escreve K e V do token na posição `position` (layout `[head, dim]`).
     pub(super) fn write_kv(
         &mut self,
@@ -428,5 +451,101 @@ impl QsaCache {
         let base = block * self.indexer_dim;
         self.index_pooled.read_into(base, out);
         Ok(())
+    }
+}
+
+// Lê as posições selecionadas de um tensor KV `[n_kv, capacity, head_dim]`
+// em layout compacto `[n_kv, selected.len(), head_dim]`, desquantizando só as
+// linhas pedidas. `selected` já precisa estar dentro da capacidade.
+fn selected_rows_f32(
+    tensor: &Tensor,
+    selected: &[usize],
+    capacity: usize,
+    head_dim: usize,
+) -> Result<Vec<f32>, ModelError> {
+    let dims = tensor.shape().dims();
+    if dims.len() != 3 || dims[1] != capacity || dims[2] != head_dim {
+        return Err(ModelError::InvalidConfig(
+            "tensor KV com forma incompatível com o cache",
+        ));
+    }
+    if selected.iter().any(|&position| position >= capacity) {
+        return Err(ModelError::InvalidConfig(
+            "célula selecionada fora da capacidade do cache",
+        ));
+    }
+    let n_kv = dims[0];
+    let total = n_kv
+        .checked_mul(selected.len())
+        .and_then(|value| value.checked_mul(head_dim))
+        .ok_or(ModelError::InvalidConfig("leitura KV excede usize"))?;
+    let mut out = vec![0.0f32; total];
+    match tensor.dtype() {
+        DType::F32 => {
+            let data = tensor
+                .as_f32()
+                .ok_or(ModelError::InvalidConfig("cache KV deve ser F32"))?;
+            copy_selected_rows(data, &mut out, selected, capacity, head_dim);
+        }
+        DType::F16 => {
+            let data = tensor
+                .as_f16()
+                .ok_or(ModelError::InvalidConfig("cache KV deve ser F16"))?;
+            let converted: Vec<f32> = data.iter().map(|value| value.to_f32()).collect();
+            copy_selected_rows(&converted, &mut out, selected, capacity, head_dim);
+        }
+        block_dtype @ (DType::Q8_0 | DType::Q4_0) => {
+            let bytes = tensor
+                .as_bytes()
+                .ok_or(ModelError::InvalidConfig("cache KV deve ser quantizado"))?;
+            let block_values = block_dtype.block_values();
+            let block_bytes = block_dtype.block_bytes();
+            if head_dim % block_values != 0 {
+                return Err(ModelError::InvalidConfig(
+                    "head_dim não é múltiplo do bloco do KV quantizado",
+                ));
+            }
+            let row_bytes = head_dim / block_values * block_bytes;
+            let row_stride = selected.len() * head_dim;
+            for kv in 0..n_kv {
+                for (slot, &position) in selected.iter().enumerate() {
+                    let elem = (kv * capacity + position) * head_dim;
+                    let byte = elem / block_values * block_bytes;
+                    let src = &bytes[byte..byte + row_bytes];
+                    let dst = &mut out[kv * row_stride + slot * head_dim..][..head_dim];
+                    let result = match block_dtype {
+                        DType::Q8_0 => lobster_core_quant::q8_0::dequantize_row(src, dst),
+                        DType::Q4_0 => lobster_core_quant::q4_0::dequantize_row(src, dst),
+                        _ => unreachable!("formato quantizado garantido acima"),
+                    };
+                    result.map_err(|_| ModelError::InvalidConfig("falha ao ler KV quantizado"))?;
+                }
+            }
+        }
+        _ => {
+            return Err(ModelError::InvalidConfig(
+                "tipo do cache KV incompatível com a atenção",
+            ));
+        }
+    }
+    Ok(out)
+}
+
+// Copia as células selecionadas de um tensor F32 `[n_kv, capacity, head_dim]`.
+fn copy_selected_rows(
+    data: &[f32],
+    out: &mut [f32],
+    selected: &[usize],
+    capacity: usize,
+    head_dim: usize,
+) {
+    let n_kv = data.len() / (capacity * head_dim);
+    let row_stride = selected.len() * head_dim;
+    for kv in 0..n_kv {
+        for (slot, &position) in selected.iter().enumerate() {
+            let src = (kv * capacity + position) * head_dim;
+            let dst = kv * row_stride + slot * head_dim;
+            out[dst..dst + head_dim].copy_from_slice(&data[src..src + head_dim]);
+        }
     }
 }
