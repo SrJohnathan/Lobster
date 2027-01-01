@@ -227,14 +227,15 @@ fn quantized_product(
             q8_0_activation_blocks(op, input, matrix.cols, batch)?,
         )
     } else if multi {
-        let shader = match matrix.dtype {
-            DType::Q4_K => ShaderKind::MatMulQ4KMulti,
-            DType::Q6_K => ShaderKind::MatMulQ6KMulti,
-            _ => ShaderKind::MatMulQuantMulti,
+        // O kernel Q4_K em lote processa 2 linhas por grupo de trabalho.
+        let (shader, rows_grid) = match matrix.dtype {
+            DType::Q4_K => (ShaderKind::MatMulQ4KMulti, rows_u32.div_ceil(2)),
+            DType::Q6_K => (ShaderKind::MatMulQ6KMulti, rows_u32),
+            _ => (ShaderKind::MatMulQuantMulti, rows_u32),
         };
         (
             shader,
-            [rows_u32, batch_u32.div_ceil(4), 1],
+            [rows_grid, batch_u32.div_ceil(4), 1],
             dense_to_f32_bytes(input),
         )
     } else {

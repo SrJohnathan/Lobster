@@ -13,8 +13,10 @@ use crate::args;
 pub struct BenchOptions {
     /// Caminho do arquivo GGUF.
     pub path: PathBuf,
-    /// GGUF separado só com o bloco MTP do Qwen4 (`--mtp-file`).
+    /// GGUF assistant separado para Gemma 4 ou Qwen4 (`--mtp-file`).
     pub mtp_file: Option<PathBuf>,
+    /// Tokens candidatos por rodada MTP (1 por padrão; de 1 a 16).
+    pub mtp_drafts: Option<usize>,
     /// Quantidade de tokens processados no prefill.
     pub prompt_tokens: usize,
     /// Quantidade de passos de decode medidos.
@@ -46,6 +48,7 @@ impl BenchOptions {
         Self {
             path,
             mtp_file: None,
+            mtp_drafts: None,
             prompt_tokens: 32,
             gen_tokens: 16,
             context: 256,
@@ -79,6 +82,9 @@ impl BenchOptions {
             ));
         }
         args::validate_batch_sizes(self.batch, self.ubatch)?;
+        if let Some(drafts) = self.mtp_drafts {
+            args::validate_mtp_drafts(drafts)?;
+        }
         Ok(())
     }
 }
@@ -99,7 +105,7 @@ fn parse_usize(flag: &str, value: Option<&String>) -> Result<usize, String> {
 pub fn parse(args: &[String]) -> Result<BenchOptions, String> {
     let Some(first) = args.first() else {
         return Err(
-            "uso: lobster bench <arquivo.gguf> [--prompt N] [--gen N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu] [--vulkan-cache-mb N] [--mtp-file ARQ]"
+            "uso: lobster bench <arquivo.gguf> [--prompt N] [--gen N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu] [--vulkan-cache-mb N] [--mtp-file ARQ] [--mtp-draft N]"
                 .to_owned(),
         );
     };
@@ -113,6 +119,7 @@ pub fn parse(args: &[String]) -> Result<BenchOptions, String> {
         let value = args.get(index + 1);
         match flag {
             "--mtp-file" => options.mtp_file = Some(args::parse_path(flag, value)?),
+            "--mtp-draft" => options.mtp_drafts = Some(parse_usize(flag, value)?),
             "--prompt" => options.prompt_tokens = parse_usize(flag, value)?,
             "--gen" => options.gen_tokens = parse_usize(flag, value)?,
             "--context" => options.context = parse_usize(flag, value)?,
@@ -175,6 +182,7 @@ pub fn run(options: &BenchOptions) -> Result<(), String> {
         options.ubatch,
         options.cache_type_k,
         options.cache_type_v,
+        options.mtp_drafts,
     )?;
     let load_s = load_start.elapsed().as_secs_f64();
 
@@ -268,9 +276,16 @@ mod tests {
             parse(&args(&["m.gguf", "--vulkan-cache-mb", "512"])).expect("orçamento Vulkan");
         assert_eq!(options.vulkan_cache_bytes, Some(512 << 20));
 
-        let options =
-            parse(&args(&["m.gguf", "--mtp-file", "mtp.gguf"])).expect("arquivo MTP separado");
+        let options = parse(&args(&[
+            "m.gguf",
+            "--mtp-file",
+            "mtp.gguf",
+            "--mtp-draft",
+            "4",
+        ]))
+        .expect("arquivo MTP separado");
         assert_eq!(options.mtp_file, Some(PathBuf::from("mtp.gguf")));
+        assert_eq!(options.mtp_drafts, Some(4));
     }
 
     #[test]
@@ -286,5 +301,6 @@ mod tests {
         assert!(parse(&args(&["m.gguf", "--vulkan-cache-mb", "0"])).is_err());
         assert!(parse(&args(&["m.gguf", "--vulkan-cache-mb", "x"])).is_err());
         assert!(parse(&args(&["m.gguf", "--mtp-file"])).is_err());
+        assert!(parse(&args(&["m.gguf", "--mtp-draft", "0"])).is_err());
     }
 }

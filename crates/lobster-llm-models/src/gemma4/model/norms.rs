@@ -53,6 +53,32 @@ impl LayerNorms {
 }
 
 impl ModelNorms {
+    /// Lista os tensores das normas para pré-carga no cache de pesos.
+    ///
+    /// O plano residente resolve as normas pelo cache pelo `content_id`; sem
+    /// pré-carregá-las elas entram como misses durante o decode e ainda
+    /// expulsam pesos maiores por falta de orçamento.
+    pub(crate) fn all_tensors(&self) -> Vec<&Tensor> {
+        let mut tensors = Vec::with_capacity(self.layers.len() * 8 + 2);
+        tensors.push(&self.output);
+        tensors.push(&self.per_norm);
+        for layer in &self.layers {
+            tensors.extend([
+                &layer.attn,
+                &layer.attn_post,
+                &layer.ffn,
+                &layer.ffn_post,
+                &layer.post,
+                &layer.q,
+                &layer.v_ones,
+            ]);
+            if let Some(k) = &layer.k {
+                tensors.push(k);
+            }
+        }
+        tensors
+    }
+
     // Monta todas as normas do modelo na mesma ordem das camadas.
     pub(crate) fn new(
         layers: &[super::Layer],

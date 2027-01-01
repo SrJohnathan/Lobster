@@ -112,16 +112,29 @@ fn ensure_scores(
     Ok((buffer, size))
 }
 
-/// Indica se a atenção de um token usa a variante larga (256 threads).
+/// Comprimento efetivo de posições a partir do qual a variante larga
+/// (256 threads) passa a ser mais rápida que a de 64 threads em um token.
 ///
-/// `LOBSTER_ATTN_WIDE=0` força a variante de 64 threads, para comparação A/B.
-fn wide_attention_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
+/// Medições no Gemma 4 E2B (RX 7600), média por camada: com ~5 posições a
+/// de 64 threads leva 14-18 us contra 50-70 us da larga (custo fixo maior);
+/// com ~63 posições, 73 us contra 39 us; com ~270, 210 us contra 110 us.
+const WIDE_MIN_LEN: usize = 48;
+
+/// Escolhe a variante da atenção de um token pelo comprimento efetivo.
+///
+/// `LOBSTER_ATTN_WIDE=0` força a de 64 threads e `=1` força a larga, para
+/// comparação A/B; sem a variável decide pelo limite `WIDE_MIN_LEN`.
+fn wide_attention_selected(effective_len: usize) -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *OVERRIDE.get_or_init(|| {
         std::env::var("LOBSTER_ATTN_WIDE")
-            .map(|value| value != "0")
-            .unwrap_or(true)
-    })
+            .ok()
+            .map(|value| value != "0" && !value.is_empty())
+    });
+    match forced {
+        Some(value) => value,
+        None => effective_len >= WIDE_MIN_LEN,
+    }
 }
 
 /// Implementação comum de atenção (query única ou lote).
@@ -236,7 +249,11 @@ fn attention_impl(
         // Com um token só há `n_heads` grupos de trabalho; a variante larga
         // (256 threads) ocupa mais a GPU. Em lote os grupos já sobram e a de
         // 64 threads mantém mais trabalho por grupo.
-        let kind = if batch == 1 && wide_attention_enabled() {
+        let effective_len = match window {
+            Some(value) => max_len.min(value),
+            None => max_len,
+        };
+        let kind = if batch == 1 && wide_attention_selected(effective_len) {
             ShaderKind::AttentionFlashWide
         } else {
             ShaderKind::AttentionFlash

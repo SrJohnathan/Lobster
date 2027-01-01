@@ -43,6 +43,8 @@ pub struct Runtime {
     /// Tipos de armazenamento do KV das sessões criadas a partir daqui.
     kv_keys_dtype: KvCacheDtype,
     kv_values_dtype: KvCacheDtype,
+    /// Tokens candidatos explícitos por rodada MTP; `None` usa o padrão do modelo.
+    mtp_drafts: Option<usize>,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -320,6 +322,7 @@ impl Runtime {
             batch_logical: None,
             kv_keys_dtype: kv_default,
             kv_values_dtype: kv_default,
+            mtp_drafts: None,
         })
     }
 
@@ -431,6 +434,28 @@ impl Runtime {
     #[must_use]
     pub fn kv_cache_dtypes(&self) -> (KvCacheDtype, KvCacheDtype) {
         (self.kv_keys_dtype, self.kv_values_dtype)
+    }
+
+    /// Define quantos tokens candidatos o assistant MTP propõe por rodada.
+    ///
+    /// Valores aceitos vão de 1 a 16. Isso controla tokens candidatos,
+    /// não a quantidade de camadas internas do assistant. Sem esta chamada,
+    /// Gemma 4 usa 1 e Qwen4 mantém sua configuração padrão.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro se `drafts` estiver fora de `1..=16`.
+    pub fn set_mtp_drafts(&mut self, drafts: usize) -> Result<(), RuntimeError> {
+        if !(1..=16).contains(&drafts) {
+            return Err(ModelError::InvalidConfig("--mtp-draft precisa estar entre 1 e 16").into());
+        }
+        if !self.model.has_mtp() {
+            return Err(
+                ModelError::InvalidConfig("--mtp-draft exige um assistant MTP carregado").into(),
+            );
+        }
+        self.mtp_drafts = Some(drafts);
+        Ok(())
     }
 
     /// Cria uma sessão vazia com KV cache de capacidade `capacity`.
@@ -569,6 +594,9 @@ impl Runtime {
             return Err(ModelError::EmptyPrompt.into());
         }
         let sampler = Sampler::new(config.sampling.clone())?;
+        if self.can_use_gemma4_mtp(session, &config.sampling) {
+            return self.generate_gemma4_mtp(session, prompt, config, on_token);
+        }
         if self.can_use_qwen4_mtp(session, &config.sampling) {
             return self.generate_qwen4_mtp(session, prompt, config, sampler, on_token);
         }

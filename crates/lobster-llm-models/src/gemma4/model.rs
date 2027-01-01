@@ -9,11 +9,12 @@ use crate::{
     weights::{load_bf16_compact, load_f32_compact, load_tensor},
 };
 
-use super::{Gemma4Cache, Gemma4Config, math, per_layer::TokenTable};
+use super::{Gemma4Cache, Gemma4Config, math, mtp::Gemma4Assistant, per_layer::TokenTable};
 
 pub(super) mod batch;
 pub(super) mod batch_scratch;
 pub(super) mod forward;
+pub(super) mod mtp;
 pub(super) mod norms;
 pub(super) mod scratch;
 
@@ -53,6 +54,7 @@ pub struct Gemma4Model {
     pub(super) rope_local: Vec<f32>,
     pub(super) rope_global: Vec<f32>,
     pub(super) layers: Vec<Layer>,
+    pub(super) assistant: Option<Gemma4Assistant>,
     /// Tensores das normas usados pelo plano residente.
     pub(super) norms: ModelNorms,
     /// Tokens por lote de prefill (micro-lote físico, `-ub`); inicializado
@@ -197,6 +199,7 @@ impl Gemma4Model {
             rope_global,
             layers,
             norms,
+            assistant: None,
             prefill_chunk: batch::prefill_chunk(),
         })
     }
@@ -278,6 +281,9 @@ impl Gemma4Model {
             weights.push(&layer.input_gate);
             weights.push(&layer.projection);
         }
+        // Normas 1-D do plano residente: pequenas, mas resolvidas pelo cache
+        // de pesos; pré-carregá-las evita misses e evicções no decode.
+        weights.extend(self.norms.all_tensors());
         backend.preload_weights(&weights)?;
         // Apenas tensores consumidos por mat_vec/mat_mul entram no repack.
         let mut linear: Vec<&Tensor> = Vec::with_capacity(self.layers.len() * 9 + 2);
@@ -299,6 +305,9 @@ impl Gemma4Model {
             linear.push(&layer.projection);
         }
         backend.preload_linear_weights(&linear)?;
+        if let Some(assistant) = &self.assistant {
+            assistant.preload(backend)?;
+        }
         Ok(())
     }
 

@@ -4,8 +4,8 @@ use lobster_core_backend::{BackendError, DevicePlan, DeviceTensorId, RopeParams}
 use lobster_core_tensor::{DType, Shape, Tensor};
 
 use crate::plan::{
-    VulkanPlan, attention, delta, elementwise, epilogue, group, hc, kv, product, qsa, record, rope,
-    tensor,
+    VulkanPlan, argmax, attention, delta, elementwise, epilogue, group, hc, kv, product, qsa,
+    record, rope, tensor,
 };
 
 impl DevicePlan for VulkanPlan<'_> {
@@ -373,6 +373,14 @@ impl DevicePlan for VulkanPlan<'_> {
         )
     }
 
+    fn argmax_rows(
+        &mut self,
+        input: DeviceTensorId,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        argmax::argmax_rows(self, input, output)
+    }
+
     fn request_readback(&mut self, tensor_id: DeviceTensorId) -> Result<(), BackendError> {
         tensor::request_readback(self, tensor_id)
     }
@@ -412,6 +420,19 @@ impl DevicePlan for VulkanPlan<'_> {
         hc::hc_sigmoid_mix(self, xn, gate, streams, width, scale, output)
     }
 
+    fn hc_sigmoid_mix_batch(
+        &mut self,
+        xn: DeviceTensorId,
+        gate: DeviceTensorId,
+        batch: usize,
+        streams: usize,
+        width: usize,
+        scale: f32,
+        output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        hc::hc_sigmoid_mix_batch(self, xn, gate, batch, streams, width, scale, output)
+    }
+
     fn hc_combine(
         &mut self,
         residual: DeviceTensorId,
@@ -420,6 +441,17 @@ impl DevicePlan for VulkanPlan<'_> {
         width: usize,
     ) -> Result<(), BackendError> {
         hc::hc_combine(self, residual, block, inject, width)
+    }
+
+    fn hc_combine_batch(
+        &mut self,
+        residual: DeviceTensorId,
+        block: DeviceTensorId,
+        inject: DeviceTensorId,
+        batch: usize,
+        width: usize,
+    ) -> Result<(), BackendError> {
+        hc::hc_combine_batch(self, residual, block, inject, batch, width)
     }
 
     fn silu_scaled(

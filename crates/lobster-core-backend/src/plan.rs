@@ -536,6 +536,24 @@ pub trait DevicePlan {
         Ok(())
     }
 
+    /// Registra o argmax por linha de `input` `[linhas, colunas]` F32 em
+    /// `output` `[linhas, 2]` F32, gravando `(índice, valor)` por linha.
+    ///
+    /// Ignora `NaN` e, em empates, mantém o menor índice (o mesmo critério do
+    /// argmax greedy do runtime) sobre os valores recebidos. A implementação
+    /// padrão retorna erro; backends com plano residente podem oferecer o
+    /// kernel para evitar trazer o vetor inteiro de logits ao host.
+    fn argmax_rows(
+        &mut self,
+        _input: DeviceTensorId,
+        _output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "argmax_rows",
+            detail: "backend não calcula argmax no plano".to_owned(),
+        })
+    }
+
     /// Marca um tensor para leitura pelo host após [`commit`](Self::commit).
     fn request_readback(&mut self, tensor: DeviceTensorId) -> Result<(), BackendError>;
 
@@ -591,6 +609,29 @@ pub trait DevicePlan {
         })
     }
 
+    /// Como [`hc_sigmoid_mix`](Self::hc_sigmoid_mix), mas para `batch`
+    /// tokens: `xn`/`gate` têm `batch * streams * width` valores (um bloco
+    /// de `streams * width` por token) e `output` tem `batch * width`.
+    /// A soma por token segue a mesma ordem de
+    /// [`hc_sigmoid_mix`](Self::hc_sigmoid_mix). A implementação padrão
+    /// retorna erro.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_sigmoid_mix_batch(
+        &mut self,
+        _xn: DeviceTensorId,
+        _gate: DeviceTensorId,
+        _batch: usize,
+        _streams: usize,
+        _width: usize,
+        _scale: f32,
+        _output: DeviceTensorId,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "hc_sigmoid_mix_batch",
+            detail: "backend não implementa mistura com gate em lote no plano".to_owned(),
+        })
+    }
+
     /// Registra o combine no lugar:
     /// `residual[s * width + g] += block[g] * 2 * sigmoid(inject[s])`.
     ///
@@ -605,6 +646,24 @@ pub trait DevicePlan {
         Err(BackendError::ExecutionFailed {
             op: "hc_combine",
             detail: "backend não implementa combine no plano".to_owned(),
+        })
+    }
+
+    /// Como [`hc_combine`](Self::hc_combine), mas para `batch` tokens:
+    /// `residual` tem `batch * streams * width` valores, `block` tem
+    /// `batch * width` e `inject` tem `batch * streams` (um bloco por token,
+    /// na ordem dos tokens). A implementação padrão retorna erro.
+    fn hc_combine_batch(
+        &mut self,
+        _residual: DeviceTensorId,
+        _block: DeviceTensorId,
+        _inject: DeviceTensorId,
+        _batch: usize,
+        _width: usize,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::ExecutionFailed {
+            op: "hc_combine_batch",
+            detail: "backend não implementa combine em lote no plano".to_owned(),
         })
     }
 

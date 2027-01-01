@@ -8,6 +8,8 @@ use lobster_llm_models::{
     Gemma4Cache, Gemma4Model, KvCache, KvCacheDtype, LlamaConfig, LlamaModel, ModelError,
 };
 
+mod mtp;
+
 pub(crate) enum Model {
     Llama(Box<LlamaModel>),
     Gemma4(Box<Gemma4Model>),
@@ -38,8 +40,9 @@ impl Model {
     }
 
     /// Como [`load`](Self::load), com o bloco MTP lido de um GGUF separado
-    /// quando informado (só existe para o Qwen4; nas demais arquiteturas o
-    /// conjunto extra é ignorado).
+    /// quando informado. O arquivo separado só existe para o Qwen4
+    /// (`qwen4exp`); nas demais arquiteturas ele é erro explícito, para o
+    /// `--mtp-file` nunca ser ignorado em silêncio.
     pub(crate) fn load_with_mtp(
         set: &GgufSet,
         mtp_set: Option<&GgufSet>,
@@ -48,6 +51,23 @@ impl Model {
             Ok(Self::Qwen4(Box::new(Qwen4Model::from_gguf_with_mtp(
                 set, mtp_set,
             )?)))
+        } else if set.metadata().get_str("general.architecture") == Some("gemma4") {
+            let Some(mtp_set) = mtp_set else {
+                return Self::load_file(set.primary());
+            };
+            if mtp_set.metadata().get_str("general.architecture") != Some("gemma4-assistant") {
+                return Err(ModelError::InvalidConfig(
+                    "--mtp-file do Gemma 4 precisa ser gemma4-assistant",
+                ));
+            }
+            Ok(Self::Gemma4(Box::new(Gemma4Model::from_gguf_with_mtp(
+                set.primary(),
+                mtp_set.primary(),
+            )?)))
+        } else if mtp_set.is_some() {
+            Err(ModelError::InvalidConfig(
+                "--mtp-file só é suportado para Gemma 4 e Qwen4",
+            ))
         } else {
             Self::load_file(set.primary())
         }

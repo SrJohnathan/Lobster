@@ -10,7 +10,7 @@ use std::fs;
 use std::path::PathBuf;
 
 /// Shaders na ordem dos índices de `ShaderKind` (sem a extensão `.wgsl`).
-const SHADERS: [&str; 48] = [
+const SHADERS: [&str; 51] = [
     "mat_mul_dense",
     "mat_mul_quant",
     "rms_norm",
@@ -59,6 +59,9 @@ const SHADERS: [&str; 48] = [
     "indexer_pool",
     "attention_selected_q4_0",
     "dot_f32_rows",
+    "hc_sigmoid_mix_batch",
+    "hc_combine_batch",
+    "argmax_rows",
 ];
 
 fn main() {

@@ -5,10 +5,12 @@ use lobster_llm_gguf::{ArrayValue, GgufFile, MetadataValue};
 use crate::config::{Architecture, LlamaConfig, optional_f32, optional_u32, required_u32};
 use crate::error::ModelError;
 
+mod argmax;
 mod cache;
 mod device_forward;
 mod math;
 mod model;
+mod mtp;
 mod per_layer;
 mod profile;
 #[cfg(target_arch = "x86_64")]
@@ -16,6 +18,7 @@ mod simd;
 
 pub use cache::Gemma4Cache;
 pub use model::Gemma4Model;
+pub use mtp::Gemma4MtpWorkspace;
 pub use profile::{enable as profile_enable, take as profile_take};
 
 /// Dimensões do Gemma 4 e configuração de atenção de cada bloco.

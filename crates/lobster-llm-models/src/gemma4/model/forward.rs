@@ -8,6 +8,12 @@ use crate::ModelError;
 use super::super::{Gemma4Cache, math, profile};
 use super::{Gemma4Model, LinearWorkspace, TokenScratch};
 
+/// Saídas opcionais de um passo do transformer, antes e depois da norma final.
+pub(super) struct TokenOutputs<'a> {
+    pub(super) logits: Option<&'a mut Tensor>,
+    pub(super) hidden: Option<&'a mut Vec<f32>>,
+}
+
 impl Gemma4Model {
     // Calcula um token e só avança o cache após concluir todas as camadas.
     pub(super) fn forward_token(
@@ -40,19 +46,29 @@ impl Gemma4Model {
         logits: Option<&mut Tensor>,
     ) -> Result<(), ModelError> {
         let mut scratch = cache.take_scratch();
-        let result = self.forward_input_with(backend, token, input, cache, logits, &mut scratch);
+        let result = self.forward_input_with(
+            backend,
+            token,
+            input,
+            cache,
+            TokenOutputs {
+                logits,
+                hidden: None,
+            },
+            &mut scratch,
+        );
         cache.put_scratch(scratch);
         result
     }
 
     // Corpo do passo de um token, reaproveitando os buffers do workspace.
-    fn forward_input_with(
+    pub(super) fn forward_input_with(
         &self,
         backend: &dyn Backend,
         token: usize,
         input: &[f32],
         cache: &mut Gemma4Cache,
-        logits: Option<&mut Tensor>,
+        outputs: TokenOutputs<'_>,
         scratch: &mut TokenScratch,
     ) -> Result<(), ModelError> {
         let c = &self.config;
@@ -254,8 +270,16 @@ impl Gemma4Model {
                 *a = (*a + *b) * layer.scale;
             }
         }
-        if let Some(logits) = logits {
+        // O hidden consumido pelo assistant MTP é o estado pós-norma final,
+        // como na referência (transformers/vLLM/llama.cpp).
+        if outputs.hidden.is_some() || outputs.logits.is_some() {
             math::rms(&mut scratch.x, Some(&self.output_norm), s.rms_epsilon);
+        }
+        if let Some(hidden) = outputs.hidden {
+            hidden.clear();
+            hidden.extend_from_slice(&scratch.x);
+        }
+        if let Some(logits) = outputs.logits {
             let input = Tensor::from_f32(Shape::new(vec![embd]), std::mem::take(&mut scratch.x))?;
             backend.mat_vec(
                 self.output.as_ref().unwrap_or(&self.embedding),

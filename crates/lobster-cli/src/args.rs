@@ -81,6 +81,14 @@ pub(crate) fn validate_batch_sizes(
     Ok(())
 }
 
+/// Valida o número de tokens candidatos por rodada MTP.
+pub(crate) fn validate_mtp_drafts(drafts: usize) -> Result<(), String> {
+    if !(1..=16).contains(&drafts) {
+        return Err("--mtp-draft precisa estar entre 1 e 16".to_owned());
+    }
+    Ok(())
+}
+
 /// Lê um caminho de opção (`--mtp-file ARQ`).
 pub(crate) fn parse_path(flag: &str, value: Option<&String>) -> Result<std::path::PathBuf, String> {
     let value = value.ok_or_else(|| format!("{flag} exige um caminho"))?;
@@ -120,6 +128,7 @@ pub(crate) fn apply_batch_and_kv(
     ubatch: Option<usize>,
     cache_type_k: Option<KvCacheDtype>,
     cache_type_v: Option<KvCacheDtype>,
+    mtp_drafts: Option<usize>,
 ) -> Result<(), String> {
     if batch.is_some() || ubatch.is_some() {
         runtime
@@ -129,6 +138,11 @@ pub(crate) fn apply_batch_and_kv(
     if cache_type_k.is_some() || cache_type_v.is_some() {
         runtime
             .set_kv_cache_dtypes(cache_type_k, cache_type_v)
+            .map_err(|err| err.to_string())?;
+    }
+    if let Some(drafts) = mtp_drafts {
+        runtime
+            .set_mtp_drafts(drafts)
             .map_err(|err| err.to_string())?;
     }
     Ok(())

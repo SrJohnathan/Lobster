@@ -17,6 +17,7 @@ use crate::model_dispatch::{Cache, Model};
 use crate::runtime::{Runtime, Session};
 use crate::sampling::{GenerationConfig, SampledToken, Sampler, SamplingParams};
 
+mod gemma4;
 mod support;
 use support::{
     MtpStart, argmax_logits, is_plain_greedy, mtp_enabled, mtp_max_drafts, mtp_stats_enabled,
@@ -48,9 +49,28 @@ impl<F: FnMut(&SampledToken) -> bool> TokenSink for LogprobsSink<F> {
 }
 
 impl Runtime {
+    // Ativa MTP Gemma 4 para prompts novos quando há assistant compatível.
+    pub(super) fn can_use_gemma4_mtp(&self, session: &Session, sampling: &SamplingParams) -> bool {
+        gemma4::can_use(self, session, sampling)
+    }
+
+    /// Gera greedy usando o assistant Gemma 4 e verificação pelo modelo-alvo.
+    pub(super) fn generate_gemma4_mtp<F>(
+        &self,
+        session: &mut Session,
+        prompt: &[u32],
+        config: &GenerationConfig,
+        on_token: F,
+    ) -> Result<Vec<u32>, RuntimeError>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        gemma4::generate(self, session, prompt, config, on_token)
+    }
+
     // Indica se o caminho especulativo MTP pode atender esta geração.
     pub(super) fn can_use_qwen4_mtp(&self, session: &Session, sampling: &SamplingParams) -> bool {
-        if !mtp_enabled() || !session.is_empty() {
+        if !(mtp_enabled() || self.mtp_drafts.is_some()) || !session.is_empty() {
             return false;
         }
         // No caminho híbrido (Vulkan + tronco CPU) o rascunho roda no plano
@@ -188,7 +208,10 @@ impl Runtime {
             if start >= capacity {
                 return Err(ModelError::ContextLengthExceeded { capacity }.into());
             }
-            let max_drafts = mtp_max_drafts().min(capacity - start - 1);
+            let max_drafts = self
+                .mtp_drafts
+                .unwrap_or_else(mtp_max_drafts)
+                .min(capacity - start - 1);
             mtp_cache.truncate(start)?;
             let mut drafts = Vec::with_capacity(max_drafts);
             let mut draft_token = pending_token;

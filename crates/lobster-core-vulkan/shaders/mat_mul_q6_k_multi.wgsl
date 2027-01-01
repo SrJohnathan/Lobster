@@ -75,10 +75,11 @@ fn q6_quarter(ql_word: u32, qh_word: u32, byte: u32, nibble_shift: u32, qh_shift
     return f32(i32(ql | (qh << 4u)) - 32);
 }
 
-// Contribuição de um chunk Q6_K (32 valores) para os 4 tokens do grupo.
+// Contribuição de um chunk Q6_K (32 valores) para os `tokens` ativos do grupo.
 fn chunk_q6_k_multi(
     offset: u32,
     sub: u32,
+    tokens: u32,
     x0: u32,
     x1: u32,
     x2: u32,
@@ -108,12 +109,16 @@ fn chunk_q6_k_multi(
         if (k >= 4u) {
             sc = sc1;
         }
-        acc = vec4<f32>(
-            acc.x + dot(q, input[x0 + k]) * sc,
-            acc.y + dot(q, input[x1 + k]) * sc,
-            acc.z + dot(q, input[x2 + k]) * sc,
-            acc.w + dot(q, input[x3 + k]) * sc,
-        );
+        acc.x = acc.x + dot(q, input[x0 + k]) * sc;
+        if (tokens > 1u) {
+            acc.y = acc.y + dot(q, input[x1 + k]) * sc;
+        }
+        if (tokens > 2u) {
+            acc.z = acc.z + dot(q, input[x2 + k]) * sc;
+        }
+        if (tokens > 3u) {
+            acc.w = acc.w + dot(q, input[x3 + k]) * sc;
+        }
     }
     return acc * d;
 }
@@ -132,6 +137,7 @@ fn main(
     if (row >= rows || base >= batch) {
         return;
     }
+    let tokens = min(4u, batch - base);
     let t0 = base;
     let t1 = min(base + 1u, batch - 1u);
     let t2 = min(base + 2u, batch - 1u);
@@ -157,6 +163,7 @@ fn main(
             + chunk_q6_k_multi(
                 offset,
                 sub,
+                tokens,
                 x0_base + step,
                 x1_base + step,
                 x2_base + step,

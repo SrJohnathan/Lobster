@@ -23,8 +23,8 @@ mod workspace;
 pub use config::{Architecture, LlamaConfig};
 pub use error::ModelError;
 pub use gemma4::{
-    Gemma4Cache, Gemma4Config, Gemma4Model, profile_enable as gemma4_profile_enable,
-    profile_take as gemma4_profile_take,
+    Gemma4Cache, Gemma4Config, Gemma4Model, Gemma4MtpWorkspace,
+    profile_enable as gemma4_profile_enable, profile_take as gemma4_profile_take,
 };
 pub use kv_cache::{KvCache, KvCacheDtype};
 pub use llama::LlamaModel;

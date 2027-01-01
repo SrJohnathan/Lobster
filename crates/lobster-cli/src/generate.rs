@@ -19,8 +19,10 @@ pub struct GenerateOptions {
     pub path: PathBuf,
     /// GGUF do projetor visual LLaVA.
     pub mmproj: Option<PathBuf>,
-    /// GGUF separado só com o bloco MTP do Qwen4 (`--mtp-file`).
+    /// GGUF assistant separado para Gemma 4 ou Qwen4 (`--mtp-file`).
     pub mtp_file: Option<PathBuf>,
+    /// Tokens candidatos por rodada MTP (1 por padrão; de 1 a 16).
+    pub mtp_drafts: Option<usize>,
     /// Imagem local inserida no marcador `<image>`.
     pub image: Option<PathBuf>,
     /// Prompt de texto (completion cru, sem template de conversa).
@@ -60,6 +62,7 @@ impl GenerateOptions {
             path,
             mmproj: None,
             mtp_file: None,
+            mtp_drafts: None,
             image: None,
             prompt,
             max_tokens: 32,
@@ -94,6 +97,9 @@ impl GenerateOptions {
             return Err("o prompt multimodal exige exatamente um marcador <image>".to_owned());
         }
         args::validate_batch_sizes(self.batch, self.ubatch)?;
+        if let Some(drafts) = self.mtp_drafts {
+            args::validate_mtp_drafts(drafts)?;
+        }
         self.sampling.validate().map_err(|err| err.to_string())?;
         StopSequences::new(self.stop.clone()).map_err(|err| err.to_string())?;
         Ok(())
@@ -107,7 +113,7 @@ impl GenerateOptions {
 /// Retorna mensagem de uso ou validação para argumentos inválidos.
 pub fn parse(args: &[String]) -> Result<GenerateOptions, String> {
     let Some(first) = args.first() else {
-        return Err("uso: lobster generate <arquivo.gguf> --prompt TEXTO [--max N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu] [--vision-backend cpu|gpu] [--vulkan-cache-mb N] [--mtp-file ARQ] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed N]".to_owned());
+        return Err("uso: lobster generate <arquivo.gguf> --prompt TEXTO [--max N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu] [--vision-backend cpu|gpu] [--vulkan-cache-mb N] [--mtp-file ARQ] [--mtp-draft N] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed N]".to_owned());
     };
     if first.starts_with('-') {
         return Err("informe o arquivo GGUF antes das opções".to_owned());
@@ -134,6 +140,7 @@ pub fn parse(args: &[String]) -> Result<GenerateOptions, String> {
                 options.mmproj = Some(PathBuf::from(value.ok_or("--mmproj exige um caminho")?))
             }
             "--mtp-file" => options.mtp_file = Some(args::parse_path(flag, value)?),
+            "--mtp-draft" => options.mtp_drafts = Some(args::parse_usize(flag, value)?),
             "--image" => {
                 options.image = Some(PathBuf::from(value.ok_or("--image exige um caminho")?))
             }
@@ -197,6 +204,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         options.ubatch,
         options.cache_type_k,
         options.cache_type_v,
+        options.mtp_drafts,
     )?;
 
     let vision_prompt = if options.mmproj.is_some() {
@@ -361,9 +369,12 @@ mod tests {
             "x",
             "--mtp-file",
             "mtp.gguf",
+            "--mtp-draft",
+            "4",
         ]))
         .expect("arquivo MTP separado");
         assert_eq!(options.mtp_file, Some(PathBuf::from("mtp.gguf")));
+        assert_eq!(options.mtp_drafts, Some(4));
         assert!(parse(&args(&["m.gguf", "--prompt", "x", "--mtp-file"])).is_err());
     }
 
@@ -377,6 +388,7 @@ mod tests {
         assert!(parse(&args(&["m.gguf", "--prompt", "x", "--temp", "abc"])).is_err());
         assert!(parse(&args(&["m.gguf", "--prompt", "x", "--temp", "-1"])).is_err());
         assert!(parse(&args(&["m.gguf", "--prompt", "x", "--threads", "0"])).is_err());
+        assert!(parse(&args(&["m.gguf", "--prompt", "x", "--mtp-draft", "0"])).is_err());
         assert!(parse(&args(&["m.gguf", "--prompt", "x", "--backend", "metal"])).is_err());
         assert!(parse(&args(&["m.gguf", "--prompt", "x", "--top-p", "0"])).is_err());
         assert!(

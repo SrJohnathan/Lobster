@@ -403,3 +403,54 @@ fn plano_grupo_rejeita_formas_invalidas() {
         "grupo vazio é inválido"
     );
 }
+
+#[test]
+fn plano_grupo_q4k_grande_um_token_cai_para_kernels_dedicados() {
+    // Acima do limite de elementos, um token só com Q4_K usa os kernels
+    // dedicados (um despacho por produto) em vez do shader fundido.
+    let Some(vulkan) = backend_or_skip() else {
+        return;
+    };
+    let reference = cpu();
+    let (rows, cols) = (2048, 512);
+    let (q4_a, dense_a) = quant_matrix(DType::Q4_K, rows, cols, 0x11);
+    let (q4_b, dense_b) = quant_matrix(DType::Q4_K, rows, cols, 0x22);
+    let input = t32(&[cols], &values(0x33, cols));
+    let mut expected = Vec::new();
+    for weight in [&dense_a, &dense_b] {
+        let mut out = Tensor::zeros_f32(Shape::new(vec![rows])).expect("saída cpu");
+        reference.mat_vec(weight, &input, &mut out).expect("cpu");
+        expected.push(out.as_f32().expect("F32").to_vec());
+    }
+
+    let before = vulkan.metrics().dispatches;
+    let mut plan = vulkan
+        .begin_device_plan()
+        .expect("plano")
+        .expect("vulkan oferece plano");
+    let input_id = plan
+        .alloc(Shape::new(vec![cols]), DType::F32)
+        .expect("alloc input");
+    plan.upload(input_id, &input).expect("upload");
+    let out_a = plan
+        .alloc(Shape::new(vec![rows]), DType::F32)
+        .expect("alloc a");
+    let out_b = plan
+        .alloc(Shape::new(vec![rows]), DType::F32)
+        .expect("alloc b");
+    plan.mat_vec_group(input_id, &mut [(&q4_a, out_a), (&q4_b, out_b)])
+        .expect("grupo");
+    for id in [out_a, out_b] {
+        plan.request_readback(id).expect("readback");
+    }
+    plan.commit().expect("commit");
+    let actual = read_all(&mut *plan, &[out_a, out_b], &[&[rows], &[rows]]);
+    drop(plan);
+    assert_eq!(
+        vulkan.metrics().dispatches - before,
+        2,
+        "um despacho dedicado por produto"
+    );
+    assert_close(&actual[0], &expected[0], quant_tolerance(DType::Q4_K));
+    assert_close(&actual[1], &expected[1], quant_tolerance(DType::Q4_K));
+}

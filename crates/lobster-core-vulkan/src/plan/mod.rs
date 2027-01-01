@@ -5,6 +5,7 @@
 //! os tensores marcados para leitura voltam ao host, após uma única espera de
 //! fence.
 
+mod argmax;
 mod attention;
 mod delta;
 mod descriptor;

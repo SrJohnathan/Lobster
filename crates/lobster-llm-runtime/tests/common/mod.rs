@@ -77,6 +77,18 @@ impl Builder {
         self
     }
 
+    /// Adiciona array GGUF de booleanos.
+    pub fn meta_bools(mut self, key: &str, values: &[bool]) -> Self {
+        push_string(&mut self.kv, key);
+        push_u32(&mut self.kv, 9);
+        push_u32(&mut self.kv, 7);
+        self.kv
+            .extend_from_slice(&(values.len() as u64).to_le_bytes());
+        self.kv.extend(values.iter().map(|value| u8::from(*value)));
+        self.n_kv += 1;
+        self
+    }
+
     /// Adiciona tensor F32; `dims` em ordem GGUF (`ne[0]` primeiro).
     pub fn tensor_f32(mut self, name: &str, dims: &[u64], values: &[f32]) -> Self {
         let padded = align_up(self.data.len(), 32);

@@ -161,6 +161,23 @@ pub(super) fn fused(
     // linhas por workgroup; o eixo x da grade conta linhas efetivas por
     // produto. No modo SwiGLU o par só existe quando gate e up são Q4_K.
     let all_q4_k = described.iter().all(|w| w.dtype_id == 2);
+    // Grupos só com pesos Q4_K grandes vão para os kernels dedicados
+    // (`mat_mul_q4_k`/`mat_mul_q4_k_multi`): eles leem o peso como
+    // `vec4<u32>` e fazem duas linhas por workgroup, ~30% mais rápido que o
+    // caminho escalar deste shader no Gemma 4 E2B (RX 7600). No lote
+    // pequeno (2..=4, verificação do MTP) o kernel multi dedicado também
+    // reutiliza a entrada entre duas linhas, o que o multi32 não faz.
+    // Tensores pequenos e lotes grandes ficam no fundido: o custo de
+    // despacho ou a taxa de prefill pesam mais que a banda.
+    const DEDICATED_MIN_ELEMENTS: usize = 1 << 20;
+    if all_q4_k
+        && (!multi || batch <= 4)
+        && described
+            .iter()
+            .any(|w| w.rows.saturating_mul(cols) >= DEDICATED_MIN_ELEMENTS)
+    {
+        return Ok(false);
+    }
     let max_rows = described
         .iter()
         .map(|w| {

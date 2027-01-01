@@ -125,6 +125,30 @@ impl Gemma4Model {
         cache: &mut Gemma4Cache,
         logits: Option<&mut Tensor>,
     ) -> Result<(), ModelError> {
+        self.forward_batch_inner(backend, tokens, cache, logits, None)
+    }
+
+    // Verifica todos os tokens e conserva cada linha de hidden e logits.
+    pub(super) fn forward_batch_with_outputs(
+        &self,
+        backend: &dyn Backend,
+        tokens: &[u32],
+        cache: &mut Gemma4Cache,
+        logits: &mut Vec<f32>,
+        hidden: &mut Vec<f32>,
+    ) -> Result<(), ModelError> {
+        self.forward_batch_inner(backend, tokens, cache, None, Some((logits, hidden)))
+    }
+
+    // Núcleo comum; `outputs` impede reduzir o lote antes das camadas compartilhadas.
+    fn forward_batch_inner(
+        &self,
+        backend: &dyn Backend,
+        tokens: &[u32],
+        cache: &mut Gemma4Cache,
+        logits: Option<&mut Tensor>,
+        outputs: Option<(&mut Vec<f32>, &mut Vec<f32>)>,
+    ) -> Result<(), ModelError> {
         let c = &self.config;
         let s = &c.summary;
         let batch = tokens.len();
@@ -204,10 +228,10 @@ impl Gemma4Model {
             // é dispensável; no lote final só o último token pode influenciar
             // os logits, então reduzo o estado ativo a ele.
             if !own_kv {
-                if logits.is_none() {
+                if logits.is_none() && outputs.is_none() {
                     break;
                 }
-                if active > 1 {
+                if active > 1 && outputs.is_none() {
                     let last = (batch - 1) * embd;
                     x = x[last..last + embd].to_vec();
                     active = 1;
@@ -376,7 +400,37 @@ impl Gemma4Model {
         }
         cache.commit_batch(batch);
 
-        if let Some(logits) = logits {
+        if let Some((all_logits, all_hidden)) = outputs {
+            // Hidden pós-norma final para o assistant MTP, como na referência.
+            let mut normalized = x;
+            rms_rows(
+                &mut normalized,
+                embd,
+                Some(&self.output_norm),
+                s.rms_epsilon,
+            );
+            all_hidden.extend_from_slice(&normalized);
+            let input = Tensor::from_f32(Shape::new(vec![active, embd]), normalized)?;
+            let mut output = Tensor::zeros_f32(Shape::new(vec![active, s.n_vocab]))?;
+            backend.mat_mul(
+                self.output.as_ref().unwrap_or(&self.embedding),
+                &input,
+                &mut output,
+            )?;
+            if c.softcap > 0.0 {
+                let values = output
+                    .as_f32_mut()
+                    .ok_or(ModelError::InvalidConfig("logits devem ser F32"))?;
+                for row in values.chunks_exact_mut(s.n_vocab) {
+                    math::softcap(row, c.softcap);
+                }
+            }
+            all_logits.extend(
+                output
+                    .into_f32()
+                    .ok_or(ModelError::InvalidConfig("logits devem ser F32"))?,
+            );
+        } else if let Some(logits) = logits {
             let last_row = (active - 1) * embd;
             let mut last = x[last_row..last_row + embd].to_vec();
             math::rms(&mut last, Some(&self.output_norm), s.rms_epsilon);

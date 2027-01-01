@@ -241,10 +241,13 @@ fn product(
         return super::q8_0::product(plan, op, weight, input, output, rows, cols, batch);
     }
     let multi = batch >= 2;
-    let q4_k_single = !multi && weight.dtype() == DType::Q4_K;
-    let groups = if multi {
+    let q4_k = weight.dtype() == DType::Q4_K;
+    let groups = if multi && q4_k {
+        // O kernel Q4_K em lote processa 2 linhas por grupo de trabalho.
+        [rows_u32.div_ceil(2), batch_u32.div_ceil(4), 1]
+    } else if multi {
         [rows_u32, batch_u32.div_ceil(4), 1]
-    } else if q4_k_single {
+    } else if q4_k {
         // O kernel Q4_K de decode processa 2 linhas por grupo de trabalho.
         [rows_u32.div_ceil(2), batch_u32, 1]
     } else {

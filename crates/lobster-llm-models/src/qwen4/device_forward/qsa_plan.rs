@@ -6,6 +6,10 @@
 //! A camada gasta duas submissões: a primeira grava o estado do token e
 //! pontua os blocos (as pontuações voltam ao host para a seleção, que é a
 //! mesma do CPU); a segunda atende as células escolhidas e produz a saída.
+//! As projeções têm versão em lote (`projections_batch`, `mat_mul`) para o
+//! lote multi-token; normas/RoPE/KV/indexador seguem por token, em sequência
+//! dentro do mesmo commit, e a pontuação é pulada quando a seleção é a
+//! identidade sobre o prefixo (lote de verificação).
 
 use lobster_core_backend::{DevicePlan, DeviceTensorId};
 
@@ -22,6 +26,24 @@ pub(crate) struct Prepared {
     pub(crate) query: DeviceTensorId,
     /// Gate `[n_heads, head_dim]` separado de `attn_q`.
     pub(crate) gate: DeviceTensorId,
+}
+
+/// Projeções brutas de um token para o miolo por token de [`finish_token`]:
+/// `q_full` `[2 * head_dim * n_heads]`, `k`/`v` `[n_kv * head_dim]` e a chave
+/// crua do indexador `[dim]`.
+pub(crate) struct TokenProjections {
+    pub(crate) q_full: DeviceTensorId,
+    pub(crate) k: DeviceTensorId,
+    pub(crate) v: DeviceTensorId,
+    pub(crate) raw_key: DeviceTensorId,
+}
+
+/// Projeções brutas em lote (`[batch, ...]`), prontas para fatiar por token.
+pub(crate) struct BatchProjections {
+    pub(crate) q_full: DeviceTensorId,
+    pub(crate) k: DeviceTensorId,
+    pub(crate) v: DeviceTensorId,
+    pub(crate) raw_keys: DeviceTensorId,
 }
 
 /// Gera a tabela `[cos[0..half], sin[0..half]]` do RoPE Neox na posição dada,
@@ -51,6 +73,73 @@ fn upload_table(
     Ok(id)
 }
 
+/// Projeções Q/K/V e a chave crua do indexador de um token por `mat_vec`.
+fn project_token(
+    plan: &mut dyn DevicePlan,
+    layer: &QsaLayer,
+    mixed: DeviceTensorId,
+) -> Result<TokenProjections, ModelError> {
+    let n_heads = layer.n_heads;
+    let n_kv = layer.n_kv_heads;
+    let head_dim = layer.head_dim;
+    let kv_rows = n_kv * head_dim;
+    let q_full = alloc(plan, &[2 * head_dim * n_heads])?;
+    plan.mat_vec(&layer.q, mixed, q_full)?;
+    let k = alloc(plan, &[kv_rows])?;
+    plan.mat_vec(&layer.k, mixed, k)?;
+    let v = alloc(plan, &[kv_rows])?;
+    plan.mat_vec(&layer.v, mixed, v)?;
+    let raw_key = alloc(plan, &[layer.indexer.dim()])?;
+    plan.mat_vec(layer.indexer.k_proj(), mixed, raw_key)?;
+    Ok(TokenProjections {
+        q_full,
+        k,
+        v,
+        raw_key,
+    })
+}
+
+/// Projeções de `batch` tokens por `mat_mul` (o peso é lido uma vez para o
+/// lote inteiro), no estilo Runner do Gemma 4.
+pub(crate) fn projections_batch(
+    plan: &mut dyn DevicePlan,
+    layer: &QsaLayer,
+    mixed: DeviceTensorId,
+    batch: usize,
+) -> Result<BatchProjections, ModelError> {
+    let n_heads = layer.n_heads;
+    let n_kv = layer.n_kv_heads;
+    let head_dim = layer.head_dim;
+    let kv_rows = n_kv * head_dim;
+    let q_full = alloc(plan, &[batch, 2 * head_dim * n_heads])?;
+    plan.mat_mul(&layer.q, mixed, q_full)?;
+    let k = alloc(plan, &[batch, kv_rows])?;
+    plan.mat_mul(&layer.k, mixed, k)?;
+    let v = alloc(plan, &[batch, kv_rows])?;
+    plan.mat_mul(&layer.v, mixed, v)?;
+    let raw_keys = alloc(plan, &[batch, layer.indexer.dim()])?;
+    plan.mat_mul(layer.indexer.k_proj(), mixed, raw_keys)?;
+    Ok(BatchProjections {
+        q_full,
+        k,
+        v,
+        raw_keys,
+    })
+}
+
+/// Fatia a linha `slot` de um tensor em lote `[batch, row]` para um tensor
+/// de um token `[row]`.
+pub(crate) fn slice_row(
+    plan: &mut dyn DevicePlan,
+    source: DeviceTensorId,
+    slot: usize,
+    row: usize,
+) -> Result<DeviceTensorId, ModelError> {
+    let out = alloc(plan, &[row])?;
+    plan.copy_region(source, slot * row * 4, out, 0, row * 4)?;
+    Ok(out)
+}
+
 /// Executa a primeira metade da camada QSA: projeções, normas, IMRoPE,
 /// escrita do KV q4_0 e das chaves do indexador, e pontuação dos blocos.
 ///
@@ -69,16 +158,49 @@ pub(crate) fn prepare(
     position: usize,
     capacity: usize,
 ) -> Result<Prepared, ModelError> {
+    let projections = project_token(plan, layer, mixed)?;
+    finish_token(
+        plan,
+        layer,
+        projections,
+        Some(mixed),
+        keys,
+        values,
+        raw,
+        pooled,
+        position,
+        capacity,
+        true,
+    )
+}
+
+/// Miolo por token da primeira metade: separa q/gate, normas, IMRoPE, escrita
+/// do KV q4_0 e do indexador (crua sempre; agrupada ao fechar bloco) e, quando
+/// `compute_scores`, a pontuação dos blocos a partir de `mixed` (a query do
+/// indexador é projetada aqui, como no caminho de um token).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_token(
+    plan: &mut dyn DevicePlan,
+    layer: &QsaLayer,
+    projections: TokenProjections,
+    mixed: Option<DeviceTensorId>,
+    keys: DeviceTensorId,
+    values: DeviceTensorId,
+    raw: DeviceTensorId,
+    pooled: DeviceTensorId,
+    position: usize,
+    capacity: usize,
+    compute_scores: bool,
+) -> Result<Prepared, ModelError> {
     let n_heads = layer.n_heads;
     let n_kv = layer.n_kv_heads;
     let head_dim = layer.head_dim;
-    let kv_rows = n_kv * head_dim;
-    let q_full = alloc(plan, &[2 * head_dim * n_heads])?;
-    plan.mat_vec(&layer.q, mixed, q_full)?;
-    let k = alloc(plan, &[kv_rows])?;
-    plan.mat_vec(&layer.k, mixed, k)?;
-    let v = alloc(plan, &[kv_rows])?;
-    plan.mat_vec(&layer.v, mixed, v)?;
+    let TokenProjections {
+        q_full,
+        k,
+        v,
+        raw_key,
+    } = projections;
     // `attn_q` traz `[q | gate]` intercalados por cabeça; separa os dois.
     let head_bytes = head_dim * 4;
     let q = alloc(plan, &[n_heads, head_dim])?;
@@ -111,8 +233,6 @@ pub(crate) fn prepare(
     let indexer = &layer.indexer;
     let dim = indexer.dim();
     let kpool = indexer.kpool();
-    let raw_key = alloc(plan, &[dim])?;
-    plan.mat_vec(indexer.k_proj(), mixed, raw_key)?;
     plan.copy_region(raw_key, 0, raw, position * dim * 4, dim * 4)?;
     if (position + 1) % kpool == 0 {
         let block = position / kpool;
@@ -133,7 +253,10 @@ pub(crate) fn prepare(
         )?;
     }
     let blocks = (position + 1) / kpool;
-    let scores = if blocks > 0 {
+    let scores = if compute_scores && blocks > 0 {
+        let mixed = mixed.ok_or(ModelError::InvalidConfig(
+            "pontuação do indexador sem a entrada mista",
+        ))?;
         let idx_heads = indexer.n_heads();
         let query = alloc(plan, &[idx_heads * dim])?;
         plan.mat_vec(indexer.q_proj(), mixed, query)?;

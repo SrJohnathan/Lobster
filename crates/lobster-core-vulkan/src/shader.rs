@@ -56,11 +56,14 @@ pub(crate) enum ShaderKind {
     IndexerPool,
     AttentionSelectedQ4_0,
     DotF32Rows,
+    HcSigmoidMixBatch,
+    HcCombineBatch,
+    ArgmaxRows,
 }
 
 impl ShaderKind {
     /// Quantidade total de pipelines compilados na criação do backend.
-    pub(crate) const COUNT: usize = 48;
+    pub(crate) const COUNT: usize = 51;
 
     /// Quantidade de operandos por despacho (bindings 1..=8); o binding 0 é
     /// sempre o bloco de parâmetros.
@@ -119,6 +122,9 @@ impl ShaderKind {
         Self::IndexerPool,
         Self::AttentionSelectedQ4_0,
         Self::DotF32Rows,
+        Self::HcSigmoidMixBatch,
+        Self::HcCombineBatch,
+        Self::ArgmaxRows,
     ];
 
     /// Índice estável no array de pipelines e de módulos SPIR-V.
@@ -172,6 +178,9 @@ impl ShaderKind {
             Self::IndexerPool => 45,
             Self::AttentionSelectedQ4_0 => 46,
             Self::DotF32Rows => 47,
+            Self::HcSigmoidMixBatch => 48,
+            Self::HcCombineBatch => 49,
+            Self::ArgmaxRows => 50,
         }
     }
 
@@ -226,6 +235,9 @@ impl ShaderKind {
             Self::IndexerPool => "indexer_pool",
             Self::AttentionSelectedQ4_0 => "attention_selected_q4_0",
             Self::DotF32Rows => "dot_f32_rows",
+            Self::HcSigmoidMixBatch => "hc_sigmoid_mix_batch",
+            Self::HcCombineBatch => "hc_combine_batch",
+            Self::ArgmaxRows => "argmax_rows",
         }
     }
 
@@ -281,9 +293,9 @@ impl ShaderKind {
             // Ativação F32 lida no slot 0; blocos Q8_0 escritos no slot 1.
             Self::QuantizeQ8_0 => (0b0001, 0b0010),
             // Entrada e gama lidas (slots 0 e 1); saída no slot 2.
-            Self::RmsNormGrouped | Self::HcSigmoidMix => (0b0011, 0b0100),
+            Self::RmsNormGrouped | Self::HcSigmoidMix | Self::HcSigmoidMixBatch => (0b0011, 0b0100),
             // Residual e bloco/injeção lidos; residual reescrito no lugar.
-            Self::HcCombine => (0b0111, 0b0001),
+            Self::HcCombine | Self::HcCombineBatch => (0b0111, 0b0001),
             // Entrada lida no slot 0; saída no slot 1.
             Self::SiluScaled => (0b0001, 0b0010),
             // Entrada, peso e histórico lidos; histórico e saída escritos.
@@ -309,6 +321,8 @@ impl ShaderKind {
             Self::AttentionSelectedQ4_0 => (0b0000_1111, 0b0001_0000),
             // Peso e entrada lidos; saída no slot 2.
             Self::DotF32Rows => (0b0011, 0b0100),
+            // Logits lidos no slot 0; saída no slot 1.
+            Self::ArgmaxRows => (0b0001, 0b0010),
         }
     }
 }

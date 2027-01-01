@@ -64,12 +64,15 @@ fn padroes_e_opcoes() {
         "m.gguf",
         "--mtp-file",
         "mtp-Qwen4-35B-A3B-Q4_K.gguf",
+        "--mtp-draft",
+        "4",
     ]))
     .expect("arquivo MTP separado");
     assert_eq!(
         options.mtp_file,
         Some(PathBuf::from("mtp-Qwen4-35B-A3B-Q4_K.gguf"))
     );
+    assert_eq!(options.mtp_drafts, Some(4));
     assert!(parse(&args(&["m.gguf", "--mtp-file"])).is_err());
 }
 
@@ -106,6 +109,8 @@ fn argumentos_invalidos() {
     assert!(parse(&args(&["m.gguf", "--temp", "-1"])).is_err());
     assert!(parse(&args(&["m.gguf", "--threads", "0"])).is_err());
     assert!(parse(&args(&["m.gguf", "--max", "x"])).is_err());
+    assert!(parse(&args(&["m.gguf", "--mtp-draft", "0"])).is_err());
+    assert!(parse(&args(&["m.gguf", "--mtp-draft", "17"])).is_err());
     assert!(parse(&args(&["m.gguf", "--reasoning-effort", "extremo"])).is_err());
     assert!(parse(&args(&["m.gguf", "--enable-thinking", "talvez"])).is_err());
     assert!(parse(&args(&["m.gguf", "--vulkan-cache-mb", "0"])).is_err());

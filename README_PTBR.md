@@ -117,6 +117,14 @@ lobster generate modelo.gguf --prompt "<image>O que aparece na imagem?" \
   --mmproj mmproj.gguf --image foto.png --max 32 --context 1024 --threads 4
 ```
 
+Para o Gemma 4 com o assistant em um GGUF separado, informe o assistant com
+`--mtp-file`; isso ativa o MTP e `--active-mtp` não é necessário:
+
+```sh
+lobster chat gemma4.gguf --mtp-file gemma4-assistant.gguf --mtp-draft 2 \
+  --backend vulkan --message "Olá" --max 128 --temp 0
+```
+
 Opções comuns:
 
 - `--backend cpu|vulkan|wgpu` (padrão `cpu`).

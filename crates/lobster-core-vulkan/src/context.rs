@@ -150,6 +150,8 @@ impl Context {
             slabs: crate::slab::SlabPool::new(slab_alignment(&limits)),
             max_storage_buffer_range: selection.info.max_storage_buffer_range,
             device_local_bytes: device_local_heap_bytes(&memory_properties),
+            budgeted_ids: std::collections::HashSet::new(),
+            budgeted_bytes: 0,
             max_work_group_counts: limits.max_compute_work_group_count,
             live_bytes: 0,
             metrics: VulkanMetrics::default(),

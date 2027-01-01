@@ -21,24 +21,25 @@ use crate::q8_0_layout;
 use crate::slab::SlabPool;
 
 impl Context {
-    /// Ajusta o orçamento automático do cache para caber todos os pesos
-    /// pré-carregados, limitado a 2/3 da memória `DEVICE_LOCAL` do dispositivo.
+    /// Ajusta o orçamento automático do cache para caber todos os pesos já
+    /// pré-carregados no contexto, limitado a 2/3 da memória `DEVICE_LOCAL`.
     ///
-    /// Emite um aviso quando os pesos não cabem no orçamento efetivo, pois
-    /// nesse caso eles serão reenviados durante a execução.
+    /// O total é acumulado por `content_id` entre chamadas: pré-carregar um
+    /// conjunto menor depois (como o assistant MTP) mantém o orçamento dos
+    /// pesos já registrados. Emite um aviso quando os pesos não cabem no
+    /// orçamento efetivo, pois nesse caso serão reenviados durante a execução.
     fn adjust_auto_budget(&mut self, weights: &[&Tensor]) {
-        let mut seen = HashSet::new();
-        let mut total = 0u64;
         for &tensor in weights {
-            if !seen.insert(tensor.content_id()) {
+            if !self.budgeted_ids.insert(tensor.content_id()) {
                 continue;
             }
             let bytes = match tensor.as_bytes() {
                 Some(raw) => raw.len() as u64,
                 None => (tensor.len() as u64).saturating_mul(4),
             };
-            total = total.saturating_add(padded_size(bytes));
+            self.budgeted_bytes = self.budgeted_bytes.saturating_add(padded_size(bytes));
         }
+        let total = self.budgeted_bytes;
         let desired = crate::cache::desired_auto_budget(total, self.device_local_bytes);
         self.weight_cache.set_auto_budget(desired);
         if let Some(warning) = crate::cache::budget_warning(total, self.weight_cache.budget()) {

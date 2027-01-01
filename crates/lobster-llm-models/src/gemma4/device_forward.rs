@@ -11,12 +11,12 @@ use lobster_core_tensor::{DType, Shape, Tensor};
 use crate::ModelError;
 
 use super::model::{Gemma4Model, Layer};
-use super::{Gemma4Cache, math};
+use super::{Gemma4Cache, argmax, math};
 
 /// Indica se o plano residente está ligado (`LOBSTER_GEMMA4_PLAN=0` desliga).
 ///
 /// Serve para A/B entre o plano e o caminho de referência host no Vulkan.
-fn plan_enabled() -> bool {
+pub(super) fn plan_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("LOBSTER_GEMMA4_PLAN")
@@ -32,7 +32,7 @@ fn alloc(plan: &mut dyn DevicePlan, dims: &[usize]) -> Result<DeviceTensorId, Mo
 
 // Sobe a tabela de RoPE `[lote, head_dim]` (cos seguido de sin por linha) das
 // posições `start_position..start_position+lote`; sem frequências, retorna None.
-fn upload_rope_table(
+pub(super) fn upload_rope_table(
     plan: &mut dyn DevicePlan,
     frequencies: &[f32],
     start_position: usize,
@@ -262,6 +262,27 @@ impl Runner<'_> {
     }
 }
 
+/// Saídas pedidas a uma execução do plano.
+enum PlanOutput<'a> {
+    /// Sem logits nem hidden (blocos intermediários de prefill).
+    None,
+    /// Logits e, opcionalmente, hidden pós-norma apenas do último token.
+    LastToken {
+        logits: &'a mut Tensor,
+        hidden: Option<&'a mut Vec<f32>>,
+    },
+    /// Logits e hidden pós-norma de todas as linhas do lote, em row-major.
+    AllRows {
+        logits: &'a mut Vec<f32>,
+        hidden: &'a mut Vec<f32>,
+    },
+    /// Token argmax e hidden pós-norma de todas as linhas do lote.
+    AllRowsArgmax {
+        tokens: &'a mut Vec<u32>,
+        hidden: &'a mut Vec<f32>,
+    },
+}
+
 /// Executa `tokens` (um token ou um lote de prefill) pelo plano residente.
 ///
 /// Retorna `Ok(false)` quando o backend não oferece plano; nesse caso nada
@@ -272,6 +293,113 @@ pub(super) fn forward_plan(
     tokens: &[u32],
     cache: &mut Gemma4Cache,
     logits: Option<&mut Tensor>,
+) -> Result<bool, ModelError> {
+    let output = match logits {
+        Some(logits) => PlanOutput::LastToken {
+            logits,
+            hidden: None,
+        },
+        None => PlanOutput::None,
+    };
+    forward_plan_with(model, backend, tokens, cache, output)
+}
+
+/// Executa o último token do prompt pelo plano e devolve logits e hidden
+/// pós-norma final (entrada do assistant MTP).
+///
+/// Retorna `Ok(false)` sem tocar no cache quando o backend não oferece plano.
+pub(super) fn forward_plan_last_hidden(
+    model: &Gemma4Model,
+    backend: &dyn Backend,
+    token: u32,
+    cache: &mut Gemma4Cache,
+    logits: &mut Tensor,
+    hidden: &mut Vec<f32>,
+) -> Result<bool, ModelError> {
+    forward_plan_with(
+        model,
+        backend,
+        &[token],
+        cache,
+        PlanOutput::LastToken {
+            logits,
+            hidden: Some(hidden),
+        },
+    )
+}
+
+/// Executa um lote pelo plano devolvendo logits e hidden pós-norma de todas as
+/// linhas (verificação do MTP).
+///
+/// Retorna `Ok(false)` sem tocar no cache quando o backend não oferece plano.
+pub(super) fn forward_plan_all_outputs(
+    model: &Gemma4Model,
+    backend: &dyn Backend,
+    tokens: &[u32],
+    cache: &mut Gemma4Cache,
+    logits: &mut Vec<f32>,
+    hidden: &mut Vec<f32>,
+) -> Result<bool, ModelError> {
+    forward_plan_with(
+        model,
+        backend,
+        tokens,
+        cache,
+        PlanOutput::AllRows { logits, hidden },
+    )
+}
+
+/// Executa um lote pelo plano devolvendo apenas o token argmax e o hidden
+/// pós-norma de cada linha (verificação MTP no dispositivo).
+///
+/// Evita trazer o vocabulário inteiro ao host: o plano calcula o argmax por
+/// linha com `argmax_rows` e lê apenas `[linhas, 2]`. Backends sem esse kernel
+/// caem na leitura completa dos logits, com o mesmo resultado. Retorna
+/// `Ok(false)` sem tocar no cache quando o backend não oferece plano.
+pub(super) fn forward_plan_all_argmax(
+    model: &Gemma4Model,
+    backend: &dyn Backend,
+    tokens: &[u32],
+    cache: &mut Gemma4Cache,
+    out_tokens: &mut Vec<u32>,
+    hidden: &mut Vec<f32>,
+) -> Result<bool, ModelError> {
+    forward_plan_with(
+        model,
+        backend,
+        tokens,
+        cache,
+        PlanOutput::AllRowsArgmax {
+            tokens: out_tokens,
+            hidden,
+        },
+    )
+}
+
+// Lê o hidden pós-norma de `out_m` linhas do plano e o anexa ao vetor.
+fn read_hidden(
+    plan: &mut dyn DevicePlan,
+    tensor: DeviceTensorId,
+    rows: usize,
+    embd: usize,
+    hidden: &mut Vec<f32>,
+) -> Result<(), ModelError> {
+    let mut buf = Tensor::zeros_f32(Shape::new(vec![rows, embd]))?;
+    plan.read_output(tensor, &mut buf)?;
+    hidden.extend_from_slice(
+        buf.as_f32()
+            .ok_or(ModelError::InvalidConfig("hidden deve ser F32"))?,
+    );
+    Ok(())
+}
+
+// Núcleo comum: monta o plano, registra as camadas e lê as saídas pedidas.
+fn forward_plan_with(
+    model: &Gemma4Model,
+    backend: &dyn Backend,
+    tokens: &[u32],
+    cache: &mut Gemma4Cache,
+    output: PlanOutput<'_>,
 ) -> Result<bool, ModelError> {
     if !plan_enabled() {
         return Ok(false);
@@ -289,6 +417,7 @@ pub(super) fn forward_plan(
     let ple_width = per_layer * n_layers;
     let eps = s.rms_epsilon;
     let n_kv = s.n_kv_heads;
+    let wants_output = !matches!(output, PlanOutput::None);
 
     // Buffers persistentes de K/V das camadas que produzem KV.
     let cache_id = cache.device_id();
@@ -333,7 +462,9 @@ pub(super) fn forward_plan(
 
     // Camadas com KV compartilhado não escrevem no cache: em lote, elas só
     // importam para os logits do último token (e só se logits forem pedidos).
-    let split = if batch > 1 {
+    // Com saídas por linha (verificação MTP), todas as linhas percorrem todas
+    // as camadas.
+    let split = if batch > 1 && matches!(output, PlanOutput::LastToken { .. }) {
         c.layers
             .iter()
             .enumerate()
@@ -363,7 +494,7 @@ pub(super) fn forward_plan(
         let mut out_x = runner.x;
         let mut readbacks = std::mem::take(&mut runner.readbacks);
         drop(runner);
-        if logits.is_some() {
+        if wants_output {
             let tail_x = alloc(&mut *plan, &[1, embd])?;
             plan.copy_region(out_x, (batch - 1) * embd * 4, tail_x, 0, embd * 4)?;
             let tail_start = start_position + batch - 1;
@@ -419,18 +550,58 @@ pub(super) fn forward_plan(
         (out_x, readbacks)
     };
 
-    let mut logits_id = None;
-    if logits.is_some() {
-        let last = alloc(&mut *plan, &[1, embd])?;
-        let offset = out_m.saturating_sub(1) * embd * 4;
-        plan.copy_region(out_x, offset, last, 0, embd * 4)?;
-        let norm_last = alloc(&mut *plan, &[1, embd])?;
-        plan.rms_norm_batch(last, &model.norms.output, eps, norm_last)?;
-        let id = alloc(&mut *plan, &[1, s.n_vocab])?;
-        let weight = model.output.as_ref().unwrap_or(&model.embedding);
-        plan.mat_mul(weight, norm_last, id)?;
-        plan.request_readback(id)?;
-        logits_id = Some(id);
+    // Saídas: norma final (+ projeção da cabeça) conforme o modo pedido.
+    let weight = model.output.as_ref().unwrap_or(&model.embedding);
+    let mut last_id = None;
+    let mut last_norm = None;
+    let mut all_norm = None;
+    let mut all_logits = None;
+    let mut all_argmax = None;
+    match &output {
+        PlanOutput::None => {}
+        PlanOutput::LastToken { hidden, .. } => {
+            let last = alloc(&mut *plan, &[1, embd])?;
+            let offset = out_m.saturating_sub(1) * embd * 4;
+            plan.copy_region(out_x, offset, last, 0, embd * 4)?;
+            let norm_last = alloc(&mut *plan, &[1, embd])?;
+            plan.rms_norm_batch(last, &model.norms.output, eps, norm_last)?;
+            let id = alloc(&mut *plan, &[1, s.n_vocab])?;
+            plan.mat_mul(weight, norm_last, id)?;
+            plan.request_readback(id)?;
+            last_id = Some(id);
+            if hidden.is_some() {
+                // O hidden pós-norma final é a própria entrada da cabeça.
+                plan.request_readback(norm_last)?;
+                last_norm = Some(norm_last);
+            }
+        }
+        PlanOutput::AllRows { .. } => {
+            let norm_all = alloc(&mut *plan, &[out_m, embd])?;
+            plan.rms_norm_batch(out_x, &model.norms.output, eps, norm_all)?;
+            plan.request_readback(norm_all)?;
+            let ids = alloc(&mut *plan, &[out_m, s.n_vocab])?;
+            plan.mat_mul(weight, norm_all, ids)?;
+            plan.request_readback(ids)?;
+            all_norm = Some(norm_all);
+            all_logits = Some(ids);
+        }
+        PlanOutput::AllRowsArgmax { .. } => {
+            let norm_all = alloc(&mut *plan, &[out_m, embd])?;
+            plan.rms_norm_batch(out_x, &model.norms.output, eps, norm_all)?;
+            plan.request_readback(norm_all)?;
+            let ids = alloc(&mut *plan, &[out_m, s.n_vocab])?;
+            plan.mat_mul(weight, norm_all, ids)?;
+            let argmax_id = alloc(&mut *plan, &[out_m, 2])?;
+            // Sem `argmax_rows` (backend sem o kernel), lê os logits inteiros.
+            if plan.argmax_rows(ids, argmax_id).is_ok() {
+                plan.request_readback(argmax_id)?;
+                all_argmax = Some(argmax_id);
+            } else {
+                plan.request_readback(ids)?;
+            }
+            all_norm = Some(norm_all);
+            all_logits = Some(ids);
+        }
     }
     for &(_, k, v, _) in &readbacks {
         plan.request_readback(k)?;
@@ -464,18 +635,86 @@ pub(super) fn forward_plan(
             )?;
         }
     }
-    if let (Some(id), Some(out)) = (logits_id, logits) {
-        let mut buf = Tensor::zeros_f32(Shape::new(vec![s.n_vocab]))?;
-        plan.read_output(id, &mut buf)?;
-        let target = out
-            .as_f32_mut()
-            .ok_or(ModelError::InvalidConfig("logits devem ser F32"))?;
-        let values = buf
-            .as_f32()
-            .ok_or(ModelError::InvalidConfig("logits devem ser F32"))?;
-        target.copy_from_slice(values);
-        if c.softcap > 0.0 {
-            math::softcap(target, c.softcap);
+    match output {
+        PlanOutput::None => {}
+        PlanOutput::LastToken { logits, hidden } => {
+            if let Some(hidden) = hidden {
+                let id = last_norm.ok_or(ModelError::InvalidConfig(
+                    "hidden do último token sem tensor de saída",
+                ))?;
+                let mut buf = Tensor::zeros_f32(Shape::new(vec![1, embd]))?;
+                plan.read_output(id, &mut buf)?;
+                let values = buf
+                    .as_f32()
+                    .ok_or(ModelError::InvalidConfig("hidden deve ser F32"))?;
+                hidden.clear();
+                hidden.extend_from_slice(values);
+            }
+            if let Some(id) = last_id {
+                let mut buf = Tensor::zeros_f32(Shape::new(vec![s.n_vocab]))?;
+                plan.read_output(id, &mut buf)?;
+                let target = logits
+                    .as_f32_mut()
+                    .ok_or(ModelError::InvalidConfig("logits devem ser F32"))?;
+                let values = buf
+                    .as_f32()
+                    .ok_or(ModelError::InvalidConfig("logits devem ser F32"))?;
+                target.copy_from_slice(values);
+                if c.softcap > 0.0 {
+                    math::softcap(target, c.softcap);
+                }
+            }
+        }
+        PlanOutput::AllRows { logits, hidden } => {
+            let norm_id =
+                all_norm.ok_or(ModelError::InvalidConfig("hidden do lote sem tensor de saída"))?;
+            read_hidden(&mut *plan, norm_id, out_m, embd, hidden)?;
+            let logits_id =
+                all_logits.ok_or(ModelError::InvalidConfig("logits do lote sem tensor de saída"))?;
+            let mut lbuf = Tensor::zeros_f32(Shape::new(vec![out_m, s.n_vocab]))?;
+            plan.read_output(logits_id, &mut lbuf)?;
+            let values = lbuf
+                .as_f32()
+                .ok_or(ModelError::InvalidConfig("logits devem ser F32"))?;
+            if c.softcap > 0.0 {
+                for row in values.chunks_exact(s.n_vocab) {
+                    let start = logits.len();
+                    logits.extend_from_slice(row);
+                    math::softcap(&mut logits[start..], c.softcap);
+                }
+            } else {
+                logits.extend_from_slice(values);
+            }
+        }
+        PlanOutput::AllRowsArgmax { tokens, hidden } => {
+            let norm_id =
+                all_norm.ok_or(ModelError::InvalidConfig("hidden do lote sem tensor de saída"))?;
+            read_hidden(&mut *plan, norm_id, out_m, embd, hidden)?;
+            if let Some(argmax_id) = all_argmax {
+                let mut buf = Tensor::zeros_f32(Shape::new(vec![out_m, 2]))?;
+                plan.read_output(argmax_id, &mut buf)?;
+                let values = buf
+                    .as_f32()
+                    .ok_or(ModelError::InvalidConfig("argmax deve ser F32"))?;
+                for row in values.chunks_exact(2) {
+                    tokens.push(argmax::decode_argmax(row, s.n_vocab)?);
+                }
+            } else {
+                let logits_id = all_logits
+                    .ok_or(ModelError::InvalidConfig("logits do lote sem tensor de saída"))?;
+                let mut lbuf = Tensor::zeros_f32(Shape::new(vec![out_m, s.n_vocab]))?;
+                plan.read_output(logits_id, &mut lbuf)?;
+                let values = lbuf
+                    .as_f32()
+                    .ok_or(ModelError::InvalidConfig("logits devem ser F32"))?;
+                for row in values.chunks_exact(s.n_vocab) {
+                    let mut row_values = row.to_vec();
+                    if c.softcap > 0.0 {
+                        math::softcap(&mut row_values, c.softcap);
+                    }
+                    tokens.push(argmax::argmax_f32(&row_values)?);
+                }
+            }
         }
     }
     cache.commit_batch(batch);

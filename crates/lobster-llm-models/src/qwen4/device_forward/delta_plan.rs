@@ -1,6 +1,11 @@
 //! Atenção delta net no plano Vulkan: projeções `qkv`/`z` e `beta`/`alpha`
 //! (Q8_0 exato), conv causal com histórico persistente, L2 norm, portões,
 //! recorrência com estado persistente, norma com gate e `ssm_out`.
+//!
+//! As projeções têm versão em lote (`projections_batch`, `mat_mul` sobre
+//! `[batch, n_embd]`) para o lote multi-token do plano; a recorrência segue
+//! por token, em sequência dentro do mesmo commit (o estado e o histórico
+//! são atualizados token a token, como no decode).
 
 use lobster_core_backend::{DevicePlan, DeviceTensorId};
 
@@ -8,6 +13,21 @@ use crate::error::ModelError;
 
 use super::super::delta_net::{BetaAlphaWeights, DeltaNetLayer, QkvzWeights};
 use super::alloc;
+
+/// Projeções brutas de um token: `qkv` `[channels]`, `z` `[value_dim]` e
+/// `raw` `[beta | alpha]` crus, antes dos portões.
+struct Projections {
+    qkv: DeviceTensorId,
+    z: DeviceTensorId,
+    raw: DeviceTensorId,
+}
+
+/// Projeções brutas em lote (`[batch, ...]`), prontas para fatiar por token.
+pub(crate) struct BatchProjections {
+    pub(crate) qkv: DeviceTensorId,
+    pub(crate) z: DeviceTensorId,
+    pub(crate) raw: DeviceTensorId,
+}
 
 /// Executa uma camada delta net sobre a entrada residente `mixed` (`[n_embd]`)
 /// e devolve a saída `[n_embd]` no dispositivo.
@@ -21,12 +41,27 @@ pub(crate) fn attention(
     history: DeviceTensorId,
     state: DeviceTensorId,
 ) -> Result<DeviceTensorId, ModelError> {
+    let projections = projections(plan, layer, mixed)?;
+    recurrence_token(
+        plan,
+        layer,
+        projections.qkv,
+        projections.z,
+        projections.raw,
+        history,
+        state,
+    )
+}
+
+/// Projeções de um token por `mat_vec` (caminho de decode).
+fn projections(
+    plan: &mut dyn DevicePlan,
+    layer: &DeltaNetLayer,
+    mixed: DeviceTensorId,
+) -> Result<Projections, ModelError> {
     let channels = layer.channels;
     let value_dim = layer.value_dim;
-    let key_dim = layer.key_dim;
     let n_v = layer.n_v_heads;
-    let n_k = layer.n_k_heads;
-    let head_dim = layer.head_dim;
     // Projeções `qkv` e `z`, combinadas (`attn_qkv_gate`) ou separadas.
     let (qkv, z) = match &layer.qkvz {
         QkvzWeights::Merged(weight) => {
@@ -58,7 +93,88 @@ pub(crate) fn attention(
             plan.copy_region(beta_raw, 0, raw, 0, n_v * 4)?;
             plan.copy_region(alpha_raw, 0, raw, n_v * 4, n_v * 4)?;
         }
-    }
+    };
+    Ok(Projections { qkv, z, raw })
+}
+
+/// Projeções de `batch` tokens por `mat_mul` (o peso é lido uma vez para o
+/// lote inteiro), no estilo Runner do Gemma 4.
+pub(crate) fn projections_batch(
+    plan: &mut dyn DevicePlan,
+    layer: &DeltaNetLayer,
+    mixed: DeviceTensorId,
+    batch: usize,
+) -> Result<BatchProjections, ModelError> {
+    let channels = layer.channels;
+    let value_dim = layer.value_dim;
+    let n_v = layer.n_v_heads;
+    let (qkv, z) = match &layer.qkvz {
+        QkvzWeights::Merged(weight) => {
+            let all = alloc(plan, &[batch, channels + value_dim])?;
+            plan.mat_mul(weight, mixed, all)?;
+            let qkv = alloc(plan, &[batch, channels])?;
+            plan.copy_rows(
+                all,
+                0,
+                (channels + value_dim) * 4,
+                qkv,
+                0,
+                channels * 4,
+                batch,
+            )?;
+            let z = alloc(plan, &[batch, value_dim])?;
+            plan.copy_rows(
+                all,
+                channels * 4,
+                (channels + value_dim) * 4,
+                z,
+                0,
+                value_dim * 4,
+                batch,
+            )?;
+            (qkv, z)
+        }
+        QkvzWeights::Separate { qkv, gate } => {
+            let qkv_id = alloc(plan, &[batch, channels])?;
+            plan.mat_mul(qkv, mixed, qkv_id)?;
+            let z_id = alloc(plan, &[batch, value_dim])?;
+            plan.mat_mul(gate, mixed, z_id)?;
+            (qkv_id, z_id)
+        }
+    };
+    let raw = alloc(plan, &[batch, 2 * n_v])?;
+    match &layer.beta_alpha {
+        BetaAlphaWeights::Merged(weight) => plan.mat_mul(weight, mixed, raw)?,
+        BetaAlphaWeights::Separate { beta, alpha } => {
+            let beta_all = alloc(plan, &[batch, n_v])?;
+            plan.mat_mul(beta, mixed, beta_all)?;
+            let alpha_all = alloc(plan, &[batch, n_v])?;
+            plan.mat_mul(alpha, mixed, alpha_all)?;
+            plan.copy_rows(beta_all, 0, n_v * 4, raw, 0, n_v * 4, batch)?;
+            plan.copy_rows(alpha_all, 0, n_v * 4, raw, n_v * 4, n_v * 4, batch)?;
+        }
+    };
+    Ok(BatchProjections { qkv, z, raw })
+}
+
+/// Portões, conv causal, recorrência e saída de um token, a partir das suas
+/// projeções brutas fatiadas. O histórico e o estado são atualizados no
+/// lugar, na ordem em que os tokens são encadeados no mesmo commit.
+pub(crate) fn recurrence_token(
+    plan: &mut dyn DevicePlan,
+    layer: &DeltaNetLayer,
+    qkv: DeviceTensorId,
+    z: DeviceTensorId,
+    raw: DeviceTensorId,
+    history: DeviceTensorId,
+    state: DeviceTensorId,
+) -> Result<DeviceTensorId, ModelError> {
+    let channels = layer.channels;
+    let value_dim = layer.value_dim;
+    let key_dim = layer.key_dim;
+    let n_v = layer.n_v_heads;
+    let n_k = layer.n_k_heads;
+    let head_dim = layer.head_dim;
     let beta = alloc(plan, &[n_v])?;
     let gate = alloc(plan, &[n_v])?;
     plan.delta_gates(raw, layer.dt_tensor(), layer.ssm_a_tensor(), beta, gate)?;

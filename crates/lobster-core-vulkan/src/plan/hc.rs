@@ -128,6 +128,147 @@ pub(super) fn hc_sigmoid_mix(
     )
 }
 
+/// Registra a mistura com gate sigmoide em lote:
+/// `output[t, g] = scale * sum_s xn[t, s, g] * sigmoid(gate[t, s, g])`.
+///
+/// `xn` e `gate` têm `batch * streams * width` valores; `output` tem
+/// `batch * width`. A soma de cada token segue a ordem de
+/// [`hc_sigmoid_mix`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hc_sigmoid_mix_batch(
+    plan: &mut VulkanPlan<'_>,
+    xn: DeviceTensorId,
+    gate: DeviceTensorId,
+    batch: usize,
+    streams: usize,
+    width: usize,
+    scale: f32,
+    output: DeviceTensorId,
+) -> Result<(), BackendError> {
+    const OP: &str = "hc_sigmoid_mix_batch";
+    if batch == 0 || streams == 0 || width == 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "batch/streams/width",
+        });
+    }
+    expect_finite(OP, "scale", scale)?;
+    let total = batch
+        .checked_mul(streams)
+        .and_then(|value| value.checked_mul(width))
+        .ok_or(BackendError::ShapeMismatch {
+            op: OP,
+            detail: "dimensão da mistura HC em lote excede usize".to_owned(),
+        })?;
+    let out_len = batch
+        .checked_mul(width)
+        .ok_or(BackendError::ShapeMismatch {
+            op: OP,
+            detail: "dimensão da saída HC em lote excede usize".to_owned(),
+        })?;
+    plan.expect_f32_len(xn, OP, total)?;
+    plan.expect_f32_len(gate, OP, total)?;
+    plan.expect_f32_len(output, OP, out_len)?;
+    let width_u32 = to_u32(OP, width, "width")?;
+    let streams_u32 = to_u32(OP, streams, "streams")?;
+    let batch_u32 = to_u32(OP, batch, "batch")?;
+    let mut params = [0u32; 16];
+    params[0] = width_u32;
+    params[1] = streams_u32;
+    params[2] = scale.to_bits();
+    params[3] = batch_u32;
+    let xn_buffer = plan.tensor(xn, OP)?.buffer;
+    let xn_size = plan.tensor(xn, OP)?.size;
+    let gate_buffer = plan.tensor(gate, OP)?.buffer;
+    let gate_size = plan.tensor(gate, OP)?.size;
+    let out_buffer = plan.tensor(output, OP)?.buffer;
+    let out_size = plan.tensor(output, OP)?.size;
+    let out_u32 = to_u32(OP, out_len, "elementos da saída")?;
+    plan.push_dispatch(
+        OP,
+        ShaderKind::HcSigmoidMixBatch,
+        [out_u32.div_ceil(64), 1, 1],
+        params,
+        [
+            xn_buffer,
+            gate_buffer,
+            out_buffer,
+            plan.context.dummy_buffer,
+        ],
+        [xn_size, gate_size, out_size, 4],
+    )
+}
+
+/// Registra o combine em lote no lugar:
+/// `residual[t, s, g] += block[t, g] * 2 * sigmoid(inject[t, s])`.
+pub(super) fn hc_combine_batch(
+    plan: &mut VulkanPlan<'_>,
+    residual: DeviceTensorId,
+    block: DeviceTensorId,
+    inject: DeviceTensorId,
+    batch: usize,
+    width: usize,
+) -> Result<(), BackendError> {
+    const OP: &str = "hc_combine_batch";
+    if batch == 0 || width == 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "batch/width",
+        });
+    }
+    let inject_len = plan.tensor(inject, OP)?.len;
+    if inject_len == 0 || inject_len % batch != 0 {
+        return Err(BackendError::InvalidParameter {
+            op: OP,
+            name: "inject",
+        });
+    }
+    let streams = inject_len / batch;
+    let total = batch
+        .checked_mul(streams)
+        .and_then(|value| value.checked_mul(width))
+        .ok_or(BackendError::ShapeMismatch {
+            op: OP,
+            detail: "dimensão do combine em lote excede usize".to_owned(),
+        })?;
+    let block_len = batch
+        .checked_mul(width)
+        .ok_or(BackendError::ShapeMismatch {
+            op: OP,
+            detail: "dimensão do bloco em lote excede usize".to_owned(),
+        })?;
+    plan.expect_f32_len(inject, OP, inject_len)?;
+    plan.expect_f32_len(residual, OP, total)?;
+    plan.expect_f32_len(block, OP, block_len)?;
+    let width_u32 = to_u32(OP, width, "width")?;
+    let streams_u32 = to_u32(OP, streams, "streams")?;
+    let batch_u32 = to_u32(OP, batch, "batch")?;
+    let mut params = [0u32; 16];
+    params[0] = width_u32;
+    params[1] = streams_u32;
+    params[2] = batch_u32;
+    let residual_buffer = plan.tensor(residual, OP)?.buffer;
+    let residual_size = plan.tensor(residual, OP)?.size;
+    let block_buffer = plan.tensor(block, OP)?.buffer;
+    let block_size = plan.tensor(block, OP)?.size;
+    let inject_buffer = plan.tensor(inject, OP)?.buffer;
+    let inject_size = plan.tensor(inject, OP)?.size;
+    let total_u32 = to_u32(OP, total, "elementos")?;
+    plan.push_dispatch(
+        OP,
+        ShaderKind::HcCombineBatch,
+        [total_u32.div_ceil(64), 1, 1],
+        params,
+        [
+            residual_buffer,
+            block_buffer,
+            inject_buffer,
+            plan.context.dummy_buffer,
+        ],
+        [residual_size, block_size, inject_size, 4],
+    )
+}
+
 /// Registra o combine no lugar: `residual[s, g] += block[g] * 2 * sigmoid(inject[s])`.
 ///
 /// `residual` tem `inject.len() * width` valores; `block` tem `width`.

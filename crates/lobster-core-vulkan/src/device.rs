@@ -79,6 +79,14 @@ pub(crate) struct Context {
     /// Soma dos heaps `DEVICE_LOCAL` do dispositivo, usada no orçamento
     /// automático do cache de pesos.
     pub(crate) device_local_bytes: u64,
+    /// Identificadores de conteúdo já contabilizados no orçamento automático.
+    ///
+    /// O orçamento é acumulativo entre chamadas de pré-carga: carregar um
+    /// segundo conjunto menor (assistant MTP, por exemplo) não pode reduzir o
+    /// orçamento e expulsar os pesos do modelo alvo.
+    pub(crate) budgeted_ids: std::collections::HashSet<u64>,
+    /// Total em bytes (já com padding) dos pesos contabilizados no orçamento.
+    pub(crate) budgeted_bytes: u64,
     /// Limites de grupos de trabalho por eixo (`maxComputeWorkGroupCount`).
     pub(crate) max_work_group_counts: [u32; 3],
     pub(crate) live_bytes: u64,
