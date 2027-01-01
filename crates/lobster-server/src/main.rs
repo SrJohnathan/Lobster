@@ -14,7 +14,7 @@ Uso:
                  [--backend cpu|vulkan|wgpu] [--context N] [--model NOME]
                  [--api-key CHAVE] [--max-concurrency N]
                  [--batch N] [--ubatch N] [--cache-type-k T] [--cache-type-v T]
-                 [--mmproj ARQ.mmproj] [--vision-backend cpu|gpu]
+                 [--mmproj ARQ.mmproj] [--mtp-file ARQ] [--vision-backend cpu|gpu]
 
 Opções:
   -h, --help           Exibe esta ajuda
@@ -32,6 +32,7 @@ Opções:
   --cache-type-k T     Tipo do KV de chaves: f32 (padrão), q8_0 ou q4_0
   --cache-type-v T     Tipo do KV de valores: f32 (padrão), q8_0 ou q4_0
   --mmproj ARQ          Caminho do mmproj; ativa imagens no chat
+  --mtp-file ARQ        GGUF separado só com o bloco MTP do Qwen4
   --vision-backend B   Backend do encoder visual: cpu ou gpu (padrão: segue --backend)";
 
 fn parse_usize(flag: &str, value: Option<&String>) -> Result<usize, String> {
@@ -109,6 +110,13 @@ fn parse_args(args: &[String]) -> Result<ServerConfig, String> {
                     value
                         .cloned()
                         .ok_or_else(|| "--mmproj exige um caminho".to_owned())?,
+                ));
+            }
+            "--mtp-file" => {
+                config.mtp_file = Some(PathBuf::from(
+                    value
+                        .cloned()
+                        .ok_or_else(|| "--mtp-file exige um caminho".to_owned())?,
                 ));
             }
             "--vision-backend" => {
@@ -215,6 +223,25 @@ mod tests {
         assert!(parse_args(&args(&["m.gguf", "--batch", "128", "--ubatch", "512"])).is_err());
         assert!(parse_args(&args(&["m.gguf", "--ubatch", "0"])).is_err());
         assert!(parse_args(&args(&["m.gguf", "--cache-type-v", "q5_0"])).is_err());
+    }
+
+    #[test]
+    fn arquivo_mtp_separado() {
+        let config = parse_args(&args(&["modelo.gguf"])).expect("sem MTP separado");
+        assert_eq!(config.mtp_file, None);
+
+        let config = parse_args(&args(&[
+            "modelo.gguf",
+            "--mtp-file",
+            "mtp-Qwen4-35B-A3B-Q4_K.gguf",
+        ]))
+        .expect("arquivo MTP separado");
+        assert_eq!(
+            config.mtp_file,
+            Some(PathBuf::from("mtp-Qwen4-35B-A3B-Q4_K.gguf"))
+        );
+
+        assert!(parse_args(&args(&["modelo.gguf", "--mtp-file"])).is_err());
     }
 
     #[test]

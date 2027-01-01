@@ -370,7 +370,9 @@ em [qwen4-moe.md](qwen4-moe.md). F1–F6 cumpridas: densos Q8_0, HC, delta
 net, QSA/indexador, KV q4_0 na VRAM, cabeça, roteador e especialista
 compartilhado da MoE rodam no plano residente com paridade bit a bit com o
 CPU (decode ~17 tok/s em ctx 256, sem MTP); especialistas roteados e PLE
-seguem no CPU. A F6 acrescentou o reuso de prefixo entre turnos no servidor
+seguem no CPU. A F7 levou o rascunho MTP ao plano residente (com
+`--mtp-file` para o GGUF avulso do bloco), sem ganho consistente medido.
+A F6 acrescentou o reuso de prefixo entre turnos no servidor
 (estado recorrente do Qwen4 incluído) e o teste opt-in de prefill parcial em
 128k, ainda não executado neste ambiente. Os itens 1–5 abaixo ficam como
 registro do levantamento inicial.

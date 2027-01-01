@@ -1,4 +1,5 @@
-//! Validação opt-in do caminho especulativo greedy MTP do Qwen4 real.
+//! Validação opt-in do caminho especulativo greedy MTP do Qwen4 real, no CPU
+//! e no caminho híbrido Vulkan (rascunho no plano residente).
 //!
 //! Requer os shards reais:
 //! `LOBSTER_QWEN4_SHARD1=<primeiro-shard> cargo test -p lobster-llm-runtime --release --test qwen4_mtp -- --ignored`.
@@ -6,7 +7,7 @@
 use std::path::PathBuf;
 
 use lobster_llm_gguf::GgufSet;
-use lobster_llm_runtime::{GenerationConfig, Runtime, SampledToken};
+use lobster_llm_runtime::{BackendKind, GenerationConfig, Runtime, SampledToken};
 
 fn shard1_path() -> PathBuf {
     std::env::var_os("LOBSTER_QWEN4_SHARD1")
@@ -91,4 +92,53 @@ fn mtp_greedy_concorda_com_geracao_normal_e_logprobs() {
             "top_logprobs não começa pelo token escolhido"
         );
     }
+}
+
+#[test]
+#[ignore = "requer os shards reais (LOBSTER_QWEN4_SHARD1), LOBSTER_QWEN4_MTP_FILE e a GPU Vulkan"]
+fn mtp_hibrido_vulkan_arquivo_separado_concorda_com_geracao_normal() {
+    let mtp_path =
+        std::env::var_os("LOBSTER_QWEN4_MTP_FILE").expect("informe LOBSTER_QWEN4_MTP_FILE");
+    let set = GgufSet::open(shard1_path()).expect("abrir shards");
+    let mtp_set = GgufSet::open(mtp_path).expect("abrir arquivo MTP separado");
+    let runtime =
+        Runtime::from_gguf_set_with_backend_and_mtp(&set, BackendKind::Vulkan, 4, Some(&mtp_set))
+            .expect("runtime com MTP separado");
+    let prompt = [1u32, 2, 3, 4];
+    let max = 16;
+
+    set_mtp(false);
+    let (normal, _) = run(&runtime, &prompt, max, false);
+
+    set_mtp(true);
+    let (mtp, sampled_run) = run(&runtime, &prompt, max, true);
+    set_mtp(false);
+    assert_eq!(
+        normal, mtp,
+        "MTP de arquivo separado divergiu do greedy normal"
+    );
+    assert_eq!(sampled_run.len(), max);
+}
+
+#[test]
+#[ignore = "requer os shards reais (LOBSTER_QWEN4_SHARD1) e a GPU Vulkan"]
+fn mtp_hibrido_vulkan_concorda_com_geracao_normal() {
+    let set = GgufSet::open(shard1_path()).expect("abrir shards");
+    let runtime =
+        Runtime::from_gguf_set_with_backend(&set, BackendKind::Vulkan, 4).expect("runtime");
+    let prompt = [1u32, 2, 3, 4];
+    let max = 16;
+
+    set_mtp(false);
+    let (normal, _) = run(&runtime, &prompt, max, false);
+    let (normal_lp, _) = run(&runtime, &prompt, max, true);
+    assert_eq!(normal, normal_lp);
+
+    set_mtp(true);
+    let (mtp, _) = run(&runtime, &prompt, max, false);
+    let (mtp_lp, sampled) = run(&runtime, &prompt, max, true);
+    set_mtp(false);
+    assert_eq!(normal, mtp, "MTP híbrido divergiu do greedy normal");
+    assert_eq!(normal, mtp_lp, "MTP híbrido com logprobs divergiu");
+    assert_eq!(sampled.len(), max);
 }

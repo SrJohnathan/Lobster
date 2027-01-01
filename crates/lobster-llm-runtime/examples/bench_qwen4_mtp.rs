@@ -1,14 +1,16 @@
 //! Mede tokens/s de geração greedy do Qwen4 com e sem o caminho MTP.
 //!
 //! Uso: `bench_qwen4_mtp <shard1.gguf> [--threads N] [--max N] [--rounds N]
-//! [--mode off|on|both] [--prompt TEXTO]`. O tempo de decode é medido entre o
-//! primeiro e o último token emitido (exclui carga e prefill).
+//! [--mode off|on|both] [--backend cpu|vulkan] [--mtp-file ARQ]
+//! [--prompt TEXTO]`. O tempo de
+//! decode é medido entre o primeiro e o último token emitido (exclui carga
+//! e prefill). Com `--backend vulkan` o Qwen4 roda o caminho híbrido.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use lobster_llm_gguf::GgufSet;
-use lobster_llm_runtime::{GenerationConfig, Runtime};
+use lobster_llm_runtime::{BackendKind, GenerationConfig, Runtime};
 use lobster_llm_tokenizer::Tokenizer;
 
 const DEFAULT_PROMPT: &str = "Explain in one short sentence why the sky is blue.";
@@ -20,6 +22,8 @@ struct Options {
     max_tokens: usize,
     rounds: usize,
     modes: Vec<bool>,
+    backend: BackendKind,
+    mtp_file: Option<PathBuf>,
     prompt: String,
 }
 
@@ -33,6 +37,8 @@ fn parse_args() -> Result<Options, String> {
         max_tokens: 48,
         rounds: 2,
         modes: vec![false, true],
+        backend: BackendKind::Cpu,
+        mtp_file: None,
         prompt: DEFAULT_PROMPT.to_owned(),
     };
     while let Some(flag) = args.next() {
@@ -41,6 +47,14 @@ fn parse_args() -> Result<Options, String> {
             "--threads" => options.threads = value.parse().map_err(|_| "threads inválido")?,
             "--max" => options.max_tokens = value.parse().map_err(|_| "max inválido")?,
             "--rounds" => options.rounds = value.parse().map_err(|_| "rounds inválido")?,
+            "--mtp-file" => options.mtp_file = Some(PathBuf::from(value)),
+            "--backend" => {
+                options.backend = match value.as_str() {
+                    "cpu" => BackendKind::Cpu,
+                    "vulkan" => BackendKind::Vulkan,
+                    _ => return Err("backend deve ser cpu ou vulkan".to_owned()),
+                };
+            }
             "--prompt" => options.prompt = value,
             "--mode" => {
                 options.modes = match value.as_str() {
@@ -102,7 +116,17 @@ fn main() {
     let prompt = tokenizer
         .encode(&options.prompt, true)
         .expect("tokenizar prompt");
-    let runtime = Runtime::from_gguf_set_with_threads(&set, options.threads).expect("runtime");
+    let mtp_set = options
+        .mtp_file
+        .as_ref()
+        .map(|path| GgufSet::open(path).expect("arquivo MTP separado"));
+    let runtime = Runtime::from_gguf_set_with_backend_and_mtp(
+        &set,
+        options.backend,
+        options.threads,
+        mtp_set.as_ref(),
+    )
+    .expect("runtime");
     let context = prompt.len() + options.max_tokens + 8;
     println!(
         "prompt_tokens={} max_tokens={} threads={}",

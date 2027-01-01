@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use lobster_llm_gguf::GgufSet;
 use lobster_llm_runtime::{
-    BackendKind, ChatTemplate, GenerationConfig, GenerationTimer, KvCacheDtype, Runtime,
-    SamplingParams, StopSequences, VisionBackend,
+    BackendKind, ChatTemplate, GenerationConfig, GenerationTimer, KvCacheDtype, SamplingParams,
+    StopSequences, VisionBackend,
 };
 use lobster_llm_tokenizer::Tokenizer;
 
@@ -19,6 +19,8 @@ pub struct GenerateOptions {
     pub path: PathBuf,
     /// GGUF do projetor visual LLaVA.
     pub mmproj: Option<PathBuf>,
+    /// GGUF separado só com o bloco MTP do Qwen4 (`--mtp-file`).
+    pub mtp_file: Option<PathBuf>,
     /// Imagem local inserida no marcador `<image>`.
     pub image: Option<PathBuf>,
     /// Prompt de texto (completion cru, sem template de conversa).
@@ -57,6 +59,7 @@ impl GenerateOptions {
         Self {
             path,
             mmproj: None,
+            mtp_file: None,
             image: None,
             prompt,
             max_tokens: 32,
@@ -104,7 +107,7 @@ impl GenerateOptions {
 /// Retorna mensagem de uso ou validação para argumentos inválidos.
 pub fn parse(args: &[String]) -> Result<GenerateOptions, String> {
     let Some(first) = args.first() else {
-        return Err("uso: lobster generate <arquivo.gguf> --prompt TEXTO [--max N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu] [--vision-backend cpu|gpu] [--vulkan-cache-mb N] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed N]".to_owned());
+        return Err("uso: lobster generate <arquivo.gguf> --prompt TEXTO [--max N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu] [--vision-backend cpu|gpu] [--vulkan-cache-mb N] [--mtp-file ARQ] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed N]".to_owned());
     };
     if first.starts_with('-') {
         return Err("informe o arquivo GGUF antes das opções".to_owned());
@@ -130,6 +133,7 @@ pub fn parse(args: &[String]) -> Result<GenerateOptions, String> {
             "--mmproj" => {
                 options.mmproj = Some(PathBuf::from(value.ok_or("--mmproj exige um caminho")?))
             }
+            "--mtp-file" => options.mtp_file = Some(args::parse_path(flag, value)?),
             "--image" => {
                 options.image = Some(PathBuf::from(value.ok_or("--image exige um caminho")?))
             }
@@ -177,13 +181,13 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     options.validate()?;
     let set = GgufSet::open(&options.path).map_err(|err| err.to_string())?;
     let tokenizer = Tokenizer::from_gguf(set.primary()).map_err(|err| err.to_string())?;
-    let mut runtime = Runtime::from_gguf_set_with_backend_and_cache_budget(
+    let mut runtime = args::open_runtime(
         &set,
+        options.mtp_file.as_deref(),
         options.backend,
         options.threads,
         options.vulkan_cache_bytes,
-    )
-    .map_err(|err| err.to_string())?;
+    )?;
     if let Some(choice) = options.vision_backend {
         runtime.set_vision_backend(choice);
     }
@@ -350,6 +354,17 @@ mod tests {
         ]))
         .expect("orçamento Vulkan");
         assert_eq!(options.vulkan_cache_bytes, Some(256 << 20));
+
+        let options = parse(&args(&[
+            "m.gguf",
+            "--prompt",
+            "x",
+            "--mtp-file",
+            "mtp.gguf",
+        ]))
+        .expect("arquivo MTP separado");
+        assert_eq!(options.mtp_file, Some(PathBuf::from("mtp.gguf")));
+        assert!(parse(&args(&["m.gguf", "--prompt", "x", "--mtp-file"])).is_err());
     }
 
     #[test]

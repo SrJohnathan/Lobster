@@ -28,7 +28,7 @@ pub(super) struct Downloaded {
 }
 
 /// Sobe o residual do host para um plano novo.
-fn upload_residual(
+pub(super) fn upload_residual(
     plan: &mut dyn DevicePlan,
     n_embd: usize,
     hc_count: usize,
@@ -41,7 +41,7 @@ fn upload_residual(
 
 // Baixa os cinco tensores lidos pelo host depois do commit.
 #[allow(clippy::too_many_arguments)]
-fn download_common(
+pub(super) fn download_common(
     plan: &mut dyn DevicePlan,
     n_embd: usize,
     hc_count: usize,

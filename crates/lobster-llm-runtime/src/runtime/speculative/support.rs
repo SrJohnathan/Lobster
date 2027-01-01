@@ -16,28 +16,43 @@ pub(super) struct MtpStart {
 }
 
 // Prefill do prompt no tronco e no MTP; devolve estado inicial do laço.
+//
+// `cpu` roda o tronco/lote e o `gpu` os densos do plano (no caminho CPU os
+// dois são o mesmo backend). Com `hybrid`, o cache MTP nasce em q4_0, o
+// formato dos buffers residentes do plano; sem ele, o padrão do host.
 pub(super) fn prefill_mtp(
-    backend: &dyn lobster_core_backend::Backend,
+    cpu: &dyn lobster_core_backend::Backend,
+    gpu: &dyn lobster_core_backend::Backend,
+    hybrid: bool,
     model: &Qwen4Model,
     cache: &mut Qwen4Cache,
     prompt: &[u32],
 ) -> Result<MtpStart, RuntimeError> {
     let mut workspace = model.workspace()?;
-    let trunk = model.forward_tokens_with_h_nextn_with(backend, prompt, cache, &mut workspace)?;
+    let trunk =
+        model.forward_tokens_with_h_nextn_hybrid(cpu, gpu, prompt, cache, &mut workspace)?;
     let n_embd = model.config().n_embd;
     let hc_dim = model.config().hc_count * n_embd;
     let last_hidden = &trunk.hidden[trunk.hidden.len() - n_embd..];
-    let pending_logits = model.logits(backend, last_hidden)?;
+    let pending_logits = model.logits(gpu, last_hidden)?;
     let pending_token = argmax_logits(&pending_logits)?;
     let last_offset = trunk.h_nextn.len() - hc_dim;
     let pending_h_last = trunk.h_nextn[last_offset..].to_vec();
-    let mut mtp_cache = model.mtp_cache(cache.capacity())?;
+    let mut mtp_cache = if hybrid {
+        model.mtp_cache_with_dtypes(
+            cache.capacity(),
+            crate::KvCacheDtype::Q4_0,
+            crate::KvCacheDtype::Q4_0,
+        )?
+    } else {
+        model.mtp_cache(cache.capacity())?
+    };
     let mut shifted = vec![0.0f32; prompt.len() * hc_dim];
     let copy = (prompt.len().saturating_sub(1)) * hc_dim;
     if copy > 0 {
         shifted[hc_dim..hc_dim + copy].copy_from_slice(&trunk.h_nextn[..copy]);
     }
-    let _ = model.mtp_forward_tokens(backend, prompt, &shifted, &mut mtp_cache)?;
+    let _ = model.mtp_forward_tokens_hybrid(cpu, gpu, prompt, &shifted, &mut mtp_cache)?;
     let mtp_workspace = model.mtp_workspace()?;
     Ok(MtpStart {
         pending_token,

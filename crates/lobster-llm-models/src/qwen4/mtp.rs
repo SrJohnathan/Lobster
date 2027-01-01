@@ -1,9 +1,9 @@
 //! Pesos do bloco MTP (`nextn`) do Qwen4.
 //!
-//! O bloco MTP é um bloco completo (QSA + MoE + hyper-connections) seguido por
-//! `eh_proj`, `enorm`, `hnorm` e a cabeça HC própria. Nesta fase os pesos são
-//! carregados e validados; a geração especulativa fica para a integração no
-//! runtime.
+//! O bloco MTP é um bloco completo (QSA + MoE + hyper-connections) precedido
+//! por `eh_proj`/`enorm`/`hnorm` e seguido pela cabeça HC própria. Os pesos
+//! são carregados e validados aqui; o forward roda no CPU e, pelo plano
+//! residente, no caminho híbrido Vulkan (ver `device_forward::mtp_plan`).
 
 use lobster_core_tensor::Tensor;
 use lobster_llm_gguf::GgufSet;
@@ -94,5 +94,25 @@ impl MtpBlock {
         }
         self.block.ffn.push_linear_weights(out);
         self.hc_head.push_linear_weights(out);
+    }
+
+    /// Acrescenta os pesos que o plano Vulkan resolve no bloco MTP (`eh_proj`,
+    /// mixers, projeções QSA, roteador, especialista compartilhado e cabeça HC)
+    /// à lista de pré-carga da GPU; os especialistas roteados ficam no CPU,
+    /// como no tronco híbrido.
+    pub(crate) fn push_plan_weights<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
+        out.push(&self.eh_proj);
+        self.block.attn_mix.push_plan_weights(out);
+        self.block.ffn_mix.push_plan_weights(out);
+        match &self.block.attn {
+            super::blocks::AttentionWeights::Qsa(layer) => {
+                layer.push_plan_weights(out);
+            }
+            super::blocks::AttentionWeights::Delta(layer) => {
+                layer.push_plan_weights(out);
+            }
+        }
+        self.block.ffn.push_plan_weights(out);
+        self.hc_head.push_plan_weights(out);
     }
 }

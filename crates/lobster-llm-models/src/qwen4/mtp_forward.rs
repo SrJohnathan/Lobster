@@ -39,6 +39,26 @@ impl Qwen4Model {
         Qwen4MtpCache::new(&self.config, capacity)
     }
 
+    /// Como [`mtp_cache`](Self::mtp_cache), com KV quantizado por tensor.
+    ///
+    /// O caminho híbrido usa `Q4_0`/`Q4_0`, o formato dos buffers residentes
+    /// do plano Vulkan.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro se o modelo não tiver bloco MTP ou se a alocação falhar.
+    pub fn mtp_cache_with_dtypes(
+        &self,
+        capacity: usize,
+        keys_dtype: crate::KvCacheDtype,
+        values_dtype: crate::KvCacheDtype,
+    ) -> Result<Qwen4MtpCache, ModelError> {
+        if self.weights.mtp.is_none() {
+            return Err(ModelError::InvalidConfig("modelo sem bloco MTP carregado"));
+        }
+        Qwen4MtpCache::new_with_dtypes(&self.config, capacity, keys_dtype, values_dtype)
+    }
+
     /// Aloca um workspace reutilizável para o forward do bloco MTP.
     ///
     /// # Errors
@@ -212,5 +232,58 @@ impl Qwen4Model {
             &mut workspace.hc,
         )?;
         cache.advance_by(1)
+    }
+
+    /// Executa um passo do bloco MTP no caminho híbrido: `eh_proj`, HC, QSA,
+    /// roteador e especialista compartilhado no plano residente do `gpu`;
+    /// embedding e especialistas roteados no `cpu`.
+    ///
+    /// Devolve `true` quando o passo rodou no plano e `false` quando caiu
+    /// para o caminho CPU (`gpu` sem plano ou cache MTP fora de q4_0); nesse
+    /// caso o estado QSA é trazido do dispositivo antes do passo no CPU. O
+    /// resultado fica no workspace e o cache avança uma posição nos dois
+    /// caminhos.
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`Self::mtp_forward_token_with`].
+    pub fn mtp_forward_token_hybrid(
+        &self,
+        cpu: &dyn Backend,
+        gpu: &dyn Backend,
+        token: u32,
+        h_nextn: &[f32],
+        cache: &mut Qwen4MtpCache,
+        workspace: &mut Qwen4MtpWorkspace,
+    ) -> Result<bool, ModelError> {
+        if super::device_forward::mtp_plan::step(self, cpu, gpu, token, h_nextn, cache, workspace)?
+        {
+            return Ok(true);
+        }
+        super::device_forward::pull_mtp_state(self, gpu, cache)?;
+        self.mtp_forward_token_with(cpu, token, h_nextn, cache, workspace)?;
+        Ok(false)
+    }
+
+    /// Executa um lote de tokens no bloco MTP pelo caminho híbrido e devolve
+    /// os `h_nextn` de cada token.
+    ///
+    /// Como o prefill em lote do tronco, o lote roda no CPU depois de trazer
+    /// o estado QSA do dispositivo; o passo único de rascunho é o caminho
+    /// [`mtp_forward_token_hybrid`](Self::mtp_forward_token_hybrid).
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`Self::mtp_forward_tokens`].
+    pub fn mtp_forward_tokens_hybrid(
+        &self,
+        cpu: &dyn Backend,
+        gpu: &dyn Backend,
+        tokens: &[u32],
+        h_nextn_rows: &[f32],
+        cache: &mut Qwen4MtpCache,
+    ) -> Result<Vec<f32>, ModelError> {
+        super::device_forward::pull_mtp_state(self, gpu, cache)?;
+        self.mtp_forward_tokens(cpu, tokens, h_nextn_rows, cache)
     }
 }

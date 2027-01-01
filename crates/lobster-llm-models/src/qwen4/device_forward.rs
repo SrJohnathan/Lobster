@@ -10,10 +10,14 @@
 //! sobre o prefixo) e em duas acima disso, quando a seleção dos blocos
 //! acontece no host com as pontuações lidas do dispositivo. Da MoE (F4), o roteador (produto denso exato) e o
 //! especialista compartilhado (Q8_0 + SwiGLU) rodam no plano; os especialistas
-//! roteados continuam no CPU e a cabeça final roda no plano.
+//! roteados continuam no CPU e a cabeça final roda no plano. O bloco MTP tem
+//! o próprio passo no plano (`mtp_plan`), com o mesmo corte.
 
+pub(crate) mod batch_plan;
 pub(crate) mod delta_plan;
 pub(crate) mod hc_plan;
+pub(crate) mod mtp_commit;
+pub(crate) mod mtp_plan;
 pub(crate) mod qsa_commit;
 pub(crate) mod qsa_layer;
 pub(crate) mod qsa_plan;
@@ -34,9 +38,11 @@ use super::model::Qwen4Model;
 use super::profile::{Section, Timer};
 use super::workspace::Qwen4Workspace;
 
+pub(crate) use batch_plan::step_batch_plan;
 #[cfg(test)]
 pub(crate) use state::pull_delta_state;
 pub(crate) use state::pull_device_state;
+pub(crate) use state::pull_mtp_state;
 
 /// Indica se o plano do Qwen4 está ligado (`LOBSTER_QWEN4_PLAN=0` desliga).
 ///

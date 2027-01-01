@@ -59,6 +59,18 @@ fn padroes_e_opcoes() {
 
     let options = parse(&args(&["m.gguf", "--vulkan-cache-mb", "1024"])).expect("orçamento Vulkan");
     assert_eq!(options.vulkan_cache_bytes, Some(1024 << 20));
+
+    let options = parse(&args(&[
+        "m.gguf",
+        "--mtp-file",
+        "mtp-Qwen4-35B-A3B-Q4_K.gguf",
+    ]))
+    .expect("arquivo MTP separado");
+    assert_eq!(
+        options.mtp_file,
+        Some(PathBuf::from("mtp-Qwen4-35B-A3B-Q4_K.gguf"))
+    );
+    assert!(parse(&args(&["m.gguf", "--mtp-file"])).is_err());
 }
 
 #[test]

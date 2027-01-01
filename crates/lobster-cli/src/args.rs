@@ -1,5 +1,8 @@
 //! Helpers compartilhados de parsing de opções numéricas e de amostragem.
 
+use std::path::Path;
+
+use lobster_llm_gguf::GgufSet;
 use lobster_llm_runtime::{BackendKind, KvCacheDtype, Runtime, SamplingParams};
 
 /// Lê o backend concreto da opção atual (`cpu`, `vulkan` ou `wgpu`).
@@ -76,6 +79,35 @@ pub(crate) fn validate_batch_sizes(
         return Err("--batch precisa ser maior ou igual a --ubatch".to_owned());
     }
     Ok(())
+}
+
+/// Lê um caminho de opção (`--mtp-file ARQ`).
+pub(crate) fn parse_path(flag: &str, value: Option<&String>) -> Result<std::path::PathBuf, String> {
+    let value = value.ok_or_else(|| format!("{flag} exige um caminho"))?;
+    Ok(std::path::PathBuf::from(value))
+}
+
+/// Abre o runtime de um conjunto GGUF já aberto, com o bloco MTP lido de um
+/// arquivo separado quando `--mtp-file` é informado.
+pub(crate) fn open_runtime(
+    set: &GgufSet,
+    mtp_file: Option<&Path>,
+    backend: BackendKind,
+    threads: usize,
+    vulkan_cache_bytes: Option<u64>,
+) -> Result<Runtime, String> {
+    let mtp_set = mtp_file
+        .map(GgufSet::open)
+        .transpose()
+        .map_err(|err| err.to_string())?;
+    Runtime::from_gguf_set_with_backend_and_mtp_and_cache_budget(
+        set,
+        backend,
+        threads,
+        mtp_set.as_ref(),
+        vulkan_cache_bytes,
+    )
+    .map_err(|err| err.to_string())
 }
 
 /// Aplica lote (`-b`/`-ub`) e tipos de KV ao runtime recém-aberto.

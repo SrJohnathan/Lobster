@@ -34,8 +34,20 @@ impl Model {
     // A arquitetura declarada no GGUF determina o carregador; o conjunto cobre
     // tanto um arquivo único quanto os shards do Qwen4.
     pub(crate) fn load(set: &GgufSet) -> Result<Self, ModelError> {
+        Self::load_with_mtp(set, None)
+    }
+
+    /// Como [`load`](Self::load), com o bloco MTP lido de um GGUF separado
+    /// quando informado (só existe para o Qwen4; nas demais arquiteturas o
+    /// conjunto extra é ignorado).
+    pub(crate) fn load_with_mtp(
+        set: &GgufSet,
+        mtp_set: Option<&GgufSet>,
+    ) -> Result<Self, ModelError> {
         if set.metadata().get_str("general.architecture") == Some("qwen4exp") {
-            Ok(Self::Qwen4(Box::new(Qwen4Model::from_gguf(set)?)))
+            Ok(Self::Qwen4(Box::new(Qwen4Model::from_gguf_with_mtp(
+                set, mtp_set,
+            )?)))
         } else {
             Self::load_file(set.primary())
         }

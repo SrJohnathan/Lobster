@@ -18,7 +18,8 @@ Base: commit `4a7c86c` (30/12/2026), lido no código e nos docs. Nada foi compil
 | AVX2, lotes de 4 tokens, `mat_mul_id`, spin no pool | Pronto |
 | Prefill em lote (chunk 128) | Pronto |
 | Template Qwen4, Jinja, raciocínio e tools | Pronto |
-| MTP | Pronto, opcional, sem ganho consistente no CPU |
+| MTP | Pronto no CPU e no plano Vulkan (F7), opcional, sem ganho consistente medido |
+| Arquivo MTP separado (`--mtp-file`) | Pronto no runtime, CLI e servidor (F7) |
 | KV `f32`/`q8_0`/`q4_0`, chaves do indexador em F16 | Pronto no host |
 | `--batch`/`--ubatch`, CLI e servidor | Pronto |
 | Cache de repack dos especialistas | Opcional, sem ganho medido |
@@ -495,6 +496,72 @@ teste de runtime confere `session.len()` e logits idênticos ao prefill
 completo). A validação no servidor real com os shards do Qwen4 em contexto de
 128k fica para quando o ambiente tiver os shards e a GPU.
 
+### F7: MTP no Vulkan
+- Levar o rascunho especulativo (`nextn`) ao plano residente, como as
+  camadas QSA do tronco; o laço especulativo deixa de ser desligado no
+  caminho híbrido.
+- Aceitar o arquivo MTP separado (`mtp-Qwen4-35B-A3B-Q4_K.gguf`, só o bloco
+  `blk.40`) via `--mtp-file` no CLI e no servidor, para modelos principais
+  distribuídos sem o bloco embutido.
+- **Aceite:** greedy com MTP igual ao greedy normal no híbrido (embutido e
+  com arquivo separado); ganho de decode medido ou ausência registrada com
+  números.
+
+**Resultado (01/01/2027):**
+
+Implementação: o passo de rascunho roda no plano em `device_forward/mtp_plan`
+(+ `mtp_commit`, espelhando `qsa_commit`): `eh_proj` (`mat_mul`), HC
+(`mix`/`combine`), QSA com KV q4_0 e indexador residentes nos buffers
+persistentes do cache MTP (identificador próprio, camada `n_layers`),
+roteador exato e especialista compartilhado no plano, especialistas roteados
+no CPU e a cabeça HC própria numa segunda submissão — uma submissão por
+token quando todos os blocos completos cabem no `top_k` e duas acima disso.
+Os pesos densos do bloco entraram em `dense_gpu_weights` (sem eles seriam
+reenviados a cada passo) e o cache MTP ganhou `device_id`/estado
+sincronizável (`sync_mtp_cache_to_host`, como o estado do tronco). O laço
+especulativo (`runtime/speculative`) passou a usar o par CPU/GPU do híbrido
+em tudo — rascunho no plano, logits na GPU, verificação/replay em lote no
+plano (`device_forward/batch_plan`: uma submissão por camada para o lote
+inteiro, tokens encadeados na ordem das posições dentro do commit, com o
+estado recorrente/QSA anexado uma vez por camada) e catch-up token a token
+no plano (o estado QSA do MTP fica no dispositivo entre rodadas); só o lote
+grande do prefill comum segue em chunks no CPU — e o bloqueio
+`cpu_trunk.is_some()` saiu do
+`can_use_qwen4_mtp`. Fora do híbrido (CPU puro) os métodos híbridos caem para
+o caminho anterior, sincronizando antes de cada snapshot recorrente.
+Carregamento: `Qwen4Model::from_gguf_with_mtp`/`Runtime::open_with_backend_and_mtp`
+lêem o bloco `blk.40` de um segundo `GgufSet` quando informado (erro se o
+arquivo separado não contiver o bloco), exposto como `--mtp-file` em
+`generate`/`chat`/`bench`, no `lobster-server` e no exemplo
+`bench_qwen4_mtp --backend vulkan --mtp-file`.
+
+Paridade: teste unitário novo `mtp_plan` (modelo sintético à mão com
+`head_dim` 64) compara o passo no plano com o CPU em 10 posições — os dois
+caminhos de submissão, com `used_plan == true` —, o catch-up em lote após
+`truncate` com o estado só no dispositivo e a continuação no CPU após
+`sync_mtp_cache_to_host`. Os testes opt-in reais (`qwen4_mtp`, com os shards
+UD) passam nos três modos: CPU, híbrido com o bloco embutido e híbrido com
+`--mtp-file E:\mtp-Qwen4-35B-A3B-Q4_K.gguf` (Q4_K avulso sobre o tronco UD),
+sempre com os mesmos tokens greedy do caminho normal, com e sem logprobs.
+
+Desempenho (`bench_qwen4_mtp --backend vulkan`, prompt de 12 tokens, 48
+tokens, 4 threads; `off` é o decode híbrido sem MTP no mesmo processo):
+rodada limpa **off 16,9 tok/s contra MTP 4,68 tok/s** com o bloco embutido
+(aceitação 20/28) e **off 16,92 contra MTP 4,49 tok/s** com o arquivo
+separado Q4_K (aceitação 20/28). Cortar as sincronizações pela metade (41
+por lote em vez de 41 por token) não moveu a agulha: o custo restante é a
+MoE roteada no CPU por token e a sincronização do estado recorrente/QSA
+para o snapshot de rollback a cada rodada. A verificação em lote no CPU
+mediu um pouco melhor (6,65 tok/s no arquivo separado), mas relê os densos
+da RAM e tira o ciclo do dispositivo. Como no CPU, **não há ganho
+consistente medido** nesta configuração (rascunho padrão 1); o MTP segue
+opt-in e desligado por padrão.
+
+**Decisão:** aceite cumprido na paridade (os três modos concordam) e o ciclo
+inteiro do MTP roda no Vulkan, com verificação em lote no plano; o ganho
+não veio — os próximos gargalos são a MoE roteada no CPU e o pull de estado
+por rodada.
+
 ## 6. Paridade
 
 - Top-1 igual em pelo menos 90% das posições.
@@ -509,7 +576,8 @@ completo). A validação no servidor real com os shards do Qwen4 em contexto de
 
 ## 8. Fora do escopo
 
-MTP (revisitar após a F5), multimodal, 1M como meta de uso, WGPU para Qwen4.
+Ganho consistente do MTP no híbrido (MoE roteada fora do plano e pull de
+estado por rodada), multimodal, 1M como meta de uso, WGPU para Qwen4.
 
 ## 9. Docs a atualizar junto
 
@@ -538,3 +606,10 @@ Atualizados junto com a F6 (31/12/2026):
 - `FUTURO.md` (Fase 11): F6 cumprida (reuso de prefixo no servidor, prefill em
   lote no híbrido coberto por teste e teste opt-in de prefill parcial em 128k).
 - `vulkan-aprimoramento.md` (Fase 3): F1–F6 cumpridas.
+
+Atualizados junto com a F7 (01/01/2027):
+
+- `README.md` e `README_PTBR.md`: MTP opt-in também no híbrido Vulkan e
+  `--mtp-file` (arquivo MTP separado) no CLI/servidor, sem ganho medido.
+- `vulkan-aprimoramento.md` (Fase 3): F7 registrada (rascunho MTP no plano,
+  arquivo separado via `--mtp-file`, sem ganho consistente).

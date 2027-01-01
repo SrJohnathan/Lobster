@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use lobster_llm_runtime::{BackendKind, KvCacheDtype, Runtime};
+use lobster_llm_gguf::GgufSet;
+use lobster_llm_runtime::{BackendKind, KvCacheDtype};
 
 use crate::args;
 
@@ -12,6 +13,8 @@ use crate::args;
 pub struct BenchOptions {
     /// Caminho do arquivo GGUF.
     pub path: PathBuf,
+    /// GGUF separado só com o bloco MTP do Qwen4 (`--mtp-file`).
+    pub mtp_file: Option<PathBuf>,
     /// Quantidade de tokens processados no prefill.
     pub prompt_tokens: usize,
     /// Quantidade de passos de decode medidos.
@@ -42,6 +45,7 @@ impl BenchOptions {
             .unwrap_or(1);
         Self {
             path,
+            mtp_file: None,
             prompt_tokens: 32,
             gen_tokens: 16,
             context: 256,
@@ -95,7 +99,7 @@ fn parse_usize(flag: &str, value: Option<&String>) -> Result<usize, String> {
 pub fn parse(args: &[String]) -> Result<BenchOptions, String> {
     let Some(first) = args.first() else {
         return Err(
-            "uso: lobster bench <arquivo.gguf> [--prompt N] [--gen N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu] [--vulkan-cache-mb N]"
+            "uso: lobster bench <arquivo.gguf> [--prompt N] [--gen N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu] [--vulkan-cache-mb N] [--mtp-file ARQ]"
                 .to_owned(),
         );
     };
@@ -108,6 +112,7 @@ pub fn parse(args: &[String]) -> Result<BenchOptions, String> {
         let flag = args[index].as_str();
         let value = args.get(index + 1);
         match flag {
+            "--mtp-file" => options.mtp_file = Some(args::parse_path(flag, value)?),
             "--prompt" => options.prompt_tokens = parse_usize(flag, value)?,
             "--gen" => options.gen_tokens = parse_usize(flag, value)?,
             "--context" => options.context = parse_usize(flag, value)?,
@@ -156,13 +161,14 @@ fn rate(count: usize, seconds: f64) -> f64 {
 pub fn run(options: &BenchOptions) -> Result<(), String> {
     options.validate()?;
     let load_start = Instant::now();
-    let mut runtime = Runtime::open_with_backend_and_cache_budget(
-        &options.path,
+    let set = GgufSet::open(&options.path).map_err(|err| err.to_string())?;
+    let mut runtime = args::open_runtime(
+        &set,
+        options.mtp_file.as_deref(),
         options.backend,
         options.threads,
         options.vulkan_cache_bytes,
-    )
-    .map_err(|err| err.to_string())?;
+    )?;
     args::apply_batch_and_kv(
         &mut runtime,
         options.batch,
@@ -261,6 +267,10 @@ mod tests {
         let options =
             parse(&args(&["m.gguf", "--vulkan-cache-mb", "512"])).expect("orçamento Vulkan");
         assert_eq!(options.vulkan_cache_bytes, Some(512 << 20));
+
+        let options =
+            parse(&args(&["m.gguf", "--mtp-file", "mtp.gguf"])).expect("arquivo MTP separado");
+        assert_eq!(options.mtp_file, Some(PathBuf::from("mtp.gguf")));
     }
 
     #[test]
@@ -275,5 +285,6 @@ mod tests {
         assert!(parse(&args(&["m.gguf", "--backend", "metal"])).is_err());
         assert!(parse(&args(&["m.gguf", "--vulkan-cache-mb", "0"])).is_err());
         assert!(parse(&args(&["m.gguf", "--vulkan-cache-mb", "x"])).is_err());
+        assert!(parse(&args(&["m.gguf", "--mtp-file"])).is_err());
     }
 }

@@ -251,7 +251,9 @@ Measurements and details are in [docs/q8-llama-gap.md](docs/q8-llama-gap.md),
   vectorized decode, and with Vulkan it runs the hybrid plan (delta net, HC,
   QSA, KV q4_0, MoE router and shared expert, and head on the GPU; routed
   experts and PLE on the CPU). Hybrid decode reaches ~17 tok/s (measured in
-  [docs/qwen4-moe.md](docs/qwen4-moe.md), at a context of 256).
+  [docs/qwen4-moe.md](docs/qwen4-moe.md), at a context of 256). Speculative
+  MTP (`LOBSTER_QWEN4_MTP=1`) also runs on the hybrid path, with no measured
+  gain; `--mtp-file` loads the MTP block from a separate GGUF.
 - Gemma 4 support covers the dense E2B text and image path; audio, MoE and
   other Gemma 4 variants are not implemented.
 - GPU paths depend on available Vulkan/WGPU devices and drivers; CPU is always

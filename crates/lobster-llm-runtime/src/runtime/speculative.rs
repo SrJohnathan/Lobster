@@ -5,6 +5,9 @@
 //! MTP rascunha até `LOBSTER_QWEN4_MTP_DRAFT` tokens (padrão 1), o tronco
 //! verifica o lote e os tokens aceitos são emitidos; em rejeição parcial o
 //! estado recorrente do tronco é restaurado e o prefixo aceito é reprocessado.
+//! No caminho híbrido Vulkan o rascunho roda no plano residente, a
+//! verificação/replay em lote vai ao plano em lote (uma submissão por
+//! camada) e o catch-up do cache MTP token a token no plano.
 
 use lobster_llm_models::ModelError;
 use lobster_llm_models::qwen4::{Qwen4RecurrentSnapshot, Qwen4Workspace};
@@ -50,11 +53,9 @@ impl Runtime {
         if !mtp_enabled() || !session.is_empty() {
             return false;
         }
-        // O MTP roda só no CPU; no caminho híbrido (Vulkan + tronco CPU) fica
-        // desligado para não misturar backends.
-        if self.cpu_trunk.is_some() {
-            return false;
-        }
+        // No caminho híbrido (Vulkan + tronco CPU) o rascunho roda no plano
+        // residente e a verificação pelo tronco híbrido; sem plano, os
+        // mesmos métodos caem para o CPU com o estado sincronizado.
         let has_mtp = matches!(&self.model, Model::Qwen4(model) if model.has_mtp());
         has_mtp && is_plain_greedy(sampling)
     }
@@ -118,7 +119,16 @@ impl Runtime {
         top_logprobs: Option<usize>,
         sink: &mut S,
     ) -> Result<Vec<u32>, RuntimeError> {
-        let backend = self.backend.as_ref();
+        let gpu = self.backend.as_ref();
+        // No caminho híbrido o tronco e o lote MTP rodam no CPU dedicado e os
+        // densos, o rascunho e os logits no Vulkan; fora dele, os dois lados
+        // são o backend único, como antes.
+        let cpu = self
+            .cpu_trunk
+            .as_ref()
+            .map(|backend| backend.as_ref())
+            .unwrap_or(gpu);
+        let hybrid = self.cpu_trunk.is_some();
         let (model, cache) = match (&self.model, &mut session.cache) {
             (Model::Qwen4(model), Cache::Qwen4(cache)) => (model.as_ref(), cache.as_mut()),
             _ => {
@@ -131,7 +141,7 @@ impl Runtime {
             pending_h_last,
             mut mtp_cache,
             mut mtp_workspace,
-        } = prefill_mtp(backend, model, cache, prompt)?;
+        } = prefill_mtp(cpu, gpu, hybrid, model, cache, prompt)?;
         let mut emitted = Vec::new();
         let mut pending_token = pending_token;
         let mut pending_logits = pending_logits;
@@ -145,6 +155,9 @@ impl Runtime {
         } else {
             Vec::new()
         };
+        // O instantâneo recorrente lê o host: no híbrido o estado pode estar
+        // só no dispositivo depois do prefill/passo anterior.
+        model.sync_cache_to_host(gpu, cache)?;
         let mut snapshot: Qwen4RecurrentSnapshot = cache.snapshot_recurrent();
         let mut workspace: Qwen4Workspace = model.workspace()?;
         let mut rounds = 0usize;
@@ -181,14 +194,15 @@ impl Runtime {
             let mut draft_token = pending_token;
             let mut draft_h = pending_h_last.clone();
             for _ in 0..max_drafts {
-                model.mtp_forward_token_with(
-                    backend,
+                let _ = model.mtp_forward_token_hybrid(
+                    cpu,
+                    gpu,
                     draft_token,
                     &draft_h,
                     &mut mtp_cache,
                     &mut mtp_workspace,
                 )?;
-                let logits = model.logits(backend, mtp_workspace.hidden())?;
+                let logits = model.logits(gpu, mtp_workspace.hidden())?;
                 let candidate = argmax_logits(&logits)?;
                 if config.eos_tokens.contains(&candidate) {
                     break;
@@ -203,12 +217,18 @@ impl Runtime {
             batch.push(pending_token);
             batch.extend_from_slice(&drafts);
             if k > 0 {
+                model.sync_cache_to_host(gpu, cache)?;
                 cache.save_recurrent_into(&mut snapshot)?;
             }
             rounds += 1;
-            let verification =
-                model.forward_tokens_with_h_nextn_with(backend, &batch, cache, &mut workspace)?;
-            let logits = model.logits_batch(backend, &verification.hidden, batch.len())?;
+            let verification = model.forward_tokens_with_h_nextn_hybrid(
+                cpu,
+                gpu,
+                &batch,
+                cache,
+                &mut workspace,
+            )?;
+            let logits = model.logits_batch(gpu, &verification.hidden, batch.len())?;
             let mut accepted = 0usize;
             while accepted < k {
                 let row = &logits[accepted * vocab..(accepted + 1) * vocab];
@@ -230,8 +250,9 @@ impl Runtime {
             // aceito para reconstruir o estado recorrente do tronco.
             let (h_rows, accepted_h) = if accepted < k {
                 cache.restore_recurrent(&snapshot, start)?;
-                let replay = model.forward_tokens_with_h_nextn_with(
-                    backend,
+                let replay = model.forward_tokens_with_h_nextn_hybrid(
+                    cpu,
+                    gpu,
                     &batch[..=accepted],
                     cache,
                     &mut workspace,
@@ -243,13 +264,25 @@ impl Runtime {
                     verification.h_nextn[accepted * hc_dim..(accepted + 1) * hc_dim].to_vec();
                 (verification.h_nextn, next_h)
             };
-            // Reconstrói o cache MTP dos tokens aceitos com o h do tronco.
+            // Reconstrói o cache MTP dos tokens aceitos com o h do tronco,
+            // token a token no plano quando disponível: o estado QSA fica no
+            // dispositivo entre rodadas, sem puxar e reenviar o cache a cada
+            // catch-up (o lote híbrido continua só no prefill do prompt).
             mtp_cache.truncate(start)?;
             let mut h_inputs = Vec::with_capacity((accepted + 1) * hc_dim);
             h_inputs.extend_from_slice(&pending_h_last);
             h_inputs.extend_from_slice(&h_rows[..accepted * hc_dim]);
-            let catch_up = &batch[..=accepted];
-            let _ = model.mtp_forward_tokens(backend, catch_up, &h_inputs, &mut mtp_cache)?;
+            for (index, &token) in batch[..=accepted].iter().enumerate() {
+                let row = &h_inputs[index * hc_dim..(index + 1) * hc_dim];
+                let _ = model.mtp_forward_token_hybrid(
+                    cpu,
+                    gpu,
+                    token,
+                    row,
+                    &mut mtp_cache,
+                    &mut mtp_workspace,
+                )?;
+            }
             pending_h_last = accepted_h;
 
             let mut stopped = false;
@@ -269,8 +302,9 @@ impl Runtime {
                     // ao último token emitido (contrato de Session).
                     let keep_tokens = index + 1;
                     cache.restore_recurrent(&snapshot, start)?;
-                    model.forward_tokens_with_h_nextn_with(
-                        backend,
+                    model.forward_tokens_with_h_nextn_hybrid(
+                        cpu,
+                        gpu,
                         &batch[..keep_tokens],
                         cache,
                         &mut workspace,

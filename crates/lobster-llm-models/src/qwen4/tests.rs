@@ -1,5 +1,6 @@
 //! Testes unitários do Qwen4: matemática base e hyper-connections.
 
+mod batch_plan;
 mod delta;
 mod delta_gpu;
 mod delta_ref;
@@ -9,6 +10,8 @@ mod hibrido_plano;
 mod hibrido_real;
 mod kv_q4;
 mod math;
+mod mtp_model;
+mod mtp_plan;
 mod paridade_real;
 mod plano_ops;
 mod ple;

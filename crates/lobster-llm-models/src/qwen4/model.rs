@@ -19,7 +19,7 @@ pub struct Qwen4Model {
     pub(super) config: Qwen4Config,
     pub(super) weights: Qwen4Weights,
     /// Resumo no formato comum, usado por runtime, CLI e servidor.
-    summary: LlamaConfig,
+    pub(super) summary: LlamaConfig,
     /// Tokens por chunk de prefill (micro-lote físico, `-ub`); inicializado
     /// de `LOBSTER_QWEN4_PREFILL_CHUNK` ou do padrão, reconfigurável via setter.
     pub(super) prefill_chunk: usize,
@@ -41,8 +41,25 @@ impl Qwen4Model {
     /// Retorna erro de metadados inválidos, tensor ausente, forma divergente
     /// ou tipo não suportado.
     pub fn from_gguf(set: &GgufSet) -> Result<Self, ModelError> {
+        Self::from_gguf_with_mtp(set, None)
+    }
+
+    /// Como [`from_gguf`](Self::from_gguf), mas o bloco MTP é lido de
+    /// `mtp_set` quando informado: um GGUF separado só com a camada
+    /// `blk.{n_layers}` (ex.: `mtp-Qwen4-35B-A3B-Q4_K.gguf`), para modelos
+    /// principais distribuídos sem o bloco `nextn`. Quando o conjunto
+    /// separado é informado, ele precisa conter o bloco.
+    ///
+    /// # Errors
+    ///
+    /// Retorna erro de metadados inválidos, tensor ausente, forma divergente
+    /// ou tipo não suportado, inclusive no conjunto separado.
+    pub fn from_gguf_with_mtp(
+        set: &GgufSet,
+        mtp_set: Option<&GgufSet>,
+    ) -> Result<Self, ModelError> {
         let config = Qwen4Config::from_gguf(set)?;
-        let weights = Qwen4Weights::load(set, &config)?;
+        let weights = Qwen4Weights::load_with_mtp(set, &config, mtp_set)?;
         let summary = config.summary();
         Ok(Self {
             config,
@@ -108,8 +125,9 @@ impl Qwen4Model {
     /// `up`, injeção e norma) e os pesos de atenção de todas as camadas —
     /// projeções `qkv`/`z`, `beta`/`alpha`, saída, conv, `dt`, `ssm_a` e norma
     /// com gate nas delta net; `q`/`k`/`v`/saída, normas e indexador nas QSA
-    /// —, mais a cabeça HC final (`down`, `up`, norma) e a saída
-    /// (`output.weight` ou `token_embd`).
+    /// —, mais a cabeça HC final (`down`, `up`, norma), a saída
+    /// (`output.weight` ou `token_embd`) e os pesos densos do bloco MTP
+    /// (`eh_proj`, QSA, roteador/compartilhado e cabeça HC própria).
     pub(crate) fn dense_gpu_weights(&self) -> Vec<&Tensor> {
         let mut out = Vec::new();
         for block in &self.weights.blocks {
@@ -124,6 +142,12 @@ impl Qwen4Model {
                 }
             }
             block.ffn.push_plan_weights(&mut out);
+        }
+        if let Some(mtp) = &self.weights.mtp {
+            // O passo de rascunho do MTP roda no plano com os mesmos pesos
+            // densos do tronco (eh_proj, QSA, roteador, compartilhado e
+            // cabeça HC); sem eles seriam reenviados a cada passo.
+            mtp.push_plan_weights(&mut out);
         }
         self.weights.head.push_plan_weights(&mut out);
         out.push(
@@ -170,6 +194,23 @@ impl Qwen4Model {
         cache: &mut super::Qwen4Cache,
     ) -> Result<(), ModelError> {
         super::device_forward::pull_device_state(self, gpu, cache)
+    }
+
+    /// Traz ao cache MTP do host o estado QSA que só existe no plano Vulkan.
+    ///
+    /// É o caminho de volta do passo híbrido do MTP para o lote/CPU: lê o
+    /// KV q4_0 e as chaves do indexador em um único commit. No-op quando o
+    /// host já é a cópia válida.
+    ///
+    /// # Errors
+    ///
+    /// Propaga erro de backend, de plano ausente ou de leitura do estado.
+    pub fn sync_mtp_cache_to_host(
+        &self,
+        gpu: &dyn Backend,
+        cache: &mut super::mtp_cache::Qwen4MtpCache,
+    ) -> Result<(), ModelError> {
+        super::device_forward::pull_mtp_state(self, gpu, cache)
     }
 
     /// Calcula os logits `[n_vocab]` a partir de um estado oculto F32.

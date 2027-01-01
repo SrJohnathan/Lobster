@@ -47,6 +47,7 @@ Opções:
   --vulkan-cache-mb N  Orçamento do cache de pesos Vulkan em MiB (padrão: automático)
   --batch N        Lote lógico de prefill (-b); padrão do modelo
   --ubatch N       Micro-lote físico de prefill (-ub); padrão do modelo
+  --mtp-file ARQ   GGUF separado só com o bloco MTP do Qwen4 (generate/chat/bench)
   --cache-type-k T Tipo do KV de chaves: f32 (padrão), q8_0 ou q4_0
   --cache-type-v T Tipo do KV de valores: f32 (padrão), q8_0 ou q4_0
 

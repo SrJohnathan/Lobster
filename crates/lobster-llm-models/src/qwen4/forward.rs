@@ -139,6 +139,30 @@ impl Qwen4Model {
         Ok(hidden)
     }
 
+    /// Executa um lote pelo caminho híbrido com workspace próprio e devolve o
+    /// oculto e o `h_nextn` de cada token.
+    ///
+    /// É a verificação do laço especulativo MTP no caminho híbrido: passo
+    /// único pelo plano no `gpu`, lote no `cpu` depois de trazer o estado do
+    /// dispositivo (ver [`Self::forward_tokens_hybrid`]).
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`Self::forward_tokens_hybrid`].
+    pub fn forward_tokens_with_h_nextn_hybrid(
+        &self,
+        cpu: &dyn Backend,
+        gpu: &dyn Backend,
+        tokens: &[u32],
+        cache: &mut super::cache::Qwen4Cache,
+        workspace: &mut Qwen4Workspace,
+    ) -> Result<Qwen4ForwardOutput, ModelError> {
+        let (hidden, h_nextn) =
+            self.forward_tokens_collect(cpu, Some(gpu), tokens, cache, workspace, true)?;
+        let h_nextn = h_nextn.ok_or(ModelError::InvalidConfig("h_nextn do lote ausente"))?;
+        Ok(Qwen4ForwardOutput { hidden, h_nextn })
+    }
+
     /// Executa um lote de tokens e devolve o oculto e o `h_nextn` de cada um.
     ///
     /// Equivale a [`Self::forward_tokens`] quando só o oculto é usado; o
@@ -215,8 +239,26 @@ impl Qwen4Model {
                 }
                 cache.advance()?;
             } else {
-                // O lote roda no CPU e lê o estado recorrente do host; se o
-                // último passo foi no plano, traz o estado do dispositivo.
+                // No híbrido, o lote com `h_nextn` (verificação especulativa
+                // e prefill do MTP) tenta primeiro o plano em lote (uma
+                // submissão por camada); fora das condições dele — e no
+                // prefill comum, que segue bit a bit no CPU — roda no CPU e
+                // lê o estado recorrente do host, trazendo-o do dispositivo
+                // antes se o último passo foi no plano.
+                if collect_h_nextn {
+                    if let Some(gpu) = gpu {
+                        if let Some(out) = super::device_forward::step_batch_plan(
+                            self, backend, gpu, part, cache, workspace,
+                        )? {
+                            outputs.extend_from_slice(&out.hidden);
+                            if let Some(residuals) = residuals.as_mut() {
+                                residuals.extend_from_slice(&out.h_nextn);
+                            }
+                            cache.advance_by(part.len())?;
+                            continue;
+                        }
+                    }
+                }
                 if let Some(gpu) = gpu {
                     super::device_forward::pull_device_state(self, gpu, cache)?;
                 } else if !cache.device_state_host_valid() {

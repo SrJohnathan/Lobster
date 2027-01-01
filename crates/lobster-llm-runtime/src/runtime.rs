@@ -172,7 +172,70 @@ impl Runtime {
         threads: usize,
         vulkan_cache_bytes: Option<u64>,
     ) -> Result<Self, RuntimeError> {
-        let model = Model::load(set)?;
+        Self::from_gguf_set_with_backend_and_mtp_and_cache_budget(
+            set,
+            backend,
+            threads,
+            None,
+            vulkan_cache_bytes,
+        )
+    }
+
+    /// Abre o modelo principal e um GGUF separado só com o bloco MTP do
+    /// Qwen4 (ex.: `mtp-Qwen4-35B-A3B-Q4_K.gguf`), com backend explícito.
+    ///
+    /// O conjunto separado só é consultado para o bloco `nextn` do Qwen4;
+    /// metadados e tronco vêm do arquivo principal. Útil para distribuições
+    /// em que o modelo não embute o bloco MTP.
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`open_with_backend`](Self::open_with_backend),
+    /// mais erro se o arquivo MTP separado não contiver o bloco.
+    pub fn open_with_backend_and_mtp(
+        path: impl AsRef<Path>,
+        mtp_path: impl AsRef<Path>,
+        backend: BackendKind,
+        threads: usize,
+    ) -> Result<Self, RuntimeError> {
+        let set = GgufSet::open(path)?;
+        let mtp_set = GgufSet::open(mtp_path)?;
+        Self::from_gguf_set_with_backend_and_mtp(&set, backend, threads, Some(&mtp_set))
+    }
+
+    /// Como [`from_gguf_set_with_backend`](Self::from_gguf_set_with_backend),
+    /// com o bloco MTP lido de `mtp_set` quando informado.
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de [`from_gguf_set_with_backend`](Self::from_gguf_set_with_backend),
+    /// mais erro se o conjunto separado não contiver o bloco `nextn`.
+    pub fn from_gguf_set_with_backend_and_mtp(
+        set: &GgufSet,
+        backend: BackendKind,
+        threads: usize,
+        mtp_set: Option<&GgufSet>,
+    ) -> Result<Self, RuntimeError> {
+        Self::from_gguf_set_with_backend_and_mtp_and_cache_budget(
+            set, backend, threads, mtp_set, None,
+        )
+    }
+
+    /// Como [`from_gguf_set_with_backend_and_mtp`](Self::from_gguf_set_with_backend_and_mtp),
+    /// com orçamento opcional de cache de pesos Vulkan (em bytes).
+    ///
+    /// # Errors
+    ///
+    /// Retorna os mesmos erros de
+    /// [`from_gguf_set_with_backend_and_mtp`](Self::from_gguf_set_with_backend_and_mtp).
+    pub fn from_gguf_set_with_backend_and_mtp_and_cache_budget(
+        set: &GgufSet,
+        backend: BackendKind,
+        threads: usize,
+        mtp_set: Option<&GgufSet>,
+        vulkan_cache_bytes: Option<u64>,
+    ) -> Result<Self, RuntimeError> {
+        let model = Model::load_with_mtp(set, mtp_set)?;
         Self::build(model, backend, threads, vulkan_cache_bytes)
     }
 

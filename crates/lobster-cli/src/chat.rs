@@ -17,6 +17,8 @@ use crate::args;
 pub struct ChatOptions {
     /// Caminho do arquivo GGUF.
     pub path: PathBuf,
+    /// GGUF separado só com o bloco MTP do Qwen4 (`--mtp-file`).
+    pub mtp_file: Option<PathBuf>,
     /// Mensagem de sistema opcional.
     pub system: Option<String>,
     /// Mensagem única (one-shot); sem ela, o chat é interativo via stdin.
@@ -58,6 +60,7 @@ impl ChatOptions {
             .unwrap_or(1);
         Self {
             path,
+            mtp_file: None,
             system: None,
             message: None,
             max_tokens: 32,
@@ -101,7 +104,7 @@ impl ChatOptions {
 /// Retorna mensagem de uso ou validação para argumentos inválidos.
 pub fn parse(args: &[String]) -> Result<ChatOptions, String> {
     let Some(first) = args.first() else {
-        return Err("uso: lobster chat <arquivo.gguf> [--system TEXTO] [--message TEXTO] [--max N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu] [--vulkan-cache-mb N] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed N]".to_owned());
+        return Err("uso: lobster chat <arquivo.gguf> [--system TEXTO] [--message TEXTO] [--max N] [--context N] [--threads N] [--backend cpu|vulkan|wgpu] [--vulkan-cache-mb N] [--mtp-file ARQ] [--temp F] [--top-k N] [--top-p F] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--seed N]".to_owned());
     };
     if first.starts_with('-') {
         return Err("informe o arquivo GGUF antes das opções".to_owned());
@@ -130,6 +133,7 @@ pub fn parse(args: &[String]) -> Result<ChatOptions, String> {
                         .ok_or_else(|| format!("{flag} exige um texto"))?,
                 );
             }
+            "--mtp-file" => options.mtp_file = Some(args::parse_path(flag, value)?),
             "--max" | "-n" => options.max_tokens = args::parse_usize(flag, value)?,
             "--context" => options.context = args::parse_usize(flag, value)?,
             "--threads" | "-t" => options.threads = args::parse_usize(flag, value)?,
@@ -290,13 +294,13 @@ pub fn run(options: &ChatOptions) -> Result<(), String> {
     options.validate()?;
     let set = GgufSet::open(&options.path).map_err(|err| err.to_string())?;
     let tokenizer = Tokenizer::from_gguf(set.primary()).map_err(|err| err.to_string())?;
-    let mut runtime = Runtime::from_gguf_set_with_backend_and_cache_budget(
+    let mut runtime = args::open_runtime(
         &set,
+        options.mtp_file.as_deref(),
         options.backend,
         options.threads,
         options.vulkan_cache_bytes,
-    )
-    .map_err(|err| err.to_string())?;
+    )?;
     args::apply_batch_and_kv(
         &mut runtime,
         options.batch,

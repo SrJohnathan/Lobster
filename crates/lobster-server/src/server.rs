@@ -51,6 +51,8 @@ pub struct ServerConfig {
     pub cache_type_v: Option<KvCacheDtype>,
     /// Caminho do mmproj; quando presente habilita imagens no chat.
     pub mmproj: Option<PathBuf>,
+    /// GGUF separado só com o bloco MTP do Qwen4 (`--mtp-file`).
+    pub mtp_file: Option<PathBuf>,
     /// Backend do encoder visual (`None` = segue o backend do runtime).
     pub vision_backend: Option<VisionBackend>,
 }
@@ -77,6 +79,7 @@ impl ServerConfig {
             cache_type_k: None,
             cache_type_v: None,
             mmproj: None,
+            mtp_file: None,
             vision_backend: None,
         }
     }
@@ -181,7 +184,13 @@ pub fn serve(config: ServerConfig) -> Result<(), ServerError> {
     }
     let set = GgufSet::open(&config.path)?;
     let tokenizer = Tokenizer::from_gguf(set.primary())?;
-    let mut runtime = Runtime::from_gguf_set_with_backend(&set, config.backend, config.threads)?;
+    let mtp_set = config.mtp_file.as_ref().map(GgufSet::open).transpose()?;
+    let mut runtime = Runtime::from_gguf_set_with_backend_and_mtp(
+        &set,
+        config.backend,
+        config.threads,
+        mtp_set.as_ref(),
+    )?;
     if config.batch.is_some() || config.ubatch.is_some() {
         runtime
             .set_batch_sizes(config.batch, config.ubatch)
