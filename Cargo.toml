@@ -13,7 +13,7 @@ members = [
     "crates/lobster-llm-tokenizer",
     "crates/lobster-llm-runtime",
     "crates/lobster-server",
-    "crates/lobster-cli",
+    "crates/lobster-cli", "crates/lobster-llm-kv",
 ]
 
 [workspace.package]
