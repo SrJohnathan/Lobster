@@ -468,10 +468,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lobster-llm-kv"
-version = "0.1.0"
-
-[[package]]
 name = "lobster-llm-models"
 version = "0.1.0"
 dependencies = [
