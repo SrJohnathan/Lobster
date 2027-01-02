@@ -246,3 +246,11 @@ português antes retornava vazio no CLI bruto porque o texto chegava sem o
 template de conversa do Gemma 4; agora o CLI aplica o template automaticamente
 quando o prompt multimodal não traz as tags. A inserção de tokens e embeddings
 não mudou.
+
+## MTP (assistant Gemma 4)
+
+O assistant MTP acelera o decode greedy em rodadas de rascunho e verificação.
+As mudanças de 01/01/2027 (argmax no dispositivo, correção dos kernels Q4_K/Q6_K
+em lote e embedding do alvo dentro do plano) e os benchmarks antes/depois estão
+em [gemma4-mtp.md](gemma4-mtp.md). Use `LOBSTER_GEMMA4_MTP_STATS=1` para ver os
+tempos de prefill, draft, verify e aceitação.

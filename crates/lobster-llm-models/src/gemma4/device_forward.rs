@@ -666,11 +666,13 @@ fn forward_plan_with(
             }
         }
         PlanOutput::AllRows { logits, hidden } => {
-            let norm_id =
-                all_norm.ok_or(ModelError::InvalidConfig("hidden do lote sem tensor de saída"))?;
+            let norm_id = all_norm.ok_or(ModelError::InvalidConfig(
+                "hidden do lote sem tensor de saída",
+            ))?;
             read_hidden(&mut *plan, norm_id, out_m, embd, hidden)?;
-            let logits_id =
-                all_logits.ok_or(ModelError::InvalidConfig("logits do lote sem tensor de saída"))?;
+            let logits_id = all_logits.ok_or(ModelError::InvalidConfig(
+                "logits do lote sem tensor de saída",
+            ))?;
             let mut lbuf = Tensor::zeros_f32(Shape::new(vec![out_m, s.n_vocab]))?;
             plan.read_output(logits_id, &mut lbuf)?;
             let values = lbuf
@@ -687,8 +689,9 @@ fn forward_plan_with(
             }
         }
         PlanOutput::AllRowsArgmax { tokens, hidden } => {
-            let norm_id =
-                all_norm.ok_or(ModelError::InvalidConfig("hidden do lote sem tensor de saída"))?;
+            let norm_id = all_norm.ok_or(ModelError::InvalidConfig(
+                "hidden do lote sem tensor de saída",
+            ))?;
             read_hidden(&mut *plan, norm_id, out_m, embd, hidden)?;
             if let Some(argmax_id) = all_argmax {
                 let mut buf = Tensor::zeros_f32(Shape::new(vec![out_m, 2]))?;
@@ -700,8 +703,9 @@ fn forward_plan_with(
                     tokens.push(argmax::decode_argmax(row, s.n_vocab)?);
                 }
             } else {
-                let logits_id = all_logits
-                    .ok_or(ModelError::InvalidConfig("logits do lote sem tensor de saída"))?;
+                let logits_id = all_logits.ok_or(ModelError::InvalidConfig(
+                    "logits do lote sem tensor de saída",
+                ))?;
                 let mut lbuf = Tensor::zeros_f32(Shape::new(vec![out_m, s.n_vocab]))?;
                 plan.read_output(logits_id, &mut lbuf)?;
                 let values = lbuf
