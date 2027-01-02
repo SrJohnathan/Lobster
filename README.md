@@ -1,5 +1,7 @@
 # Lobster
 
+<img src="./lob.png" width="200px">
+
 **Lobster** is a pure-Rust inference engine and tensor workspace for GGUF
 models. It runs models on the CPU by default, optionally on Vulkan or WGPU, and
 does not compile or link C/C++ into the engine. llama.cpp and ggml are used
